@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "CoScience 主窗口最小权限：仅本地 sidecar 通信，无外部导航与任意文件访问",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:allow-open"]
+}

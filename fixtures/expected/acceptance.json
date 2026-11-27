@@ -1,0 +1,121 @@
+{
+  "schema_version": "1.0",
+  "synthetic": true,
+  "note": "本文件是回归用合成语料清单。设计文档 §14.3 要求现场验收使用授权明确的真实论文；本仓库未包含该类论文，因此性能与现场验收状态为 unverified。",
+  "papers": [
+    {
+      "file": "fixtures/papers/P1_immediate_feedback.pdf",
+      "sha256": "ea3101c15a8954c639057de223d54680a01f64b29f1f58b600d43e61e1cd5c6b",
+      "paper_no": "P1",
+      "synthetic": true,
+      "license": "本仓库自建合成样例（reportlab 生成），可自由用于本项目测试；不是真实论文",
+      "summary_slots": [
+        "problem",
+        "method",
+        "data",
+        "result",
+        "conclusion_limit"
+      ]
+    },
+    {
+      "file": "fixtures/papers/P2_feedback_levels.pdf",
+      "sha256": "249bef20f0a4ac632335552322c359141bc71c32fcb8ddc637a2af22cadee1f1",
+      "paper_no": "P2",
+      "synthetic": true,
+      "license": "本仓库自建合成样例（reportlab 生成），可自由用于本项目测试；不是真实论文",
+      "summary_slots": [
+        "problem",
+        "method",
+        "data",
+        "result",
+        "conclusion_limit"
+      ]
+    },
+    {
+      "file": "fixtures/papers/P3_peer_assessment.pdf",
+      "sha256": "35492bb20b9e061966dff64bab797eb0240d5a39a5ca6d1912403534bce851a0",
+      "paper_no": "P3",
+      "synthetic": true,
+      "license": "本仓库自建合成样例（reportlab 生成），可自由用于本项目测试；不是真实论文",
+      "summary_slots": [
+        "problem",
+        "method",
+        "data",
+        "result",
+        "conclusion_limit"
+      ]
+    },
+    {
+      "file": "fixtures/papers/P4_retrieval_practice.pdf",
+      "sha256": "f5963910dc48016bd5c0db095d36a2ac7260ccc59d2f6882c973cacd4720de97",
+      "paper_no": "P4",
+      "synthetic": true,
+      "license": "本仓库自建合成样例（reportlab 生成），可自由用于本项目测试；不是真实论文",
+      "summary_slots": [
+        "problem",
+        "method",
+        "data",
+        "result",
+        "conclusion_limit"
+      ]
+    },
+    {
+      "file": "fixtures/papers/P5_rubric_grading.pdf",
+      "sha256": "e86b53e5d6b7d745d3e5b56594ecc1f002c44df1c9bdfec80059608392b441a3",
+      "paper_no": "P5",
+      "synthetic": true,
+      "license": "本仓库自建合成样例（reportlab 生成），可自由用于本项目测试；不是真实论文",
+      "summary_slots": [
+        "problem",
+        "method",
+        "data",
+        "result",
+        "conclusion_limit"
+      ]
+    },
+    {
+      "file": "fixtures/papers/P6_generative_feedback.pdf",
+      "sha256": "a5fed552494c6f206f2d280cb907ceb172e0a8b94469a72323a5120f79bfdf96",
+      "paper_no": "P6",
+      "synthetic": true,
+      "license": "本仓库自建合成样例（reportlab 生成），可自由用于本项目测试；不是真实论文",
+      "summary_slots": [
+        "problem",
+        "method",
+        "data",
+        "result",
+        "conclusion_limit"
+      ]
+    }
+  ],
+  "detail_questions": [
+    {
+      "question": "P2 的样本量是多少？",
+      "expected_paper_no": "P2",
+      "expected_value": "96"
+    },
+    {
+      "question": "P4 使用的是什么研究设计？",
+      "expected_paper_no": "P4",
+      "expected_value": "准实验设计"
+    },
+    {
+      "question": "P6 的样本量是多少？",
+      "expected_paper_no": "P6",
+      "expected_value": "60"
+    }
+  ],
+  "difference_groups_min": 2,
+  "understanding_cases": [
+    {
+      "id": "with_omission",
+      "student_answer": "我认为这篇论文只研究了即时反馈，结论是反馈总是有效。",
+      "expect_omission": true
+    },
+    {
+      "id": "without_omission",
+      "student_answer": "该文用准实验比较反馈层级，样本为 96 名学生，结果显示效应量 0.31 且延迟测验效果衰减，局限是单一院校与短随访。",
+      "expect_omission": false
+    }
+  ]
+}

@@ -1,0 +1,84 @@
+{
+  "schema_version": "1.0",
+  "synthetic": false,
+  "source_manifest": "fixtures/open-papers/sources.json",
+  "research_direction": "反馈、练习与学习效果",
+  "required_summary_slots": ["problem", "method", "data", "result", "conclusion_limit"],
+  "difference_groups_min": 0,
+  "difference_policy": "这组论文研究对象与实验设计不同，不得为满足数量伪造冲突；只接受有双方证据且可比较的真实差异。",
+  "detail_questions": [
+    {
+      "paper_no": "P1",
+      "question": "P1 有多少名学生参与研究？",
+      "expected_value": "21",
+      "page_index": 8,
+      "expected_source_fragment": "Atotalof21studentsfromtheÉcolePolytechniqueFédéraledeLausanne(EPFL)participated.",
+      "source_url": "https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0123105"
+    },
+    {
+      "paper_no": "P2",
+      "question": "P2 的第一个实验有多少名儿童参与？",
+      "expected_value": "40",
+      "page_index": 1,
+      "source_region": "right_half",
+      "expected_source_fragment": "Participants. Forty 10-year-old children (10 females, 30 males; M=10.0 years, SD = 0.32) recruited from a city-center private school",
+      "source_url": "https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0088989"
+    },
+    {
+      "paper_no": "P3",
+      "question": "P3 第一个实验的 II-deferred 组有多少名参与者？",
+      "expected_value": "24",
+      "page_index": 4,
+      "expected_source_fragment": "Participants were randomly assigned to each of the four conditions: UD-immediate (N = 20), UD-deferred (N = 21), II-immediate (N = 20), and II-deferred (N = 24).",
+      "source_url": "https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0313726"
+    },
+    {
+      "paper_no": "P4",
+      "question": "P4 的参与者由多少名住院医师和多少名本科生组成？",
+      "expected_value": "19名住院医师和22名本科生",
+      "page_index": 0,
+      "expected_source_fragment": "trial involved 19 residents and 22 undergraduate students",
+      "source_url": "https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0331299"
+    },
+    {
+      "paper_no": "P5",
+      "question": "P5 招募了多少名参与者，他们属于哪个学习阶段？",
+      "expected_value": "40名五年级牙科学生",
+      "page_index": 11,
+      "expected_source_fragment": "We recruited 40 participants (12 male, 28 female) and conducted a randomized controlled study. All participants were fifth year dental students",
+      "source_url": "https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0291389"
+    },
+    {
+      "paper_no": "P6",
+      "source_left_fraction": 0.3,
+      "question": "P6 最终纳入了多少项研究？",
+      "expected_value": "14",
+      "page_index": 0,
+      "expected_source_fragment": "texts were assessed, of which 14 studies met inclusion criteria. All studies involved medical students.",
+      "source_url": "https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0354742"
+    }
+  ],
+  "understanding_cases": [
+    {
+      "id": "with_omission",
+      "student_answer": "这篇综述只说明专家反馈有效，没有涉及其他反馈方式。",
+      "expect_omission": true,
+      "paper_no": "P6",
+      "source_left_fraction": 0.3,
+      "page_index": 0,
+      "expected_source_fragment": "Five methodological families were identified: expert feedback, self-feedback, peer feedback, video-based feedback, and feedforward."
+    },
+    {
+      "id": "without_omission",
+      "student_answer": "综述纳入14项医学生研究，专家与视频反馈提升表现，自我与同伴反馈促进反思但结果不一，前馈的描述较少。",
+      "expect_omission": false,
+      "paper_no": "P6",
+      "source_left_fraction": 0.3,
+      "page_index": 0,
+      "expected_source_fragment": "Expert and video-based approaches were consistently associated with performance gains, whereas self- and peer feedback supported reflection and learner agency but showed variable outcomes. Feedforward was rarely explicitly described"
+    }
+  ],
+  "source_expectations_reviewed": true,
+  "model_validation_status": "unverified",
+  "note": "这些期望来自原文文本与页码，不来自模型回答。真实模型尚未验证；Mock 结果不得替代这些期望。"
+}

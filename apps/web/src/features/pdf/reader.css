@@ -1,0 +1,55 @@
+.reader-workspace { display: flex; height: 100%; min-height: 0; flex-direction: column; }
+.reader-layout { display: grid; grid-template-columns: minmax(0, 1fr) 340px; flex: 1; min-height: 0; }
+.reader-document { min-width: 0; min-height: 0; overflow-y: auto; background: #f5f3ee; }
+.reader-paper-control { display: flex; min-width: 0; align-items: center; gap: 6px; }
+.reader-paper-control > label { flex: 0 0 auto; color: #777a81; font-size: 11px; }
+.reader-paper-control select { width: 260px; max-width: 26vw; min-height: 36px; padding: 7px 30px 7px 10px; border: 1px solid #e6e6e8; border-radius: 9px; color: #343733; background: #fff; text-overflow: ellipsis; }
+.reader-page-controls { display: flex; align-items: center; gap: 4px; }
+.reader-page-controls .paper-no { white-space: nowrap; }
+.reader-page-controls input[type="range"] { width: 76px; }
+.reader-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px; border-bottom: 1px solid #e6e6e8; }
+.reader-toolbar .row { flex-wrap: wrap; }
+.reader-article { width: min(calc(100% - 56px), 820px); margin: 32px auto 80px; padding: 8px; border-radius: 20px; background: rgba(218, 215, 207, 0.58); box-shadow: 0 24px 60px rgba(59, 54, 43, 0.08), 0 0 0 1px rgba(67, 62, 51, 0.04); }
+.reader-article-core { min-height: 100%; padding: clamp(32px, 5vw, 60px) clamp(24px, 5vw, 62px) 64px; border-radius: 14px; background: #fffefb; box-shadow: inset 0 1px 0 #fff; }
+.reader-article-kicker { margin-bottom: 16px; color: #66776f; font-size: 0.64rem; font-weight: 650; letter-spacing: 0.14em; }
+.reader-article h1 { max-width: 24ch; margin: 0 0 18px; color: #343733; font-family: "Iowan Old Style", "Songti SC", Georgia, serif; font-size: clamp(1.65rem, 1.3rem + 1vw, 2.15rem); font-weight: 600; line-height: 1.32; letter-spacing: -0.025em; text-wrap: balance; }
+.reader-authors { display: flex; flex-wrap: wrap; gap: 7px 16px; margin-bottom: 26px; color: #777a81; font-size: 0.7rem; }
+.reader-page-continuous { scroll-margin-top: 18px; }
+.reader-page-deferred { content-visibility: auto; contain-intrinsic-size: auto 900px; }
+.reader-page-label { margin: 24px 0 8px; color: #777a81; font-size: 11px; }
+.reader-administrative { margin-top: 36px; border-top: 1px solid #e6e6e8; padding-top: 16px; }
+.reader-administrative > summary { cursor: pointer; color: #66776f; font-size: 0.86rem; }
+.reader-administrative > summary:focus-visible { outline: 2px solid #555ac8; outline-offset: 3px; border-radius: 4px; }
+.reader-side { display: flex; min-width: 0; min-height: 0; flex-direction: column; border-left: 1px solid #e6e6e8; background: #f7f7f8; }
+.reader-tabs { display: grid; grid-template-columns: 1fr 1fr; flex: 0 0 auto; padding: 0 12px; border-bottom: 1px solid #e6e6e8; background: #fff; }
+.reader-tab { position: relative; min-height: 44px; padding: 9px 6px; border: 0; color: #777a81; background: transparent; cursor: pointer; font-size: 12px; }
+.reader-tab[aria-selected="true"] { color: #202124; }
+.reader-tab[aria-selected="true"]::after { content: ""; position: absolute; inset: auto 8px 0; border-block-end: 2px solid #555ac8; }
+.reader-pdf-view { min-height: 0; padding: 12px; overflow: auto; }
+.pdf-meta { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; color: #777a81; font-size: 11px; }
+.reader-pdf-view .pdf-stage { padding: 0; overflow: hidden; border: 0; background: transparent; box-shadow: none; }
+.reader-pdf-view .pdf-canvas-wrap { max-width: 100%; margin: 0 auto; background: white; box-shadow: 0 10px 30px rgba(29, 31, 40, 0.06), 0 2px 7px rgba(29, 31, 40, 0.035); }
+.reader-pdf-view .pdf-canvas-wrap canvas { display: block; max-width: 100%; height: auto; }
+.reader-chat-view { display: flex; flex: 1; flex-direction: column; gap: 16px; padding: 18px 14px; }
+.reader-quote { padding: 12px; border: 1px solid #e6e6e8; border-radius: 10px; background: #fff; }
+.reader-quote strong { display: block; margin-bottom: 8px; color: #4b4d52; font-size: 12px; }
+.reader-quote blockquote { margin: 0; color: #777a81; font-size: 12px; line-height: 1.7; }
+.reader-chat-empty { color: #777a81; font-size: 12px; line-height: 1.7; }
+.reader-chat-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+@media (max-width: 1200px) {
+  .reader-toolbar { align-items: flex-start; flex-direction: column; }
+  .reader-page-controls { width: 100%; flex-wrap: wrap; }
+  .reader-paper-control { width: 100%; }
+  .reader-paper-control select { max-width: none; flex: 1; }
+}
+@media (max-width: 960px) {
+  .reader-layout { height: auto; grid-template-columns: 1fr; }
+  .reader-side { min-height: 560px; border-top: 1px solid #e6e6e8; border-left: 0; }
+  .reader-pdf-view .pdf-canvas-wrap { max-width: 420px; }
+}
+@media (max-width: 720px) {
+  .reader-toolbar { align-items: flex-start; flex-direction: column; }
+  .reader-article { width: calc(100% - 24px); margin: 16px auto 48px; padding: 5px; border-radius: 16px; }
+  .reader-article-core { padding: 28px 20px 42px; border-radius: 11px; }
+  .reader-article h1 { max-width: none; font-size: 1.72rem; }
+}

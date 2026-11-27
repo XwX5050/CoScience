@@ -1,0 +1,817 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="CoScience 本地文献研究 Agent · 交互界面原型">
+<title>CoScience · 文献群组解析智能体</title>
+<style>
+  :root {
+    color-scheme: light;
+    --paper: #f7f2e8;
+    --paper-deep: #efe8d9;
+    --sheet: #fdfaf3;
+    --ink: #211d15;
+    --ink-2: #4c463a;
+    --muted: #8a8172;
+    --faint: #b3aa97;
+    --line: #ddd3bf;
+    --line-soft: #e8e0cf;
+    --green: #1f4d3a;
+    --green-deep: #133226;
+    --green-ink: #0f2a20;
+    --green-soft: #e6ecdf;
+    --red: #a83a2d;
+    --red-soft: #f6e4dd;
+    --amber: #9c7414;
+    --amber-soft: #f8efce;
+    --mark: #ffe9a3;
+    --shadow: 0 18px 50px rgba(46, 39, 24, .14);
+    --serif: "Songti SC", "Noto Serif SC", "STSong", "SimSun", serif;
+    --sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { font-family: var(--sans); color: var(--ink); background: var(--paper-deep); }
+  body {
+    margin: 0; min-height: 100dvh; overflow: hidden;
+    display: grid; grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+  body::before {
+    content: ""; position: fixed; inset: 0; z-index: 0; pointer-events: none; opacity: .5;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2'/%3E%3CfeColorMatrix values='0 0 0 0 .45 0 0 0 0 .4 0 0 0 0 .3 0 0 0 .05 0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)'/%3E%3C/svg%3E");
+  }
+  button, input, textarea, select { font: inherit; }
+  button { color: inherit; cursor: pointer; }
+  button:disabled { cursor: not-allowed; opacity: .5; }
+  [hidden] { display: none !important; }
+  .visually-hidden { position: absolute !important; clip-path: inset(50%) !important; width: 1px !important; height: 1px !important; overflow: hidden !important; margin: -1px !important; padding: 0 !important; border: 0 !important; white-space: nowrap !important; }
+  :where(a, button, input, textarea, select):focus-visible { outline: 2.5px solid rgba(168, 58, 45, .55); outline-offset: 2px; }
+  .icon { width: 17px; height: 17px; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  .icon-sm { width: 14px; height: 14px; }
+
+  /* ── 顶栏 ─────────────────────────── */
+  .topbar { position: relative; z-index: 30; min-height: 62px; display: flex; align-items: center; gap: 16px; padding: 8px 18px; background: var(--sheet); border-bottom: 1px solid var(--line); }
+  .brand { display: flex; align-items: center; gap: 11px; min-width: max-content; }
+  .seal { width: 36px; height: 36px; display: grid; place-items: center; border-radius: 7px; color: #fdf6ea; background: var(--red); font-family: var(--serif); font-size: 19px; font-weight: 700; box-shadow: inset 0 0 0 1.5px rgba(253, 246, 234, .4); transform: rotate(-3deg); }
+  .brand-name { font-family: var(--serif); font-size: 18px; font-weight: 700; letter-spacing: .01em; }
+  .brand-sub { display: block; margin-top: 1px; color: var(--muted); font-size: 9px; letter-spacing: .22em; }
+  .project-meta { min-width: 0; padding-left: 16px; border-left: 1px solid var(--line); }
+  .project-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--serif); font-size: 14.5px; font-weight: 700; }
+  .project-local { display: block; margin-top: 2px; color: var(--muted); font-size: 10.5px; }
+  .top-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+  .token-chip { display: inline-flex; align-items: baseline; gap: 6px; padding: 6px 11px; border: 1px solid var(--line); border-radius: 999px; background: var(--paper); font-family: var(--mono); font-size: 10.5px; color: var(--ink-2); white-space: nowrap; }
+  .token-chip b { color: var(--green); font-weight: 700; }
+  .scope-pill, .soft-pill { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid #cfd9c8; border-radius: 999px; color: var(--green); background: var(--green-soft); font-size: 10.5px; font-weight: 600; white-space: nowrap; }
+  .icon-button { min-width: 35px; min-height: 35px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--sheet); font-size: 12px; }
+  .icon-button:hover { border-color: var(--faint); background: var(--paper); }
+  .panel-toggle { display: none; }
+
+  /* ── 三栏骨架 ─────────────────────── */
+  .app-shell { position: relative; z-index: 1; min-height: 0; display: grid; grid-template-columns: 248px minmax(0, 1fr) 384px; }
+
+  /* ── 左侧：深色书房侧栏 ────────────── */
+  .library { min-height: 0; overflow-y: auto; padding: 18px 14px 16px; color: #e9e2d2; background: linear-gradient(178deg, var(--green-deep), var(--green-ink) 70%); border-right: 1px solid #0c2118; }
+  .nav-section { margin: 2px 6px 10px; color: #8fa392; font-size: 9.5px; font-weight: 700; letter-spacing: .2em; }
+  .nav-list, .paper-list { margin: 0; padding: 0; list-style: none; }
+  .nav-list { display: grid; gap: 3px; margin-bottom: 22px; }
+  .nav-item { width: 100%; min-height: 38px; display: flex; align-items: center; gap: 10px; padding: 8px 11px; border: 0; border-radius: 8px; color: #cfc7b2; background: transparent; text-align: left; font-size: 13px; }
+  .nav-item:hover { background: rgba(247, 242, 232, .08); color: #f3edde; }
+  .nav-item.active { color: #fdf6ea; background: rgba(247, 242, 232, .13); font-weight: 650; box-shadow: inset 2.5px 0 0 var(--mark); }
+  .nav-item .count { margin-left: auto; min-width: 19px; padding: 1px 5px; border-radius: 999px; color: #1d1a12; background: var(--mark); text-align: center; font-family: var(--mono); font-size: 9.5px; font-weight: 700; }
+  .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 6px 10px; }
+  .section-heading h2 { margin: 0; color: #8fa392; font-size: 9.5px; font-weight: 700; letter-spacing: .2em; }
+  .dark-pill { padding: 2px 8px; border: 1px solid rgba(233, 226, 210, .25); border-radius: 999px; color: #cfc7b2; font-family: var(--mono); font-size: 9.5px; }
+  .paper-list { display: grid; gap: 6px; }
+  .paper-button { position: relative; width: 100%; display: grid; grid-template-columns: 30px minmax(0, 1fr); gap: 9px; padding: 10px 9px; border: 1px solid transparent; border-radius: 9px; color: inherit; background: transparent; text-align: left; }
+  .paper-button:hover { background: rgba(247, 242, 232, .07); }
+  .paper-button.active { border-color: rgba(255, 233, 163, .35); background: rgba(247, 242, 232, .1); }
+  .paper-id { width: 29px; height: 29px; display: grid; place-items: center; border: 1px solid rgba(233, 226, 210, .3); border-radius: 7px; color: var(--mark); font-family: var(--mono); font-size: 11px; font-weight: 700; }
+  .paper-title { display: -webkit-box; overflow: hidden; color: #e6dfcd; font-size: 11.5px; line-height: 1.5; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  .paper-status { display: flex; align-items: center; gap: 5px; margin-top: 5px; color: #9aab9c; font-size: 10px; }
+  .status-dot { width: 6px; height: 6px; border-radius: 50%; background: #7fb069; }
+  .status-dot.warn { background: #e0a458; }
+  .status-dot.err { background: #d4645a; }
+  .library-bottom { margin-top: 22px; padding: 14px 4px 0; border-top: 1px solid rgba(233, 226, 210, .16); }
+  .import-button { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 38px; border: 1px dashed rgba(233, 226, 210, .4); border-radius: 9px; color: var(--mark); font-size: 12px; cursor: pointer; }
+  .import-button:hover { background: rgba(247, 242, 232, .06); }
+  .local-note { margin: 12px 4px 0; color: #8fa392; font-size: 10px; line-height: 1.7; }
+
+  /* ── 中央工作区 ───────────────────── */
+  .workspace { min-width: 0; min-height: 0; overflow-y: auto; background: var(--paper); }
+  .workspace-header { position: sticky; top: 0; z-index: 8; padding: 22px 28px 0; background: linear-gradient(var(--paper) 88%, transparent); }
+  .workspace-title-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+  .eyebrow { margin: 0 0 7px; color: var(--red); font-family: var(--mono); font-size: 10px; font-weight: 700; letter-spacing: .18em; }
+  h1 { margin: 0; font-family: var(--serif); font-size: clamp(23px, 2.3vw, 31px); line-height: 1.3; letter-spacing: 0; }
+  .workspace-subtitle { margin: 9px 0 0; color: var(--muted); font-size: 12px; line-height: 1.7; }
+  .workspace-subtitle b { color: var(--ink-2); font-weight: 600; }
+  .tabs { display: flex; gap: 26px; margin-top: 18px; overflow-x: auto; scrollbar-width: thin; border-bottom: 1px solid var(--line); }
+  .tab { position: relative; flex: 0 0 auto; min-height: 42px; padding: 10px 1px 12px; border: 0; color: var(--muted); background: transparent; font-size: 13px; }
+  .tab:hover { color: var(--ink); }
+  .tab[aria-selected="true"] { color: var(--green); font-weight: 700; }
+  .tab[aria-selected="true"]::after { content: ""; position: absolute; inset: auto 0 -1px; border-bottom: 3px solid var(--red); }
+  .panel { padding: 24px 28px 40px; }
+
+  /* ── 精读工作流 ───────────────────── */
+  .pipeline { margin-bottom: 22px; padding: 16px 18px; border: 1px solid var(--line); border-radius: 12px; background: var(--sheet); }
+  .pipeline-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+  .pipeline-head h2 { margin: 0; font-family: var(--serif); font-size: 15px; }
+  .pipeline-head p { margin: 3px 0 0; color: var(--muted); font-size: 10.5px; }
+  .pipeline-steps { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
+  .step { position: relative; padding: 10px 11px; border: 1px solid var(--line-soft); border-radius: 9px; background: var(--paper); }
+  .step:not(:last-child)::after { content: ""; position: absolute; top: 50%; right: -8px; width: 8px; border-top: 1.5px solid var(--faint); }
+  .step-check { display: inline-grid; place-items: center; width: 17px; height: 17px; border-radius: 50%; color: #fdf6ea; background: var(--green); font-size: 10px; }
+  .step-name { display: block; margin-top: 7px; font-size: 11.5px; font-weight: 650; }
+  .step-meta { display: block; margin-top: 4px; color: var(--muted); font-family: var(--mono); font-size: 9.5px; }
+  .step .text-button { margin-top: 6px; }
+  .pipeline-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-top: 13px; padding-top: 11px; border-top: 1px dashed var(--line); color: var(--muted); font-family: var(--mono); font-size: 10px; }
+  .pipeline-foot b { color: var(--green); }
+
+  .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 22px; }
+  .metric { padding: 14px 15px; border: 1px solid var(--line); border-radius: 10px; background: var(--sheet); }
+  .metric-value { display: block; font-family: var(--serif); font-size: 24px; line-height: 1; font-variant-numeric: tabular-nums; }
+  .metric-value em { font-style: normal; font-size: 13px; color: var(--muted); }
+  .metric-label { display: block; margin-top: 7px; color: var(--muted); font-size: 10.5px; }
+
+  .paper-hero { display: flex; justify-content: space-between; gap: 20px; padding: 24px; border: 1px solid var(--line); border-radius: 12px; background: linear-gradient(140deg, var(--sheet), var(--paper-deep)); }
+  .paper-kicker { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; color: var(--red); font-family: var(--mono); font-size: 11px; font-weight: 700; }
+  .paper-hero h2 { margin: 0; max-width: 660px; font-family: var(--serif); font-size: 23px; line-height: 1.45; }
+  .paper-byline { margin: 10px 0 0; color: var(--muted); font-size: 11.5px; line-height: 1.7; }
+  .hero-actions { flex: 0 0 auto; display: flex; align-items: flex-start; gap: 8px; }
+  .button { min-height: 36px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 8px 13px; border: 1px solid var(--line); border-radius: 8px; background: var(--sheet); font-size: 12px; font-weight: 550; }
+  .button:hover { border-color: var(--faint); background: var(--paper); }
+  .button-primary { color: #fdf6ea; border-color: var(--green); background: var(--green); }
+  .button-primary:hover { border-color: var(--green-deep); background: var(--green-deep); }
+  .button-quiet { color: var(--green); border-color: transparent; background: transparent; }
+  .text-button { padding: 0; border: 0; color: var(--green); background: transparent; font-size: 10.5px; text-decoration: underline; text-underline-offset: 3px; }
+
+  .content-section { margin-top: 26px; }
+  .content-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+  .content-heading h2 { margin: 0; font-family: var(--serif); font-size: 16.5px; }
+  .content-heading p { margin: 0; color: var(--muted); font-size: 11px; }
+
+  .summary-list { display: grid; border: 1px solid var(--line); border-radius: 11px; overflow: hidden; background: var(--sheet); }
+  .summary-item { display: grid; grid-template-columns: 30px minmax(0, 1fr); align-items: start; gap: 12px; padding: 15px 17px; }
+  .summary-item + .summary-item { border-top: 1px solid var(--line-soft); }
+  .summary-number { width: 26px; height: 26px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 50%; color: var(--red); font-family: var(--serif); font-size: 13px; font-weight: 700; }
+  .summary-text { margin: 2px 0 0; color: var(--ink-2); font-family: var(--serif); font-size: 15px; line-height: 1.9; }
+  .summary-foot { grid-column: 2; display: flex; flex-wrap: wrap; gap: 6px; margin-top: -6px; padding: 0 17px 13px; }
+
+  .citation { display: inline-flex; align-items: center; gap: 5px; min-height: 26px; padding: 3px 9px; border: 1px solid #cfd9c8; border-radius: 6px; color: var(--green); background: var(--green-soft); font-family: var(--mono); font-size: 10px; white-space: nowrap; }
+  .citation:hover { border-color: var(--green); }
+  .citation .eid { color: var(--red); font-weight: 700; }
+
+  .info-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+  .info-card { padding: 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--sheet); }
+  .info-card h3 { margin: 0 0 9px; font-size: 12px; color: var(--green); }
+  .info-card p { margin: 0; color: var(--ink-2); font-size: 12px; line-height: 1.8; }
+
+  /* ── 观点矩阵 ─────────────────────── */
+  .toolbar-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+  .filter-button { min-height: 31px; padding: 6px 12px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); background: var(--sheet); font-size: 11px; }
+  .filter-button.active { color: var(--green); border-color: #b9c8ae; background: var(--green-soft); font-weight: 650; }
+  .template-button { margin-left: auto; }
+  .difference-card { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: stretch; gap: 14px; padding: 18px; margin-bottom: 12px; border: 1px solid #e3c9bd; border-left: 4px solid var(--red); border-radius: 11px; background: #fbf3ec; }
+  .difference-card[data-rel="condition"] { border-color: #e4d3ac; border-left-color: var(--amber); background: #fbf6e9; }
+  .difference-tag { position: absolute; }
+  .difference-head { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; font-size: 11px; }
+  .rel-tag { padding: 3px 9px; border-radius: 5px; color: #fdf6ea; background: var(--red); font-size: 10px; font-weight: 700; letter-spacing: .05em; }
+  .difference-card[data-rel="condition"] .rel-tag { background: var(--amber); }
+  .difference-dim { color: var(--muted); }
+  .difference-side strong { display: block; margin-bottom: 6px; font-size: 12.5px; line-height: 1.6; }
+  .difference-side p { margin: 0 0 8px; color: var(--ink-2); font-size: 11.5px; line-height: 1.7; }
+  .difference-vs { align-self: center; color: var(--red); font-family: var(--serif); font-size: 15px; font-weight: 700; }
+  .difference-card[data-rel="condition"] .difference-vs { color: var(--amber); }
+
+  .matrix-scroll { max-block-size: 60vh; overflow: auto; border: 1px solid var(--line); border-radius: 11px; background: var(--sheet); }
+  .matrix-table { width: 100%; min-width: 980px; border-collapse: separate; border-spacing: 0; font-size: 11px; }
+  .matrix-table caption { padding: 0 0 12px; text-align: left; color: var(--muted); }
+  .matrix-table th, .matrix-table td { min-width: 148px; padding: 12px 13px; border-bottom: 1px solid var(--line-soft); border-right: 1px solid var(--line-soft); vertical-align: top; text-align: left; }
+  .matrix-table thead th { position: sticky; top: 0; z-index: 3; background: var(--paper-deep); font-family: var(--mono); font-size: 10.5px; }
+  .matrix-table tbody th { position: sticky; left: 0; z-index: 2; min-width: 118px; background: var(--paper); font-family: var(--serif); font-size: 13px; }
+  .matrix-table thead th:first-child { left: 0; z-index: 4; }
+  .matrix-cell { width: 100%; padding: 0; border: 0; background: transparent; text-align: left; }
+  .matrix-cell:hover .cell-title { color: var(--green); }
+  .cell-title { display: block; color: var(--ink-2); line-height: 1.65; }
+  .cell-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin-top: 8px; color: var(--muted); font-size: 9.5px; font-family: var(--mono); }
+  .stance { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 4px; font-family: var(--sans); font-size: 9.5px; font-weight: 650; }
+  .stance-support { color: var(--green); background: var(--green-soft); }
+  .stance-difference { color: var(--amber); background: var(--amber-soft); }
+  .stance-conflict { color: var(--red); background: var(--red-soft); }
+  .stance-empty { color: var(--muted); background: var(--paper-deep); }
+
+  /* ── 研究材料 / 证据 / 疑问 ────────── */
+  .research-banner { padding: 20px 22px; border-left: 4px solid var(--green); border-radius: 0 11px 11px 0; background: var(--green-soft); }
+  .research-banner h2 { margin: 0 0 8px; font-family: var(--serif); font-size: 19px; }
+  .research-banner p { margin: 0; color: var(--ink-2); font-size: 12px; line-height: 1.8; }
+  .use-grid, .evidence-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .use-card, .evidence-card, .question-card { padding: 17px; border: 1px solid var(--line); border-radius: 11px; background: var(--sheet); }
+  .use-card-top, .evidence-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 11px; }
+  .relevance { font-size: 10px; font-weight: 700; color: var(--red); }
+  .use-card h3 { margin: 0 0 8px; font-family: var(--serif); font-size: 16.5px; line-height: 1.55; }
+  .use-card > p, .evidence-card p { color: var(--muted); font-size: 11.5px; line-height: 1.8; }
+  .use-card dl { display: grid; grid-template-columns: 60px 1fr; gap: 7px; margin: 13px 0; font-size: 11.5px; line-height: 1.7; }
+  .use-card dt { color: var(--faint); }
+  .use-card dd { margin: 0; color: var(--ink-2); }
+  .evidence-card { border-left: 3px solid var(--green); }
+  .evidence-card[data-kind="疑问"] { border-left-color: var(--amber); }
+  .evidence-card[data-kind="反驳"] { border-left-color: var(--red); }
+  .evidence-card[data-kind="定义"] { border-left-color: var(--ink-2); }
+  .eid-tag { font-family: var(--mono); font-size: 9.5px; color: var(--muted); }
+  .evidence-quote { margin: 10px 0; color: var(--ink-2); font-family: var(--serif); font-size: 14.5px; line-height: 1.85; }
+  .support-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 10.5px; color: var(--muted); }
+  .support-row select { padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); font-size: 10.5px; color: var(--ink-2); }
+  .evidence-links { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 12px; }
+  .question-card { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 12px; margin-bottom: 10px; }
+  .question-state { width: 9px; height: 9px; margin-top: 7px; border: 2px solid var(--amber); border-radius: 50%; }
+  .question-state.resolved { border-color: var(--green); background: var(--green); }
+  .question-card h3 { margin: 0 0 7px; font-size: 13.5px; line-height: 1.6; }
+  .question-card p { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.7; }
+  .understanding-box { margin-top: 22px; padding: 20px; border: 1px solid #cfd9c8; border-radius: 11px; background: var(--green-soft); }
+  .understanding-box h3 { margin: 0 0 6px; font-family: var(--serif); font-size: 16px; }
+  .understanding-box p { color: var(--ink-2); font-size: 11.5px; line-height: 1.75; }
+  .field-label { display: block; margin-bottom: 7px; color: var(--ink-2); font-size: 12px; font-weight: 600; }
+  textarea, select, input[type="text"], input[type="password"] { border: 1px solid var(--faint); border-radius: 8px; color: var(--ink); background: var(--sheet); }
+  textarea { width: 100%; resize: vertical; min-height: 90px; padding: 11px; line-height: 1.7; }
+  .diagnosis { margin-top: 14px; padding: 14px; border-left: 3px solid var(--amber); border-radius: 0 8px 8px 0; background: var(--amber-soft); font-size: 12.5px; line-height: 1.85; }
+
+  /* ── PDF 原文 ─────────────────────── */
+  .pdf-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+  .pdf-layout { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 18px; }
+  .annotation-rail { padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--sheet); height: max-content; }
+  .annotation-rail h3 { margin: 0 0 12px; font-size: 11px; }
+  .annotation-rail ul { display: grid; gap: 9px; margin: 0; padding: 0; list-style: none; color: var(--muted); font-size: 10.5px; }
+  .pdf-page { max-width: 740px; margin: 0 auto; padding: 48px 56px; border: 1px solid #d8cfba; background: var(--sheet); box-shadow: 0 10px 30px rgba(46, 39, 24, .1); font-family: var(--serif); }
+  .pdf-page h2 { margin: 0 0 6px; text-align: center; font-size: 21px; line-height: 1.55; }
+  .pdf-page .pdf-authors { margin-bottom: 32px; color: var(--muted); text-align: center; font-size: 11px; font-family: var(--sans); }
+  .pdf-page h3 { margin: 26px 0 10px; font-size: 15px; }
+  .pdf-page p { font-size: 14.5px; line-height: 2.1; text-align: justify; }
+  .pdf-page .highlight { padding: 2px 0; background: linear-gradient(transparent 55%, var(--mark) 55%); border-bottom: 1.5px solid #d9a821; cursor: pointer; }
+  .pdf-page .ai-ref { padding: 2px 0; border-bottom: 1.5px dashed var(--green); cursor: pointer; }
+  .selection-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-bottom: 14px; padding: 10px 13px; border: 1px solid #cfd9c8; border-radius: 9px; background: var(--green-soft); }
+  .selection-actions span { margin-right: auto; color: var(--green); font-size: 11px; font-weight: 600; }
+
+  /* ── 右侧 Agent ───────────────────── */
+  .agent { min-width: 0; min-height: 0; display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto auto; background: var(--sheet); border-left: 1px solid var(--line); }
+  .agent-header { display: flex; align-items: center; justify-content: space-between; padding: 16px 16px 10px; }
+  .agent-title { display: flex; align-items: center; gap: 10px; }
+  .agent-orb { width: 32px; height: 32px; display: grid; place-items: center; border-radius: 8px; color: #fdf6ea; background: var(--green); }
+  .agent-header h2 { margin: 0; font-family: var(--serif); font-size: 16.5px; }
+  .agent-header p { margin: 2px 0 0; color: var(--muted); font-size: 10px; }
+  .agent-scope { display: flex; align-items: center; gap: 8px; margin: 0 16px 12px; }
+  .agent-scope label { color: var(--muted); font-size: 10px; white-space: nowrap; }
+  .agent-scope select { min-width: 0; width: 100%; padding: 7px 9px; font-size: 11px; }
+  .chat-log { min-height: 0; overflow-y: auto; padding: 4px 16px 16px; }
+  .message { max-width: 96%; margin-bottom: 13px; padding: 12px 13px; border: 1px solid var(--line); border-radius: 11px; background: var(--paper); font-size: 12.5px; line-height: 1.8; }
+  .message.user { margin-left: 30px; color: #fdf6ea; border-color: var(--green); background: var(--green); }
+  .message p { margin: 0 0 7px; }
+  .message p:last-child { margin-bottom: 0; }
+  .message-meta { display: block; margin-bottom: 6px; color: var(--muted); font-family: var(--mono); font-size: 9px; letter-spacing: .08em; }
+  .message.user .message-meta { color: #cfe0cf; }
+  .message .citation { margin: 5px 5px 0 0; background: var(--sheet); }
+  .tool-trace { margin: 8px 0; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--sheet); font-family: var(--mono); font-size: 10px; }
+  .tool-trace summary { padding: 7px 10px; cursor: pointer; color: var(--muted); list-style: none; }
+  .tool-trace summary::before { content: "▸ "; color: var(--green); }
+  .tool-trace[open] summary::before { content: "▾ "; }
+  .tool-trace ul { margin: 0; padding: 4px 12px 10px 22px; color: var(--ink-2); }
+  .tool-trace li { margin: 4px 0; }
+  .tool-trace .ok { color: var(--green); }
+  .msg-tokens { display: block; margin-top: 8px; color: var(--faint); font-family: var(--mono); font-size: 9px; }
+  .quick-prompts { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 16px 10px; }
+  .quick-prompt { padding: 6px 9px; border: 1px solid var(--line); border-radius: 7px; color: var(--muted); background: var(--paper); font-size: 10.5px; }
+  .quick-prompt:hover { color: var(--green); border-color: #b9c8ae; }
+  .composer { padding: 12px 16px 15px; border-top: 1px solid var(--line); }
+  .composer label { display: block; margin-bottom: 7px; color: var(--ink-2); font-size: 11px; font-weight: 600; }
+  .composer textarea { min-height: 74px; max-height: 150px; font-size: 12.5px; }
+  .composer-bottom { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 9px; }
+  .composer-hint { color: var(--faint); font-size: 9.5px; }
+
+  .statusbar { position: relative; z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 28px; padding: 5px 15px; border-top: 1px solid var(--line); color: var(--muted); background: var(--paper-deep); font-family: var(--mono); font-size: 9.5px; }
+  .statusbar span { display: inline-flex; align-items: center; gap: 6px; }
+
+  .report-output { margin-top: 26px; padding: 26px; border: 1px solid #cfd9c8; border-radius: 12px; background: var(--sheet); }
+  .report-output h2 { margin: 0 0 14px; font-family: var(--serif); font-size: 22px; }
+  .report-output h3 { margin: 20px 0 8px; font-size: 13.5px; color: var(--green); }
+  .report-output p, .report-output li { color: var(--ink-2); font-family: var(--serif); font-size: 14px; line-height: 1.95; }
+
+  dialog { width: min(560px, calc(100vw - 32px)); padding: 0; border: 1px solid var(--line); border-radius: 14px; color: var(--ink); background: var(--paper); box-shadow: var(--shadow); }
+  dialog::backdrop { background: rgba(26, 22, 14, .45); }
+  .dialog-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 20px 22px 10px; }
+  .dialog-header h2 { margin: 0; font-family: var(--serif); font-size: 20px; }
+  .dialog-body { padding: 0 22px 20px; }
+  .dialog-body p { color: var(--muted); font-size: 12px; line-height: 1.8; }
+  .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 14px 22px; border-top: 1px solid var(--line); background: var(--paper-deep); }
+  .dialog-field { margin: 14px 0; }
+  .dialog-field select, .dialog-field input { width: 100%; padding: 9px; }
+  .check-list { display: grid; gap: 10px; margin: 16px 0; }
+  .check-list label { display: flex; align-items: center; gap: 8px; color: var(--ink-2); font-size: 12.5px; }
+  .task-list { display: grid; gap: 8px; }
+  .task-row { display: grid; grid-template-columns: 44px 1fr auto; gap: 10px; align-items: center; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; font-size: 11.5px; }
+  .task-row small { color: var(--muted); font-family: var(--mono); font-size: 9.5px; }
+  .task-row .mono { font-family: var(--mono); color: var(--green); font-weight: 700; }
+
+  .toast { position: fixed; z-index: 1000; left: 50%; bottom: 46px; transform: translateX(-50%); max-width: calc(100vw - 32px); padding: 11px 16px; border-radius: 9px; color: #fdf6ea; background: var(--green-ink); box-shadow: var(--shadow); font-size: 12px; }
+  .backdrop { position: fixed; z-index: 35; inset: 0; border: 0; background: rgba(26, 22, 14, .35); }
+
+  @media (max-width: 1280px) {
+    .app-shell { grid-template-columns: 224px minmax(0, 1fr) 350px; }
+    .project-local, .scope-pill { display: none; }
+    .panel { padding-inline: 20px; }
+    .hero-actions { flex-direction: column; }
+    .pipeline-steps { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .step::after { display: none; }
+  }
+  @media (max-width: 1060px) {
+    .app-shell { grid-template-columns: 224px minmax(0, 1fr); }
+    .agent { position: fixed; z-index: 40; top: 0; right: 0; bottom: 0; width: min(400px, 94vw); transform: translateX(103%); transition: transform .22s ease-out; box-shadow: var(--shadow); }
+    body.agent-open .agent { transform: translateX(0); }
+    .agent-toggle { display: inline-flex; }
+    .token-chip { display: none; }
+    .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 760px) {
+    .app-shell { grid-template-columns: minmax(0, 1fr); }
+    .library { position: fixed; z-index: 40; top: 0; left: 0; bottom: 0; width: min(290px, 88vw); transform: translateX(-103%); transition: transform .22s ease-out; box-shadow: var(--shadow); }
+    body.library-open .library { transform: translateX(0); }
+    .library-toggle { display: inline-flex; }
+    .brand-sub, .project-meta { display: none; }
+    .topbar { padding-inline: 10px; gap: 10px; }
+    .workspace-header { padding: 16px 16px 0; }
+    .workspace-title-row { display: block; }
+    .workspace-title-row > .button { margin-top: 10px; }
+    .panel { padding: 18px 15px 32px; }
+    .tabs { gap: 20px; }
+    .paper-hero { display: block; padding: 18px; }
+    .hero-actions { flex-direction: row; margin-top: 15px; }
+    .summary-item { grid-template-columns: 26px minmax(0, 1fr); padding: 14px; }
+    .summary-foot { grid-column: 1 / -1; }
+    .info-grid, .use-grid, .evidence-grid { grid-template-columns: 1fr; }
+    .difference-card { grid-template-columns: 1fr; }
+    .difference-vs { display: none; }
+    .pipeline-steps { grid-template-columns: 1fr 1fr; }
+    .pdf-layout { grid-template-columns: 1fr; }
+    .annotation-rail { display: none; }
+    .pdf-page { padding: 30px 24px; }
+    .question-card { grid-template-columns: auto minmax(0, 1fr); }
+    .question-card .button { grid-column: 2; justify-self: start; }
+    .matrix-scroll { border: 0; border-radius: 0; overflow: visible; max-block-size: none; background: transparent; }
+    .matrix-table, .matrix-table tbody, .matrix-table tr, .matrix-table th, .matrix-table td { display: block; min-width: 0; width: 100%; }
+    .matrix-table { min-width: 0; }
+    .matrix-table thead { display: none; }
+    .matrix-table tr { margin-bottom: 14px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--sheet); }
+    .matrix-table tbody th { background: var(--paper-deep); }
+    .matrix-table td { border-right: 0; }
+    .matrix-table td::before { content: attr(data-label); display: block; margin-bottom: 5px; color: var(--red); font-family: var(--mono); font-size: 9.5px; font-weight: 700; }
+    .statusbar span:last-child { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; }
+  }
+</style>
+<link rel="stylesheet" href="simplified.css">
+</head>
+<body>
+<a class="skip-link" href="#workspace">跳到主工作区</a>
+<svg width="0" height="0" class="visually-hidden" aria-hidden="true">
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
+  <symbol id="i-table" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 4v16"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 2 9 5-9 5-9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></symbol>
+  <symbol id="i-note" viewBox="0 0 24 24"><path d="M4 4a2 2 0 0 1 2-2h9l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><path d="M14 2v6h6M8 12h8M8 16h5"/></symbol>
+  <symbol id="i-question" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.6 9a2.5 2.5 0 1 1 4.2 1.8c-1.1.9-1.8 1.3-1.8 3M12 17h.01"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-task" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 1.5 5.5L19 10l-5.5 1.5L12 17l-1.5-5.5L5 10l5.5-1.5zM19 16l.7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5h0a1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v0a1.7 1.7 0 0 0 1.5 1h.1a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+</svg>
+
+<header class="topbar">
+  <button class="icon-button panel-toggle library-toggle" id="library-toggle" aria-label="打开文献导航"><svg class="icon"><use href="#i-menu"/></svg></button>
+  <div class="brand">
+    <div class="seal" aria-hidden="true">研</div>
+    <div><div class="brand-name">CoScience</div><span class="brand-sub">文献群组解析智能体</span></div>
+  </div>
+  <div class="project-meta">
+    <span class="project-name">AI 反馈与大学生写作修订</span>
+    <span class="project-local">本地项目 · 6 篇文献 · 检查点已保存</span>
+  </div>
+  <div class="top-actions">
+    <span class="token-chip" title="本项目累计模型用量">TOKEN <b>86.4k</b> · 本轮 0</span>
+    <span class="scope-pill"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-file"/></svg>仅当前文献包</span>
+    <button class="icon-button" id="task-open" title="任务与检查点"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-task"/></svg><span class="button-label">任务</span></button>
+    <button class="icon-button" id="settings-open" title="模型与本机设置"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-gear"/></svg></button>
+    <button class="icon-button panel-toggle agent-toggle" id="agent-toggle" aria-label="打开 Agent" aria-controls="agent-panel" aria-expanded="false"><svg class="icon icon-sm"><use href="#i-panel"/></svg></button>
+  </div>
+</header>
+
+<div class="app-shell">
+  <aside class="library" id="library-panel" aria-label="文献与导航">
+    <p class="nav-section">研究工作台</p>
+    <nav aria-label="主要功能">
+      <ul class="nav-list">
+        <li><button class="nav-item home-nav active" id="new-task" data-view="home"><svg class="icon"><use href="#i-plus"/></svg>新任务</button></li>
+        <li><button class="nav-item" data-view="overview"><svg class="icon"><use href="#i-grid"/></svg>精读概览</button></li>
+        <li><button class="nav-item" data-view="matrix"><svg class="icon"><use href="#i-table"/></svg>观点矩阵<span class="count">2</span></button></li>
+        <li><button class="nav-item" data-view="material"><svg class="icon"><use href="#i-layers"/></svg>研究材料</button></li>
+        <li><button class="nav-item" data-view="evidence"><svg class="icon"><use href="#i-note"/></svg>证据与笔记<span class="count" id="evidence-count">4</span></button></li>
+        <li><button class="nav-item" data-view="questions"><svg class="icon"><use href="#i-question"/></svg>我的疑问<span class="count">3</span></button></li>
+      </ul>
+    </nav>
+    <div class="section-heading"><h2>文献列表</h2><span class="dark-pill">6 篇</span></div>
+    <ul class="paper-list" id="paper-list"></ul>
+    <div class="library-bottom">
+      <label class="import-button" for="pdf-input"><svg class="icon icon-sm"><use href="#i-plus"/></svg>导入 PDF</label>
+      <input id="pdf-input" class="visually-hidden" type="file" accept="application/pdf" multiple>
+      <p class="local-note">全部数据保存在本机；解析、缓存与检索均本地完成，仅推理调用模型 API。</p>
+    </div>
+  </aside>
+
+  <main class="workspace" id="workspace" tabindex="-1" aria-label="CoScience 文献研究工作台">
+    <div class="workspace-header" hidden>
+      <div class="workspace-title-row">
+        <div>
+          <p class="eyebrow">LITERATURE WORKSPACE · 本地运行</p>
+          <h1 id="workspace-title" tabindex="-1">AI 反馈与大学生写作修订</h1>
+          <p class="workspace-subtitle">研究方向：<b>教育技术</b> · 当前研究问题：<b>AI 反馈如何影响大学生的写作修订行为？</b></p>
+        </div>
+        <button class="button" id="export-demo"><svg class="icon icon-sm"><use href="#i-download"/></svg>导出结果</button>
+      </div>
+      <div class="tabs" role="tablist" aria-label="文献工作区">
+        <button class="tab" role="tab" id="overview-tab" data-view="overview" aria-selected="true">精读概览</button>
+        <button class="tab" role="tab" id="matrix-tab" data-view="matrix" aria-selected="false" tabindex="-1">观点矩阵</button>
+        <button class="tab" role="tab" id="material-tab" data-view="material" aria-selected="false" tabindex="-1">研究材料</button>
+        <button class="tab" role="tab" id="pdf-tab" data-view="pdf" aria-selected="false" tabindex="-1">PDF 原文</button>
+      </div>
+    </div>
+
+    <section class="panel home-panel" id="panel-home" data-panel="home" aria-label="文献 Agent 对话">
+      <div class="home-shell" id="home-shell">
+        <div class="home-welcome" id="home-welcome">
+          <div class="home-symbol" aria-hidden="true">研</div>
+          <h1 id="home-title">晚上好，Rainbear</h1>
+          <p>我是 CoScience 文献研究 Agent。<br>上传一组文献，或直接问我一个研究问题。</p>
+        </div>
+        <div class="home-chat-log" id="home-chat-log" aria-live="off" hidden></div>
+        <div class="home-task-chips" id="home-task-chips" aria-label="文献任务">
+          <button type="button" data-view="overview"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-file"/></svg>精读文献包</button>
+          <button type="button" data-view="matrix"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-table"/></svg>比较文献观点</button>
+          <button type="button" data-view="material"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-layers"/></svg>提炼研究材料</button>
+          <button type="button" data-home-question="P1 和 P3 的观点有什么差异？"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-chat"/></svg>继续上次提问</button>
+        </div>
+        <form class="home-composer" id="home-composer-form" aria-labelledby="home-input-label">
+          <label id="home-input-label" for="home-composer-input">向文献 Agent 提问</label>
+          <div class="home-input-wrap">
+            <textarea id="home-composer-input" name="message" aria-describedby="home-input-hint" placeholder="例如：这 6 篇论文对 AI 反馈的结论一致吗？"></textarea>
+            <div class="home-input-bottom">
+              <button type="button" class="home-attach" id="home-attach"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-plus"/></svg>添加文献</button>
+              <span id="home-input-hint">当前文献包 · 6 篇</span>
+              <button type="submit" class="home-send" aria-label="发送消息"><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button>
+            </div>
+          </div>
+        </form>
+        <p class="home-footnote" id="home-footnote">本地处理 · 原文证据可回溯 · 不主动生成精读报告</p>
+      </div>
+    </section>
+
+    <!-- 精读概览 -->
+    <section class="panel" id="panel-overview" data-panel="overview" aria-labelledby="overview-tab" hidden>
+      <div class="pipeline" aria-label="首轮精读固定工作流">
+        <div class="pipeline-head">
+          <div><h2>首轮精读工作流</h2><p>固定流程保证覆盖与时限 · 每阶段保存检查点，异常退出后可续跑</p></div>
+          <span class="soft-pill">04:12 完成</span>
+        </div>
+        <div class="pipeline-steps" id="pipeline-steps"></div>
+        <div class="pipeline-foot">
+          <span>检查点 <b>30/30</b> 已保存</span>
+          <span>模型调用 <b>14 次</b></span>
+          <span>Token <b>86.4k</b>（输入 71.2k · 输出 15.2k）</span>
+          <span>解析器 pdf-parse v3 · 提示词 v2.1</span>
+        </div>
+      </div>
+
+      <div class="metrics">
+        <div class="metric"><span class="metric-value">6</span><span class="metric-label">已解析文献</span></div>
+        <div class="metric"><span class="metric-value">30</span><span class="metric-label">五句话摘要</span></div>
+        <div class="metric"><span class="metric-value">2</span><span class="metric-label">真实观点差异</span></div>
+        <div class="metric"><span class="metric-value">41<em> 条</em></span><span class="metric-label">已核验证据</span></div>
+      </div>
+
+      <article class="paper-hero">
+        <div>
+          <div class="paper-kicker"><span id="current-paper-id">P2</span><span>·</span><span>单篇精读</span><span class="soft-pill">已核验</span></div>
+          <h2 id="current-paper-title"></h2>
+          <p class="paper-byline" id="current-paper-meta"></p>
+        </div>
+        <div class="hero-actions">
+          <button class="button" data-view="pdf"><svg class="icon icon-sm"><use href="#i-file"/></svg>继续阅读 · p.6</button>
+          <button class="button button-primary" id="generate-report"><svg class="icon icon-sm"><use href="#i-spark"/></svg>生成精读报告</button>
+        </div>
+      </article>
+
+      <section class="content-section" aria-labelledby="summary-heading">
+        <div class="content-heading"><h2 id="summary-heading">五句话摘要</h2><p>严格 5 句 · 每句关联原文证据</p></div>
+        <div class="summary-list" id="summary-list"></div>
+      </section>
+
+      <section class="content-section">
+        <div class="content-heading"><h2>核心理解框架</h2><p>贡献 · 方法 · 边界</p></div>
+        <div class="info-grid">
+          <article class="info-card"><h3>核心贡献</h3><p id="paper-contribution"></p></article>
+          <article class="info-card"><h3>研究设计</h3><p id="paper-method"></p></article>
+          <article class="info-card"><h3>适用边界</h3><p id="paper-boundary"></p></article>
+        </div>
+      </section>
+
+      <article class="report-output" id="report-output" hidden>
+        <div class="content-heading"><h2>单篇精读报告</h2><button class="text-button" id="report-close">关闭报告</button></div>
+        <p class="eyebrow">ON-DEMAND READING REPORT · 按需生成</p>
+        <h2 id="report-paper-title"></h2>
+        <h3>一、研究问题与核心观点</h3>
+        <p id="report-argument"></p>
+        <h3>二、论证与研究设计</h3>
+        <p>论文通过样本分组、写作任务和修订文本分析建立论证链条。方法部分明确了数据收集流程，但跨课程和跨语言环境的适用性仍需谨慎。</p>
+        <h3>三、关键证据与使用边界</h3>
+        <ul>
+          <li>主要结果与对应证据：<button class="citation" data-open-pdf="P2·PDF p.8"><span class="eid">E-218</span> P2 · p.8</button></li>
+          <li>样本与实验条件：<button class="citation" data-open-pdf="P2·Table 1 · p.6"><span class="eid">E-211</span> P2 · 表1 · p.6</button></li>
+          <li>局限由作者明确讨论；Agent 的用途建议单独标记，不与原文混写。</li>
+        </ul>
+      </article>
+    </section>
+
+    <!-- 观点矩阵 -->
+    <section class="panel" id="panel-matrix" data-panel="matrix" aria-labelledby="matrix-tab" hidden>
+      <div class="content-heading"><div><h2>跨文献观点矩阵</h2><p>区分真实冲突与研究条件差异 · 点击单元格追问 Agent</p></div><span class="soft-pill">2 组真实差异</span></div>
+      <div class="toolbar-row" aria-label="矩阵筛选">
+        <button class="filter-button active" data-matrix-filter="all">全部维度</button>
+        <button class="filter-button" data-matrix-filter="difference">只看差异</button>
+        <button class="filter-button" data-matrix-filter="conflict">只看冲突</button>
+        <button class="filter-button" data-matrix-filter="review">证据不足</button>
+        <button class="button button-quiet template-button" id="template-open">教育研究模板 v2</button>
+      </div>
+
+      <article class="difference-card" data-rel="conflict">
+        <div class="difference-head"><span class="rel-tag">真实差异 ①</span><span class="difference-dim">分歧维度：学习效果的定义 · 双方证据完整</span></div>
+        <div class="difference-side">
+          <strong>P1 · 即时 AI 反馈整体提升修订质量</strong>
+          <p>八周准实验中即时反馈组内容修订数量显著增加，结论指向“整体有效”。</p>
+          <button class="citation" data-open-pdf="P1·PDF p.8"><span class="eid">E-108</span> P1 · p.8</button>
+        </div>
+        <span class="difference-vs">≠</span>
+        <div class="difference-side">
+          <strong>P3 · 效果取决于反馈层级</strong>
+          <p>渐进提示组独立写作表现优于直接答案组；“有效”仅在保留学习者决策空间时成立。</p>
+          <button class="citation" data-open-pdf="P3·PDF p.7"><span class="eid">E-307</span> P3 · p.7</button>
+        </div>
+      </article>
+
+      <article class="difference-card" data-rel="condition">
+        <div class="difference-head"><span class="rel-tag">条件差异 ②</span><span class="difference-dim">非矛盾：研究条件不同 · 不可直接比较</span></div>
+        <div class="difference-side">
+          <strong>P1 · 即时反馈提升单位时间修订次数</strong>
+          <p>结论基于结构化课程的长期干预，观察修订质量。</p>
+          <button class="citation" data-open-pdf="P1·PDF p.8"><span class="eid">E-108</span> P1 · p.8</button>
+        </div>
+        <span class="difference-vs">≠</span>
+        <div class="difference-side">
+          <strong>P5 · 延迟反馈组出现更多自我检查</strong>
+          <p>交叉任务设计观察短期投入方式，测量指标与干预周期均不同。</p>
+          <button class="citation" data-open-pdf="P5·PDF p.9"><span class="eid">E-509</span> P5 · p.9</button>
+        </div>
+      </article>
+
+      <div class="content-section">
+        <div class="matrix-scroll" tabindex="0" role="region" aria-label="六篇论文观点对比矩阵">
+          <table class="matrix-table" id="matrix-table">
+            <caption>研究问题、方法、结果与适用边界对比 · 每个非空单元格关联 Evidence ID</caption>
+            <thead><tr><th scope="col">比较维度</th><th scope="col">P1</th><th scope="col">P2</th><th scope="col">P3</th><th scope="col">P4</th><th scope="col">P5</th><th scope="col">P6</th></tr></thead>
+            <tbody id="matrix-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 研究材料 -->
+    <section class="panel" id="panel-material" data-panel="material" aria-labelledby="material-tab" hidden>
+      <div class="research-banner">
+        <p class="eyebrow">RESEARCH-ORIENTED EXTRACTION</p>
+        <h2>AI 反馈如何影响大学生的写作修订行为？</h2>
+        <p>按研究问题而非论文顺序组织；保留相反证据与限制条件；推断性建议单独标记，不冒充论文原话。</p>
+      </div>
+      <div class="toolbar-row content-section" aria-label="研究材料视图">
+        <button class="filter-button active">按论文组织</button>
+        <button class="filter-button">按研究问题组织</button>
+        <button class="button button-quiet template-button" id="template-open-2">编辑提取模板</button>
+      </div>
+      <div class="use-grid">
+        <article class="use-card">
+          <div class="use-card-top"><span class="soft-pill">P2 · 高相关</span><span class="relevance">方法可借鉴</span></div>
+          <h3>分层反馈与写作修订深度</h3>
+          <p>可用于构建“反馈类型—修订深度”的研究变量，并提供写作任务和文本分析流程的参考。</p>
+          <dl><dt>可用内容</dt><dd>提示式反馈、直接反馈与对照组设计</dd><dt>使用边界</dt><dd>样本来自单一课程，不宜直接外推至所有学科</dd><dt>深读建议</dt><dd>优先精读 §3 方法与 §5 结果</dd></dl>
+          <button class="citation" data-open-pdf="P2·PDF p.6"><span class="eid">E-211</span> P2 · p.6 · 方法章节</button>
+        </article>
+        <article class="use-card">
+          <div class="use-card-top"><span class="soft-pill">P4 · 高相关</span><span class="relevance">理论可借鉴</span></div>
+          <h3>学习者能动性与反馈采纳</h3>
+          <p>为“为什么相同反馈产生不同修订行为”提供解释框架，也可用于设计访谈提纲。</p>
+          <dl><dt>可用内容</dt><dd>自我效能、反馈评价与修订决策</dd><dt>相反证据</dt><dd>质性结果不能被表述为普遍因果结论</dd></dl>
+          <button class="citation" data-open-pdf="P4·PDF p.4"><span class="eid">E-404</span> P4 · p.4 · 理论框架</button>
+        </article>
+        <article class="use-card">
+          <div class="use-card-top"><span class="soft-pill">P5 · 中相关</span><span class="relevance">结果可对比</span></div>
+          <h3>反馈时效与修订投入</h3>
+          <p>提供延迟反馈对照数据，可补充解释即时反馈的效果及其条件。</p>
+          <dl><dt>可用内容</dt><dd>反馈时间点与修订投入时长</dd><dt>缺失信息</dt><dd>未报告长期写作能力的保持效果</dd></dl>
+          <button class="citation" data-open-pdf="P5·PDF p.9"><span class="eid">E-509</span> P5 · p.9 · 结果章节</button>
+        </article>
+        <article class="use-card">
+          <div class="use-card-top"><span class="soft-pill">P6 · 高相关</span><span class="relevance">需重点复核</span></div>
+          <h3>直接答案可能诱发反馈依赖</h3>
+          <p>作为挑战研究设想的证据，提醒实验设计区分“文本质量提升”与“独立写作能力”。</p>
+          <dl><dt>可用内容</dt><dd>反馈依赖、独立修订和提示层级</dd><dt>使用边界</dt><dd>短期行为指标不能直接等同于学习能力下降</dd></dl>
+          <button class="citation" data-open-pdf="P6·PDF p.7"><span class="eid">E-607</span> P6 · p.7 · 讨论章节</button>
+        </article>
+      </div>
+    </section>
+
+    <!-- 证据与笔记 -->
+    <section class="panel" id="panel-evidence" data-panel="evidence" aria-label="证据与笔记" hidden>
+      <div class="content-heading"><div><h2>证据与轻量研究笔记</h2><p>AI 引用与用户批注分开保存 · 支持双向回链</p></div><span class="soft-pill">41 条已核验</span></div>
+      <div class="toolbar-row" aria-label="证据筛选">
+        <button class="filter-button active" data-evidence-filter="all">全部证据</button>
+        <button class="filter-button" data-evidence-filter="支持">支持</button>
+        <button class="filter-button" data-evidence-filter="反驳">反驳</button>
+        <button class="filter-button" data-evidence-filter="疑问">疑问</button>
+        <button class="filter-button" data-evidence-filter="定义">定义</button>
+      </div>
+      <div class="evidence-grid" id="evidence-grid"></div>
+    </section>
+
+    <!-- 我的疑问 -->
+    <section class="panel" id="panel-questions" data-panel="questions" aria-label="我的疑问" hidden>
+      <div class="content-heading"><div><h2>我的疑问</h2><p>由你的问题驱动 · Agent 不自动生成复习题</p></div><span class="soft-pill">2 个未解决</span></div>
+      <div class="toolbar-row" aria-label="疑问筛选">
+        <button class="filter-button active" data-question-filter="all">全部疑问</button>
+        <button class="filter-button" data-question-filter="open">未解决</button>
+        <button class="filter-button" data-question-filter="partial">部分解决</button>
+        <button class="filter-button" data-question-filter="resolved">已解决</button>
+      </div>
+      <div id="question-list">
+        <article class="question-card" data-status="open"><span class="question-state"></span><div><h3>为什么 P2 和 P5 的样本差异会影响 AI 反馈结论？</h3><p>最后追问：昨天 · 关联证据 4 条 · 未解决</p></div><button class="button continue-question" data-question="请继续解释 P2 和 P5 的样本差异如何影响结论。">继续对话</button></article>
+        <article class="question-card" data-status="partial"><span class="question-state"></span><div><h3>直接反馈究竟提高了文本质量，还是削弱了独立写作能力？</h3><p>已阅读 2 篇相反证据 · 部分解决</p></div><button class="button continue-question" data-question="直接反馈和独立写作能力之间有什么区别？">继续对话</button></article>
+        <article class="question-card" data-status="resolved"><span class="question-state resolved"></span><div><h3>P3 的提示式反馈具体指什么？</h3><p>已定位 P3 · p.4 · 已解决</p></div><button class="button continue-question" data-question="请再解释一下 P3 的提示式反馈。">查看对话</button></article>
+      </div>
+      <section class="understanding-box" aria-labelledby="understanding-title">
+        <h3 id="understanding-title">提交我的理解</h3>
+        <p>主动输入你的理解，Agent 才会诊断遗漏——只指出有原文依据的真实遗漏。</p>
+        <label class="field-label" for="understanding-input">我对当前文献包的理解</label>
+        <textarea id="understanding-input">AI 反馈能提升所有学生的写作质量，而且反馈越直接，学生学得越好。</textarea>
+        <div class="composer-bottom"><span class="composer-hint">诊断将关联 P3 与 P6 的相反证据</span><button class="button button-primary" id="diagnose-button">分析我的理解</button></div>
+        <div class="diagnosis" id="diagnosis-output" hidden><strong>发现 1 处真实遗漏：</strong>你忽略了反馈层级与学习者差异。P3 的渐进提示组在独立写作中优于直接答案组，P6 也报告了高频直接反馈与依赖相关，因此“越直接越好”并不成立。<br>
+          <button class="citation" data-open-pdf="P3·PDF p.7"><span class="eid">E-307</span> P3 · p.7</button>
+          <button class="citation" data-open-pdf="P6·PDF p.7"><span class="eid">E-607</span> P6 · p.7</button><br>
+          进一步思考：文本质量提升，是否等于独立写作能力提高？</div>
+      </section>
+    </section>
+
+    <!-- PDF 原文 -->
+    <section class="panel" id="panel-pdf" data-panel="pdf" aria-labelledby="pdf-tab" hidden>
+      <div class="pdf-toolbar">
+        <button class="button" data-view="overview">返回摘要</button>
+        <span class="soft-pill" id="pdf-location">P2 · PDF p.6</span>
+        <button class="button button-quiet" id="show-selection-help">选中文本后可追问</button>
+      </div>
+      <div class="selection-actions" id="selection-actions" hidden>
+        <span id="selection-label">已选中原文</span>
+        <button class="button" id="explain-selection">解释</button>
+        <button class="button" id="ask-selection">追问</button>
+        <button class="button" id="save-selection">存为证据卡</button>
+      </div>
+      <div class="pdf-layout">
+        <aside class="annotation-rail" aria-label="批注筛选">
+          <h3>本页批注</h3>
+          <ul><li>支持 · 2 条</li><li>反驳 · 0 条</li><li>疑问 · 1 条</li><li>定义 · 1 条</li></ul>
+          <p class="local-note" style="color:var(--muted)">黄色高亮：用户批注<br>绿色虚线：AI 引用</p>
+        </aside>
+        <article class="pdf-page" id="pdf-page">
+          <h2 id="pdf-paper-title">分层 AI 反馈对大学生写作修订深度的影响</h2>
+          <p class="pdf-authors">虚构示例论文 · 仅用于界面演示 · PDF 第 6 页</p>
+          <h3>3. 研究方法</h3>
+          <p>本研究采用准实验设计，将来自同一写作课程的 128 名学生分为提示式反馈组、直接反馈组和无 AI 反馈对照组。三组学生完成相同的议论文写作与修订任务，修订文本由两名评分者独立编码。</p>
+          <p><span class="highlight" data-open-pdf="P2·PDF p.6" title="用户批注：疑问">提示式反馈组仅接收问题、定位和改进方向，直接反馈组接收可替换的完整句子。</span><span class="ai-ref" data-open-pdf="P2·PDF p.6" title="AI 引用 E-211">研究刻意区分“最终文本质量”与“无协助条件下的独立修订能力”，以避免将文本改进直接等同于学习效果。</span></p>
+          <h3>3.2 数据与分析</h3>
+          <p>研究记录每名学生接受反馈的次数、实际采纳率、表层修订数量与内容修订数量，并通过后续无协助写作任务观察学生能否独立完成相似修改。评分者不一致的文本由第三名研究者复核。</p>
+          <h3>3.3 适用条件</h3>
+          <p>上述流程适用于结构化大学写作课程。由于样本来自同一学期、同一课程，研究结论不能直接推广到不同语言背景、学科写作或长期学习效果。</p>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <!-- 右侧 Agent -->
+  <aside class="agent" id="agent-panel" aria-label="文献 Agent">
+    <div class="agent-header">
+      <div class="agent-title"><div class="agent-orb"><svg class="icon"><use href="#i-spark"/></svg></div><div><h2>文献 Agent</h2><p>演示回答 · 不调用真实模型</p></div></div>
+      <button class="icon-button panel-toggle agent-toggle" id="agent-close" aria-label="关闭 Agent"><svg class="icon icon-sm"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="agent-scope"><label for="agent-scope">回答范围</label><select id="agent-scope"><option>当前文献包 · 6 篇</option><option>当前论文 · P2</option><option>当前选区</option></select></div>
+    <div class="chat-log" id="chat-log" aria-live="off">
+      <article class="message assistant"><span class="message-meta">文献 AGENT</span><p>6 篇文献已按固定工作流解析完成（04:12）。你可以问论文细节、比较观点，或选中 PDF 原文后继续追问。</p></article>
+      <article class="message user"><span class="message-meta">你</span><p>P2 的样本量是多少？</p></article>
+      <article class="message assistant">
+        <span class="message-meta">文献 AGENT · 已定位原文</span>
+        <details class="tool-trace"><summary>本轮工具调用 · 3 次</summary><ul><li><span class="ok">✓</span> search_evidence("样本量", scope: P2) · 0.9s · 3 段</li><li><span class="ok">✓</span> read_pdf_pages(P2, p.6) · 0.4s</li><li><span class="ok">✓</span> verify_citations(2) · 通过</li></ul></details>
+        <p>P2 包含 <strong>128 名学生</strong>，分为提示式反馈、直接反馈和无 AI 反馈三组。样本来自同一门写作课程，这是结论的重要适用边界。</p>
+        <button class="citation" data-open-pdf="P2·Table 1 · p.6"><span class="eid">E-211</span> P2 · 表1 · p.6</button>
+        <span class="msg-tokens">2 次检索 + 1 次阅读 · 1,204 tokens · 缓存命中 40%</span>
+      </article>
+    </div>
+    <div class="quick-prompts" aria-label="示例问题">
+      <button class="quick-prompt" data-question="P1 和 P3 的观点有什么差异？">P1 和 P3 有什么差异？</button>
+      <button class="quick-prompt" data-question="哪些内容能用于我的研究方法？">哪些能用于方法设计？</button>
+      <button class="quick-prompt" data-question="有没有反对 AI 直接反馈的证据？">寻找相反证据</button>
+    </div>
+    <form class="composer" id="composer-form">
+      <label for="composer-input">向文献 Agent 提问</label>
+      <textarea id="composer-input" placeholder="输入问题，Enter 发送，Shift+Enter 换行"></textarea>
+      <div class="composer-bottom"><span class="composer-hint">仅当前文献包 · 证据不足时明确说明</span><button class="button button-primary" type="submit">发送<svg class="icon icon-sm"><use href="#i-arrow"/></svg></button></div>
+    </form>
+  </aside>
+</div>
+
+<footer class="statusbar">
+  <span><span class="status-dot"></span>本地项目已保存 · 检查点：校验结果 @ 04:12</span>
+  <span>模型 API：未连接 · PDF 与凭据不出本机</span>
+</footer>
+
+<button class="backdrop" id="backdrop" aria-label="关闭侧栏" hidden></button>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<dialog id="report-dialog" aria-labelledby="report-dialog-title">
+  <div class="dialog-header"><h2 id="report-dialog-title">生成单篇精读报告</h2><button class="icon-button" id="report-dialog-close" aria-label="关闭"><svg class="icon icon-sm"><use href="#i-close"/></svg></button></div>
+  <form method="dialog" id="report-form">
+    <div class="dialog-body">
+      <p>仅在你主动要求时生成；复用当前论文的解析结果与证据库，不重新解析 PDF，也不占用首轮 5 分钟任务预算。</p>
+      <div class="dialog-field"><label class="field-label" for="report-focus">报告重点</label><select id="report-focus"><option>完整论证结构</option><option>研究方法与数据</option><option>核心观点与证据</option><option>局限与适用边界</option></select></div>
+      <div class="check-list"><label><input type="checkbox" checked> 包含原文页码与证据链接</label><label><input type="checkbox" checked> 区分论文原意与 Agent 归纳</label></div>
+    </div>
+    <div class="dialog-actions"><button class="button" value="cancel">取消</button><button class="button button-primary" id="confirm-report" value="generate">生成报告</button></div>
+  </form>
+</dialog>
+
+<dialog id="task-dialog" aria-labelledby="task-dialog-title">
+  <div class="dialog-header"><h2 id="task-dialog-title">任务与检查点</h2></div>
+  <form method="dialog">
+    <div class="dialog-body">
+      <p>按单篇、单阶段保存检查点（含输入哈希与提示词版本）；异常退出后从最近有效阶段恢复，已成功阶段不重复调用模型。</p>
+      <div class="task-list">
+        <div class="task-row"><span class="mono">P1</span><span>解析 · 摘要 · 证据 · 矩阵</span><small>✓ 41s · 可局部重跑</small></div>
+        <div class="task-row"><span class="mono">P2</span><span>解析 · 摘要 · 证据 · 矩阵</span><small>✓ 44s · 可局部重跑</small></div>
+        <div class="task-row"><span class="mono">P3</span><span>解析 · 摘要 · 证据 · 矩阵</span><small>✓ 39s · 可局部重跑</small></div>
+        <div class="task-row"><span class="mono">P4–P6</span><span>全部阶段缓存于本机</span><small>✓ 可复用</small></div>
+      </div>
+    </div>
+    <div class="dialog-actions"><button class="button button-primary" value="close">完成</button></div>
+  </form>
+</dialog>
+
+<dialog id="template-dialog" aria-labelledby="template-dialog-title">
+  <div class="dialog-header"><h2 id="template-dialog-title">编辑提取模板</h2></div>
+  <form method="dialog" id="template-form">
+    <div class="dialog-body">
+      <p>修改单个字段只重新提取受影响的论文与矩阵列，不覆盖已核验结果和用户批注。</p>
+      <div class="check-list">
+        <label><input type="checkbox" checked> 研究对象与样本量</label>
+        <label><input type="checkbox" checked> 教学干预方式</label>
+        <label><input type="checkbox" checked> 对照组设置</label>
+        <label><input type="checkbox" checked> 学习效果指标</label>
+        <label><input type="checkbox" checked> 不适用条件</label>
+        <label><input type="checkbox"> 长期保持效果</label>
+      </div>
+    </div>
+    <div class="dialog-actions"><button class="button" value="cancel">取消</button><button class="button button-primary" id="save-template" value="save">保存为新版本</button></div>
+  </form>
+</dialog>
+
+<dialog id="settings-dialog" aria-labelledby="settings-dialog-title">
+  <div class="dialog-header"><h2 id="settings-dialog-title">模型与本机设置</h2></div>
+  <form method="dialog" id="settings-form">
+    <div class="dialog-body">
+      <p>凭据仅保存在本机，不写入任务快照与运行日志；云端仅承担模型推理。</p>
+      <div class="dialog-field"><label class="field-label" for="api-base">模型 API 地址</label><input type="text" id="api-base" placeholder="https://api.example.com/v1"></div>
+      <div class="dialog-field"><label class="field-label" for="api-key">API Key（仅本机保存）</label><input type="password" id="api-key" placeholder="sk-…"></div>
+      <div class="check-list"><label><input type="checkbox" checked> 单篇失败仅重试该篇</label><label><input type="checkbox" checked> 导出前检查证据完整性</label></div>
+    </div>
+    <div class="dialog-actions"><button class="button" value="cancel">取消</button><button class="button button-primary" id="save-settings" value="save">保存到本机</button></div>
+  </form>
+</dialog>
+<script src="app.js"></script>
+</body>
+</html>

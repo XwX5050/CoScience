@@ -1,0 +1,19 @@
+{
+  "name": "coscience",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@10.15.0",
+  "scripts": {
+    "dev": "python3 scripts/dev.py",
+    "build": "pnpm --dir apps/web build",
+    "test": "pnpm --dir apps/web test",
+    "test:e2e": "pnpm --dir apps/web test:e2e",
+    "typecheck": "pnpm --dir apps/web typecheck",
+    "gen:api": "python3 scripts/gen_openapi.py && pnpm --dir apps/web gen:api"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}

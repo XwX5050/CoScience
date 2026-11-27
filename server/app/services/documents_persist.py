@@ -1,0 +1,552 @@
+"""Versioned parse persistence and controlled file access."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import pathlib
+import threading
+from typing import Any
+
+from sqlalchemy import event, select, text
+from sqlalchemy import insert as sa_insert
+from sqlalchemy.orm import Session
+
+from ..config import Settings
+from ..errors import CoScienceError
+from ..ids import new_id
+from ..models import Artifact, Block, Document, Evidence, Page, PaperCard, ParseRun, Revision
+from ..parsing.pdf import PARSER_MAJOR, PARSER_NAME, PARSER_VERSION, normalize_quote, quote_hash
+from ..parsing.pool import parse_sync
+from .evidence import build_evidence_id
+
+
+def _assert_inside(path: pathlib.Path, root: pathlib.Path) -> None:
+    resolved = path.resolve()
+    root_resolved = root.resolve()
+    if not resolved.is_relative_to(root_resolved) or resolved.is_symlink():
+        raise CoScienceError("VALIDATION_FAILED", message="文件路径越界，已拒绝。")
+
+
+def document_path(session: Session, settings: Settings, document_id: str) -> pathlib.Path:
+    document = session.get(Document, document_id)
+    if document is None or (document.deleted_at is not None and document.merged_into is None):
+        raise CoScienceError("NOT_FOUND", message="文献不存在。", scope={"document_id": document_id})
+    project_root = settings.projects_dir / document.project_id
+    path = pathlib.Path(document.stored_path)
+    _assert_inside(path, project_root)
+    if not path.exists():
+        raise CoScienceError("PDF_CORRUPTED", message="托管副本丢失，请重新导入。")
+    return path
+
+
+_PERSIST_LOCK = threading.RLock()
+_PARSE_LOCK_DEPTH_KEY = "documents_persist.parse_lock_depth"
+
+_MANUAL_STATES = {"invalid", "superseded"}
+_FAILED_QUALITY_BY_CODE = {"PDF_CORRUPTED": "corrupted", "PDF_ENCRYPTED": "encrypted"}
+
+
+def _release_parse_lock(session: Session) -> None:
+    """Release every acquisition a session made when its transaction ends."""
+    depth = session.info.pop(_PARSE_LOCK_DEPTH_KEY, 0)
+    for _ in range(depth):
+        _PERSIST_LOCK.release()
+
+
+@event.listens_for(Session, "after_transaction_end")
+def _release_parse_lock_at_transaction_end(session: Session, transaction: Any) -> None:
+    # The outermost transaction ends on commit, rollback or a session close,
+    # so a caller that abandons the session cannot leak the process lock.
+    if transaction.parent is None:
+        _release_parse_lock(session)
+
+
+def _require_parse_target(session: Session, document_id: str) -> Document:
+    """Reject a document that is missing, archived or merged before persistence."""
+    document = session.get(Document, document_id)
+    if document is None:
+        raise CoScienceError("NOT_FOUND", scope={"document_id": document_id})
+    if document.deleted_at is not None or document.status == "deleted" or document.merged_into is not None:
+        raise CoScienceError(
+            "CONFLICT",
+            message="文献已删除或已合并，不能写入解析结果；误删请先恢复，合并来源请撤销合并。",
+            scope={"document_id": document_id, "merged_into": document.merged_into},
+        )
+    return document
+
+
+def _assert_parse_target_open_fresh(session: Session, document_id: str) -> None:
+    """Re-check the committed document state just before the first write.
+
+    The task runner can archive a document while parsing is still running; the
+    session's identity map and read snapshot would otherwise keep reporting the
+    pre-archive state and let pages/evidence be written to a hidden document.
+    A separate connection reads the latest committed row.
+    """
+    bind = session.get_bind()
+    with bind.connect() as connection:
+        row = connection.execute(
+            text("SELECT deleted_at, merged_into, status FROM documents WHERE id = :document_id"),
+            {"document_id": document_id},
+        ).first()
+    if row is None:
+        # A document created in this very (uncommitted) transaction is not
+        # visible to the fresh connection; the start check already proved it
+        # exists. Soft deletes and merges always leave the row behind.
+        return
+    deleted_at, merged_into, status = row
+    if deleted_at is not None or merged_into is not None or status == "deleted":
+        raise CoScienceError(
+            "CONFLICT",
+            message="文献已删除或已合并，不能写入解析结果；误删请先恢复，合并来源请撤销合并。",
+            scope={"document_id": document_id, "merged_into": merged_into},
+        )
+
+
+def mark_parse_failed(
+    session: Session,
+    document_id: str,
+    code: str | None = None,
+    *,
+    error_code: str | None = None,
+) -> bool:
+    """Record a failed parse on the document row for both parse entry points.
+
+    ``error_code`` is accepted for the task runner's keyword call; both entry
+    points resolve to the same status/quality mapping. Archived/merged
+    documents are left untouched so a failure that lands after the user
+    archived the paper cannot resurrect its visible status. Returns whether the
+    document was updated.
+    """
+    failure_code = code or error_code
+    with _PERSIST_LOCK:
+        document = session.get(Document, document_id)
+        if document is None:
+            raise CoScienceError("NOT_FOUND", scope={"document_id": document_id})
+        if document.deleted_at is not None or document.status == "deleted" or document.merged_into is not None:
+            return False
+        document.status = "failed"
+        quality = _FAILED_QUALITY_BY_CODE.get(failure_code or "")
+        if quality is not None:
+            document.quality = quality
+        return True
+
+
+def _manual_adjudications(session: Session, evidence_ids: set[str]) -> dict[str, str]:
+    """Latest human state decision per Evidence row.
+
+    Only an explicit human ``invalid``/``superseded`` decision freezes a
+    quote. A ``low_confidence`` correction keeps its confidence field but never
+    protects the state, so the same quote still revives after an automatic
+    supersede. Rows written before per-state audit existed have no human
+    revision and are treated as auto-superseded.
+    """
+    if not evidence_ids:
+        return {}
+    revisions = session.execute(
+        select(Revision)
+        .where(
+            Revision.entity_type == "evidence",
+            Revision.entity_id.in_(list(evidence_ids)),
+            Revision.actor != "system",
+        )
+        .order_by(Revision.created_at, Revision.id)
+    ).scalars().all()
+    manual: dict[str, str] = {}
+    for revision in revisions:
+        next_values = revision.next_json or {}
+        previous_values = revision.previous_json or {}
+        previous_state = previous_values.get("state")
+        state = next_values.get("state")
+        if state in _MANUAL_STATES:
+            # A confidence-only correction inherits the current state, so a
+            # state that did not move *and* whose confidence did move is not a
+            # human freeze. Same-state re-affirmations (no field moved) are.
+            state_changed = state != previous_state
+            confidence_changed = next_values.get("confidence") != previous_values.get("confidence")
+            if state_changed or not confidence_changed or manual.get(revision.entity_id) == state:
+                manual[revision.entity_id] = state
+        elif state is not None and state != previous_state:
+            # A later human ``active`` decision clears the earlier freeze.
+            manual.pop(revision.entity_id, None)
+    return manual
+
+
+def persist_parse(session: Session, settings: Settings, document_id: str, parsed: dict[str, Any], run_id: str | None = None) -> dict[str, Any]:
+    """Write a *versioned* parse result.
+
+    Historical parse runs, pages, blocks and evidence are never deleted:
+    messages, annotations, notes and revisions reference them. Evidence with the
+    same deterministic ID is reused; evidence that disappeared from the new parse
+    is marked ``superseded`` so retrieval only sees current rows. When the same
+    quote reappears, an automatic supersede is reverted; only manual
+    invalid/superseded decisions freeze the row, while a manual low_confidence
+    decision keeps its confidence without blocking revival. A reparse that
+    invalidates no active evidence and keeps the parser version leaves the
+    current card and its claims/links untouched; a disappeared quote or a
+    parser version change demotes the card, and no reparse ever revives it.
+    User data is untouched.
+
+    The process RLock serialises every writer for this database, including the
+    task runner's direct calls, so two parses of the same document cannot race
+    on the evidence primary key or the FTS delete/insert. The lock stays held
+    through the caller's commit (released by the session commit/rollback
+    events): the next writer must not read the evidence table before the first
+    transaction is visible.
+    """
+    _PERSIST_LOCK.acquire()
+    depth = session.info.get(_PARSE_LOCK_DEPTH_KEY, 0)
+    session.info[_PARSE_LOCK_DEPTH_KEY] = depth + 1
+    try:
+        return _persist_parse_locked(session, settings, document_id, parsed, run_id=run_id)
+    except BaseException:
+        if depth:
+            session.info[_PARSE_LOCK_DEPTH_KEY] = depth
+        else:
+            session.info.pop(_PARSE_LOCK_DEPTH_KEY, None)
+        _PERSIST_LOCK.release()
+        raise
+
+
+def _persist_parse_locked(
+    session: Session, settings: Settings, document_id: str, parsed: dict[str, Any], run_id: str | None = None
+) -> dict[str, Any]:
+    document = _require_parse_target(session, document_id)
+
+    now = dt.datetime.now(dt.UTC)
+    parser_version = parsed.get("parser_version", PARSER_VERSION)
+    # The previous successful run records the version that produced the active
+    # evidence. ULID ordering is creation order; no clock comparison is used.
+    previous_parser_version = session.execute(
+        select(ParseRun.parser_version)
+        .where(ParseRun.document_id == document_id, ParseRun.status == "succeeded")
+        .order_by(ParseRun.id.desc())
+        .limit(1)
+    ).scalar()
+    parse_run_id = new_id("pr")
+
+    existing_evidence = {
+        row.id: row
+        for row in session.execute(select(Evidence).where(Evidence.document_id == document_id)).scalars().all()
+    }
+    previously_active = {evidence_id for evidence_id, row in existing_evidence.items() if row.state == "active"}
+    # The previous successful run is the parser-version provenance of the
+    # current evidence. Without that record the installed parser is the only
+    # known baseline. No clock comparison is involved.
+    baseline_parser_version = previous_parser_version or PARSER_VERSION
+    parser_version_changed = baseline_parser_version != parser_version
+    manual_adjudications = _manual_adjudications(
+        session,
+        {evidence_id for evidence_id, row in existing_evidence.items() if row.state != "active"},
+    )
+
+    page_rows: list[dict[str, Any]] = []
+    block_rows: list[dict[str, Any]] = []
+    evidence_rows: list[dict[str, Any]] = []
+    fts_rows: list[dict[str, Any]] = []
+    active_ids: set[str] = set()
+    reuse_actions: list[dict[str, Any]] = []
+    for page_data in parsed.get("pages", []):
+        page_id = new_id("pg")
+        page_rows.append(
+            {
+                "id": page_id,
+                "document_id": document_id,
+                "parse_run_id": parse_run_id,
+                "pdf_page_index": page_data["page_index"],
+                "width": page_data.get("width", 0.0),
+                "height": page_data.get("height", 0.0),
+                "rotation": page_data.get("rotation", 0),
+                "text": page_data.get("text", ""),
+                "text_source": page_data.get("text_source", "text_layer"),
+            }
+        )
+        for block_data in page_data.get("blocks", []):
+            block_text = block_data.get("text", "")
+            block_char_start = int(block_data.get("char_start", 0))
+            block_char_end = int(block_data.get("char_end", len(block_text)))
+            block_id = new_id("blk")
+            block_rows.append(
+                {
+                    "id": block_id,
+                    "document_id": document_id,
+                    "page_id": page_id,
+                    "page_index": page_data["page_index"],
+                    "block_no": block_data["block_no"],
+                    "reading_order": block_data["reading_order"],
+                    "kind": block_data.get("kind", "text"),
+                    "bbox_json": block_data.get("bbox", []),
+                    "char_start": block_char_start,
+                    "char_end": block_char_end,
+                    "text": block_text,
+                    "section": block_data.get("section"),
+                    "indexed": bool(block_data.get("indexed", True)),
+                }
+            )
+            if not block_data.get("indexed", True) or not block_text.strip():
+                continue
+            evidence_id = build_evidence_id(
+                document.project_id,
+                document_id,
+                page_data["page_index"],
+                block_data["block_no"],
+                block_text,
+                parser_major=PARSER_MAJOR,
+            )
+            active_ids.add(evidence_id)
+            fts_rows.append(
+                {
+                    "evidence_id": evidence_id,
+                    "project_id": document.project_id,
+                    "document_id": document_id,
+                    "page_index": page_data["page_index"],
+                    "body": block_text,
+                }
+            )
+            if evidence_id in existing_evidence:
+                reuse_actions.append(
+                    {
+                        "evidence_id": evidence_id,
+                        "block_id": block_id,
+                        "page_id": page_id,
+                        "bbox": block_data.get("bbox", []),
+                        "quote_raw": block_text,
+                        "quote_norm": normalize_quote(block_text),
+                        "quote_hash": quote_hash(block_text),
+                        "char_start": block_char_start,
+                        "char_end": block_char_end,
+                        "parser_version": parser_version,
+                    }
+                )
+                continue
+            evidence_rows.append(
+                {
+                    "id": evidence_id,
+                    "project_id": document.project_id,
+                    "document_id": document_id,
+                    "block_id": block_id,
+                    "page_id": page_id,
+                    "page_index": page_data["page_index"],
+                    "quote_raw": block_text,
+                    "quote_norm": normalize_quote(block_text),
+                    "quote_hash": quote_hash(block_text),
+                    "bbox_json": block_data.get("bbox", []),
+                    "char_start": block_char_start,
+                    "char_end": block_char_end,
+                    "parser_version": parser_version,
+                    "state": "active",
+                    "confidence": "high",
+                    "created_at": now,
+                }
+            )
+
+    # The parse work above may outlive an archive/merge request. Re-read the
+    # committed document row before the first write so a hidden document never
+    # receives runs, pages or evidence.
+    _assert_parse_target_open_fresh(session, document_id)
+    session.execute(
+        sa_insert(ParseRun.__table__).values(
+            id=parse_run_id,
+            document_id=document_id,
+            parser_name=parsed.get("parser_name", PARSER_NAME),
+            parser_version=parser_version,
+            quality=parsed.get("quality", "unknown"),
+            text_layer_ratio=float(parsed.get("text_layer_ratio", 0.0)),
+            status="succeeded",
+            started_at=now,
+            finished_at=now,
+        )
+    )
+    if page_rows:
+        session.execute(sa_insert(Page.__table__), page_rows)
+    if block_rows:
+        session.execute(sa_insert(Block.__table__), block_rows)
+    if evidence_rows:
+        session.execute(sa_insert(Evidence.__table__), evidence_rows)
+
+    # Apply current-location and source-data refreshes only after new blocks/pages
+    # exist, otherwise the FK to blocks would fire during autoflush.
+    for action in reuse_actions:
+        row = existing_evidence[action["evidence_id"]]
+        previous = {
+            "block_id": row.block_id,
+            "page_id": row.page_id,
+            "bbox": list(row.bbox_json or []),
+            "quote_raw": row.quote_raw,
+            "quote_norm": row.quote_norm,
+            "quote_hash": row.quote_hash,
+            "char_start": row.char_start,
+            "char_end": row.char_end,
+            "parser_version": row.parser_version,
+            "state": row.state,
+            "confidence": row.confidence,
+        }
+        # Human state adjudication wins: a manual invalid/superseded decision is
+        # never silently revived by a re-parse. An automatic supersede, however,
+        # is reverted when the same quote reappears; a manual low_confidence
+        # decision only keeps the confidence and does not freeze the state.
+        next_state = row.state
+        if next_state not in ("invalid", "superseded", "active"):
+            next_state = "active"
+        manual = manual_adjudications.get(action["evidence_id"])
+        if next_state == "superseded" and manual not in _MANUAL_STATES:
+            next_state = "active"
+        next_confidence = "low_confidence" if row.confidence == "low_confidence" else "high"
+        next_values = {
+            "block_id": action["block_id"],
+            "page_id": action["page_id"],
+            "bbox": action["bbox"],
+            "quote_raw": action["quote_raw"],
+            "quote_norm": action["quote_norm"],
+            "quote_hash": action["quote_hash"],
+            "char_start": action["char_start"],
+            "char_end": action["char_end"],
+            "parser_version": action["parser_version"],
+            "state": next_state,
+            "confidence": next_confidence,
+        }
+        if previous != next_values:
+            relocated = (
+                previous["block_id"] != next_values["block_id"]
+                or previous["page_id"] != next_values["page_id"]
+                or previous["bbox"] != next_values["bbox"]
+            )
+            if previous["state"] != next_values["state"]:
+                reason = "重解析恢复证据状态"
+            elif relocated:
+                reason = "重解析更新证据定位"
+            else:
+                reason = "重解析刷新证据原文与版本"
+            session.add(
+                Revision(
+                    id=new_id("rev"),
+                    project_id=document.project_id,
+                    entity_type="evidence",
+                    entity_id=action["evidence_id"],
+                    actor="system",
+                    previous_json=previous,
+                    next_json=next_values,
+                    reason=reason,
+                )
+            )
+        row.block_id = action["block_id"]
+        row.page_id = action["page_id"]
+        row.bbox_json = action["bbox"]
+        row.quote_raw = action["quote_raw"]
+        row.quote_norm = action["quote_norm"]
+        row.quote_hash = action["quote_hash"]
+        row.char_start = action["char_start"]
+        row.char_end = action["char_end"]
+        row.parser_version = action["parser_version"]
+        row.state = next_state
+        row.confidence = next_confidence
+
+    # Old evidence is retained for history but excluded from retrieval. The
+    # transition is audited as a system revision so a later re-parse can tell
+    # automatic supersedes from permanent human adjudications.
+    stale_ids = previously_active - active_ids
+    for evidence_id in stale_ids:
+        row = existing_evidence[evidence_id]
+        session.add(
+            Revision(
+                id=new_id("rev"),
+                project_id=document.project_id,
+                entity_type="evidence",
+                entity_id=evidence_id,
+                actor="system",
+                previous_json={"state": row.state, "confidence": row.confidence},
+                next_json={"state": "superseded", "confidence": row.confidence},
+                reason="重解析后证据不再出现",
+            )
+        )
+        row.state = "superseded"
+    # The FTS index only contains the current parse's active text.
+    session.execute(text("DELETE FROM evidence_fts WHERE document_id = :doc"), {"doc": document_id})
+    if fts_rows:
+        session.execute(
+            text(
+                "INSERT INTO evidence_fts(evidence_id, project_id, document_id, page_index, body) "
+                "VALUES (:evidence_id, :project_id, :document_id, :page_index, :body)"
+            ),
+            fts_rows,
+        )
+
+    # A reparse with no invalidation event keeps the current card: every
+    # evidence row it cites was refreshed in place under the same deterministic
+    # ID. Only a quote that disappeared from this parse or a parser version
+    # change makes the card's provenance stale. A demoted card is never revived
+    # here; that requires an explicit card regeneration.
+    current_card_exists = (
+        session.execute(
+            select(PaperCard.id).where(PaperCard.document_id == document_id, PaperCard.is_current.is_(True)).limit(1)
+        ).first()
+        is not None
+    )
+    keep_current_cards = current_card_exists and not stale_ids and not parser_version_changed
+    if not keep_current_cards:
+        # Old cards remain readable by version; only the current flag changes.
+        session.execute(
+            PaperCard.__table__.update().where(PaperCard.document_id == document_id).values(is_current=False)
+        )
+
+    document.title = parsed.get("title") or document.title
+    document.authors_json = parsed.get("authors") or document.authors_json
+    document.year = parsed.get("year") or document.year
+    document.doi = parsed.get("doi") or document.doi
+    document.page_count = parsed.get("page_count", document.page_count)
+    document.quality = parsed.get("quality", "unknown")
+    parse_status = "parsed" if parsed.get("quality") in ("good", "partial") else "parsed_degraded"
+    document.status = "analyzed" if keep_current_cards else parse_status
+
+    artifact_id = new_id("art")
+    session.execute(
+        sa_insert(Artifact.__table__).values(
+            id=artifact_id,
+            project_id=document.project_id,
+            kind="parse",
+            key=document_id,
+            content_hash=hashlib.sha256(f"{document.file_sha256}:{parser_version}".encode()).hexdigest(),
+            validity_key=hashlib.sha256(f"{document.file_sha256}:{parser_version}".encode()).hexdigest(),
+            validated_at=now,
+            is_current=True,
+            metadata_json={
+                "pages": len(page_rows),
+                "blocks": len(block_rows),
+                "evidence": len(fts_rows),
+                "new_evidence": len(evidence_rows),
+                "superseded": len(stale_ids),
+                "run_id": run_id,
+                "parse_run_id": parse_run_id,
+            },
+            created_at=now,
+        )
+    )
+    return {
+        "parse_run_id": parse_run_id,
+        "artifact_id": artifact_id,
+        "pages": len(page_rows),
+        "blocks": len(block_rows),
+        "evidence": len(fts_rows),
+        "new_evidence": len(evidence_rows),
+        "superseded": len(stale_ids),
+        "quality": document.quality,
+        "text_layer_ratio": float(parsed.get("text_layer_ratio", 0.0)),
+    }
+
+
+def parse_document(session: Session, settings: Settings, document_id: str, run_id: str | None = None) -> dict[str, Any]:
+    path = document_path(session, settings, document_id)
+    try:
+        parsed = parse_sync(path)
+    except PermissionError as exc:
+        mark_parse_failed(session, document_id, "PDF_ENCRYPTED")
+        raise CoScienceError("PDF_ENCRYPTED", scope={"document_id": document_id}) from exc
+    except ValueError as exc:
+        mark_parse_failed(session, document_id, "PDF_CORRUPTED")
+        raise CoScienceError("PDF_CORRUPTED", detail={"reason": str(exc)[:120]}, scope={"document_id": document_id}) from exc
+
+    result = persist_parse(session, settings, document_id, parsed, run_id=run_id)
+    if parsed.get("quality") == "no_text_layer":
+        result["warning"] = {"code": "PDF_NO_TEXT_LAYER", "message": "该 PDF 无文本层，已降级为仅可人工翻阅。"}
+    return result
