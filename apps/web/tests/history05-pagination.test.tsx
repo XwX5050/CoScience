@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage } from "../src/api/types";
@@ -72,16 +73,34 @@ function renderWithChat(children: React.ReactNode, client = new QueryClient({ de
 
 function HistoryProbe() {
   const chat = useChat();
+  const [applied, setApplied] = useState("");
   return (
     <div>
       <div data-testid="conversation">{chat.conversationId}</div>
       <div data-testid="sequences">{chat.messages.map((item) => item.seq).join(",")}</div>
       <div data-testid="has-more">{String(chat.hasMoreHistory)}</div>
+      <div data-testid="applied">{applied}</div>
       <button type="button" onClick={() => void chat.open("cnv_short")}>
         切换到短会话
       </button>
       <button type="button" onClick={() => chat.refresh()}>
         刷新最新页
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          if (chat.conversationId) void chat.open(chat.conversationId);
+        }}
+      >
+        重开当前会话
+      </button>
+      <button
+        type="button"
+        onClick={async () => {
+          setApplied(String(await chat.loadOlder()));
+        }}
+      >
+        加载更早并记录结果
       </button>
       <Thread
         messages={chat.messages}
@@ -273,7 +292,91 @@ describe("HISTORY05 消息分页", () => {
       .filter((path) => path.includes("cnv_short") && path.includes("/messages"));
     expect(shortCalls).toEqual([messagesPath("cnv_short")]);
   });
+
+  it("同 id 重开会重新初始化，即使最新页响应内容完全相同", async () => {
+    let latestCalls = 0;
+    apiMock.get.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/conversations") return { items: [conversation("cnv_same_open")] };
+      if (path === "/api/v1/conversations/cnv_same_open") return conversation("cnv_same_open");
+      if (path.includes("/turns?status=running")) return { items: [] };
+      if (path.includes("/messages")) {
+        const url = new URL(path, "http://localhost");
+        const before = url.searchParams.get("before_seq");
+        if (before) return pageFor(202, Number(before));
+        latestCalls += 1;
+        // A deep-equal page on every call: TanStack Query structural sharing
+        // keeps the same data reference, so initialization cannot depend on
+        // the query data identity alone.
+        return pageFor(202, null);
+      }
+      throw new Error(`unexpected GET: ${path}`);
+    });
+
+    renderWithChat(<HistoryProbe />);
+    await waitFor(() => {
+      expect(screen.getByTestId("conversation").textContent).toBe("cnv_same_open");
+      expect(screen.getByTestId("sequences").textContent?.startsWith("153,")).toBe(true);
+    });
+
+    await userEvent.click(screen.getByRole("button", { name: "重开当前会话" }));
+    await waitFor(() => expect(latestCalls).toBeGreaterThanOrEqual(2));
+    await waitFor(() => {
+      const sequences = (screen.getByTestId("sequences").textContent ?? "").split(",");
+      expect(sequences[0]).toBe("153");
+      expect(sequences.at(-1)).toBe("202");
+      expect(sequences).toHaveLength(50);
+    });
+  });
+
+  it("同 id 重开会作废在途旧页，loadOlder 返回 false", async () => {
+    let latestCalls = 0;
+    const olderPage = deferred<MessagePage>();
+    apiMock.get.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/conversations") return { items: [conversation("cnv_pending_open")] };
+      if (path === "/api/v1/conversations/cnv_pending_open") return conversation("cnv_pending_open");
+      if (path.includes("/turns?status=running")) return { items: [] };
+      if (path.includes("/messages")) {
+        const url = new URL(path, "http://localhost");
+        const before = url.searchParams.get("before_seq");
+        if (before) return olderPage.promise;
+        latestCalls += 1;
+        return pageFor(202, null);
+      }
+      throw new Error(`unexpected GET: ${path}`);
+    });
+
+    renderWithChat(<HistoryProbe />);
+    await waitFor(() => expect(screen.getByTestId("sequences").textContent?.startsWith("153,")).toBe(true));
+
+    await userEvent.click(screen.getByRole("button", { name: "加载更早并记录结果" }));
+    await waitFor(() =>
+      expect(
+        apiMock.get.mock.calls.some(([path]) => String(path).includes("before_seq=153")),
+      ).toBe(true),
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "重开当前会话" }));
+    await waitFor(() => expect(latestCalls).toBeGreaterThanOrEqual(2));
+
+    olderPage.resolve(pageFor(202, 153));
+    await waitFor(() => expect(screen.getByTestId("applied").textContent).not.toBe(""));
+    await waitFor(() => {
+      const sequences = (screen.getByTestId("sequences").textContent ?? "").split(",").map(Number);
+      expect(sequences[0]).toBe(153);
+      expect(sequences.at(-1)).toBe(202);
+      expect(sequences).toHaveLength(50);
+    });
+    expect(screen.getByTestId("applied").textContent).toBe("false");
+  });
 });
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 
 async function expectSequences(element: HTMLElement, prefix: string, suffix: string) {
   await waitFor(() => {
