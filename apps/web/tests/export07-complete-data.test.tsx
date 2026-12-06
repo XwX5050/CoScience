@@ -90,6 +90,7 @@ describe("EXPORT07 完整项目数据", () => {
     const omissions = [
       { product: "question", reason: "documents_archived", question_id: "qst1" },
       { product: "message", reason: "documents_archived", message_id: "msg1" },
+      { product: "message", reason: "documents_archived", message_id: "msg1", item: "document_link" },
       { product: "annotation", reason: "documents_archived", annotation_id: "ann1" },
     ];
     apiMock.post.mockResolvedValue(exportResponse({ warnings: omissions, omissions }));
@@ -100,6 +101,7 @@ describe("EXPORT07 完整项目数据", () => {
     const status = await screen.findByRole("status");
     expect(status).toHaveTextContent("我的疑问");
     expect(status).toHaveTextContent("项目对话消息");
+    expect(status).toHaveTextContent("论文关联");
     expect(status).toHaveTextContent("正文批注");
     expect(status).toHaveTextContent("关联论文已归档");
   });

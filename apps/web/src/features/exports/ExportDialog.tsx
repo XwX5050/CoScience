@@ -116,6 +116,7 @@ const OMISSION_ITEM_LABELS: Record<string, string> = {
   challenge: "挑战",
   paragraph: "段落",
   evidence_link: "证据关联",
+  document_link: "论文关联",
 };
 
 function omissionReference(omission: ExportOmission): string {

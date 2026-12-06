@@ -10,7 +10,10 @@ separately as non-blocking warnings. An id that exists nowhere is flagged
 ``missing`` so an ``allow_unverified`` export cannot leave an unexplained
 dangling reference. Question/message evidence citations and annotation
 evidence follow the same check as notes; conversation/message question links
-are relation rows and carry no evidence to validate.
+are relation rows and carry no evidence to validate. Message citations are
+checked in both representations: independent MessageEvidenceLink rows and the
+``content`` fields consumed by the chat Thread (citation blocks, cited/
+unverified ids, understanding omissions).
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from ..models import DifferenceSide
 from .export_collect import collect_export_data
-from .export_format import used_evidence_ids
+from .export_format import content_evidence_ids, messages_entries, used_evidence_ids
 
 
 def evidence_check(session: Session, project_id: str) -> dict[str, Any]:
@@ -227,8 +230,25 @@ def evidence_check_data(data: dict[str, Any]) -> dict[str, Any]:
     for link in data.get("question_links") or []:
         if link.target_type == "evidence":
             check_evidence(link.target_id, owner_document_id=None, origin="question", ref=link.question_id)
+
+    # Message citations live in two places: the independent
+    # MessageEvidenceLink rows and the message content itself (citation
+    # blocks, cited/unverified ids, understanding omissions). Both are what
+    # the Thread renders, so both must pass the same strict check.
+    message_links: dict[str, list[str]] = {}
     for link in data.get("message_evidence_links") or []:
-        check_evidence(link.evidence_id, owner_document_id=None, origin="message", ref=link.message_id)
+        message_links.setdefault(link.message_id, []).append(link.evidence_id)
+    for message in messages_entries(data):
+        evidence_ids: list[str] = []
+        for evidence_id in [
+            *content_evidence_ids(message["content"]),
+            *message_links.get(message["id"], []),
+        ]:
+            if evidence_id not in evidence_ids:
+                evidence_ids.append(evidence_id)
+        for evidence_id in evidence_ids:
+            check_evidence(evidence_id, owner_document_id=None, origin="message", ref=message["id"])
+
     for annotation in data.get("annotations") or []:
         if annotation.evidence_id:
             check_evidence(

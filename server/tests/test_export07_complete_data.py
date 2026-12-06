@@ -24,6 +24,7 @@ import pathlib
 from typing import Any
 
 import httpx
+from sqlalchemy import select
 
 from app.ids import new_id
 from app.models import (
@@ -52,8 +53,13 @@ def _create_project(client: httpx.Client) -> dict[str, Any]:
     return response.json()
 
 
-def _download(client: httpx.Client, project_id: str, kind: str) -> tuple[dict[str, Any], bytes]:
-    response = client.post("/api/v1/exports", json={"project_id": project_id, "kind": kind})
+def _download(
+    client: httpx.Client, project_id: str, kind: str, scope: dict[str, Any] | None = None
+) -> tuple[dict[str, Any], bytes]:
+    payload: dict[str, Any] = {"project_id": project_id, "kind": kind}
+    if scope:
+        payload["scope"] = scope
+    response = client.post("/api/v1/exports", json=payload)
     assert response.status_code == 201, response.text
     body = response.json()
     downloaded = client.get(f"/api/v1/exports/{body['export_id']}/download")
@@ -218,9 +224,35 @@ def _project_with_complete_data(
                 role="assistant",
                 status="complete",
                 content_json={
-                    "blocks": [{"type": "text", "text": "两篇论文对反馈层级的界定不同。"}],
+                    "kind": "answer",
+                    "blocks": [
+                        {"type": "text", "text": "两篇论文对反馈层级的界定不同。"},
+                        {
+                            "type": "citation",
+                            "text": "反馈层级与学习效果相关。",
+                            "evidence_ids": [evidence_id],
+                            "citation_state": "verified",
+                        },
+                    ],
                     "text": "两篇论文对反馈层级的界定不同。",
                     "cited_evidence_ids": [evidence_id],
+                    "unverified_evidence_ids": [],
+                    "omissions": [{"text": "可能的遗漏。", "evidence_ids": [evidence_id]}],
+                    "used_document_ids": [document_id],
+                    "used_paper_nos": ["P1"],
+                    "scope_document_ids": [document_id],
+                    "scope": {
+                        "used_document_ids": [document_id],
+                        "retrieved_not_used_document_ids": [document_id],
+                        "not_retrieved_document_ids": [document_id],
+                    },
+                    "violations": [
+                        {
+                            "code": "EVIDENCE_STALE",
+                            "evidence_id": evidence_id,
+                            "document_id": document_id,
+                        }
+                    ],
                 },
                 used_document_ids_json=[document_id],
                 run_id="run_export07",
@@ -273,9 +305,35 @@ def _project_with_complete_data(
                 role="assistant",
                 status="complete",
                 content_json={
-                    "blocks": [{"type": "text", "text": "分支回答：长期效果证据不足。"}],
+                    "kind": "answer",
+                    "blocks": [
+                        {"type": "text", "text": "分支回答：长期效果证据不足。"},
+                        {
+                            "type": "citation",
+                            "text": "长期效果证据不足。",
+                            "evidence_ids": [evidence_id],
+                            "citation_state": "verified",
+                        },
+                    ],
                     "text": "分支回答：长期效果证据不足。",
                     "cited_evidence_ids": [evidence_id],
+                    "unverified_evidence_ids": [evidence_id],
+                    "omissions": [{"text": "长期效果的遗漏。", "evidence_ids": [evidence_id]}],
+                    "used_document_ids": [document_id],
+                    "used_paper_nos": ["P1"],
+                    "scope_document_ids": [document_id],
+                    "scope": {
+                        "used_document_ids": [document_id],
+                        "retrieved_not_used_document_ids": [],
+                        "not_retrieved_document_ids": [],
+                    },
+                    "violations": [
+                        {
+                            "code": "EVIDENCE_STALE",
+                            "evidence_id": evidence_id,
+                            "document_id": document_id,
+                        }
+                    ],
                 },
                 used_document_ids_json=[document_id],
             )
@@ -350,6 +408,17 @@ def test_json_export_contains_questions_conversations_branches_and_annotations(
     assert messages[0]["id"] == fixture["user_message_id"]
     assert messages[1]["id"] == fixture["answer_message_id"]
     assert messages[1]["content"]["text"] == "两篇论文对反馈层级的界定不同。"
+    assert messages[1]["content"]["cited_evidence_ids"] == [fixture["evidence_id"]]
+    assert messages[1]["content"]["unverified_evidence_ids"] == []
+    assert messages[1]["content"]["blocks"][1]["evidence_ids"] == [fixture["evidence_id"]]
+    assert messages[1]["content"]["omissions"][0]["evidence_ids"] == [fixture["evidence_id"]]
+    assert messages[1]["content"]["scope"]["used_document_ids"] == [fixture["document_id"]]
+    assert messages[1]["content"]["scope_document_ids"] == [fixture["document_id"]]
+    assert messages[1]["content"]["violations"][0]["evidence_id"] == fixture["evidence_id"]
+    assert messages[1]["content"]["violations"][0]["document_id"] == fixture["document_id"]
+    assert messages[1]["omitted_evidence"] == []
+    assert messages[1]["unresolved_evidence"] == []
+    assert messages[1]["omitted_document_ids"] == []
     assert messages[1]["used_document_ids"] == [fixture["document_id"]]
     assert messages[1]["run_id"] == "run_export07"
     assert messages[1]["created_at"]
@@ -467,6 +536,17 @@ def test_archived_document_keeps_user_text_and_reports_link_omissions(
     client: httpx.Client, live_server: dict[str, Any], corpus: list[pathlib.Path]
 ) -> None:
     fixture = _project_with_complete_data(client, live_server, corpus)
+    # Make the branch answer a content-only citation: its archived evidence
+    # must still be sanitised even without an independent MessageEvidenceLink.
+    db = live_server["app"].state.db
+    with db.session() as session:
+        branch_link = session.execute(
+            select(MessageEvidenceLink).where(
+                MessageEvidenceLink.message_id == fixture["branch_answer_id"]
+            )
+        ).scalars().first()
+        assert branch_link is not None
+        session.delete(branch_link)
     deleted = client.delete(f"/api/v1/documents/{fixture['document_id']}")
     assert deleted.status_code == 200, deleted.text
 
@@ -482,6 +562,37 @@ def test_archived_document_keeps_user_text_and_reports_link_omissions(
     assert payload["questions"][0]["document_id"] == fixture["document_id"]
     assert len(payload["conversations"]) == 2
     assert len(payload["messages"]) == 4
+    for message in payload["messages"]:
+        content = message["content"]
+        assert fixture["evidence_id"] not in (content.get("cited_evidence_ids") or [])
+        assert fixture["evidence_id"] not in (content.get("unverified_evidence_ids") or [])
+        assert all(
+            fixture["evidence_id"] not in (block.get("evidence_ids") or [])
+            for block in content.get("blocks") or []
+        )
+        assert all(
+            fixture["evidence_id"] not in (omission.get("evidence_ids") or [])
+            for omission in content.get("omissions") or []
+        )
+        assert fixture["document_id"] not in (content.get("used_document_ids") or [])
+        assert content.get("scope_document_ids", []) == []
+        assert content.get("used_paper_nos", []) == []
+        assert (content.get("scope") or {}).get("used_document_ids", []) == []
+        assert (content.get("scope") or {}).get("retrieved_not_used_document_ids", []) == []
+        assert (content.get("scope") or {}).get("not_retrieved_document_ids", []) == []
+        assert message["used_document_ids"] == []
+        assert message["omitted_document_ids"] == [fixture["document_id"]]
+        assert all(
+            violation.get("evidence_id") is None and violation.get("document_id") is None
+            for violation in content.get("violations") or []
+        )
+    assert any(
+        reference["evidence_id"] == fixture["evidence_id"]
+        and reference["document_id"] == fixture["document_id"]
+        and reference["reason"] == "documents_archived"
+        for message in payload["messages"]
+        for reference in message["omitted_evidence"]
+    )
 
     omitted_products = {
         entry["product"]
@@ -495,6 +606,17 @@ def test_archived_document_keeps_user_text_and_reports_link_omissions(
     assert "反馈层级越高是否一定越有效？" in text
     assert "两篇论文对反馈层级的界定不同。" in text
     assert "这条证据支持反馈层级假设。" not in text
+    assert "已省略不可恢复引用" in text
+    assert f"证据 `{fixture['evidence_id']}`" in text
+
+    _, csv_content = _download(client, fixture["project_id"], "csv")
+    rows = list(csv.DictReader(io.StringIO(csv_content.decode("utf-8"))))
+    message_rows = {row["record_id"]: row for row in rows if row["record_type"] == "message"}
+    for row in message_rows.values():
+        assert fixture["evidence_id"] not in row["evidence_ids"]
+        assert row["omitted_document_ids"] == fixture["document_id"]
+    assert message_rows[fixture["answer_message_id"]]["omitted_evidence_ids"] == fixture["evidence_id"]
+    assert message_rows[fixture["branch_answer_id"]]["omitted_evidence_ids"] == fixture["evidence_id"]
 
 
 def test_cross_project_message_is_omitted_from_a_project_conversation(
@@ -516,6 +638,83 @@ def test_cross_project_message_is_omitted_from_a_project_conversation(
         and entry.get("message_id") == fixture["user_message_id"]
         for entry in body["checks"]["omissions"]
     )
+
+
+def test_content_only_missing_evidence_blocks_default_export(
+    client: httpx.Client, live_server: dict[str, Any]
+) -> None:
+    project = _create_project(client)
+    project_id = project["id"]
+    conversation = client.post(
+        "/api/v1/conversations",
+        json={"project_id": project_id, "title": "内容引用对话"},
+    )
+    assert conversation.status_code == 201, conversation.text
+    conversation_id = conversation.json()["id"]
+    message_id = new_id("msg")
+    missing_evidence_id = "ev_missing_export07_content"
+    db = live_server["app"].state.db
+    with db.session() as session:
+        session.add(
+            Message(
+                id=message_id,
+                conversation_id=conversation_id,
+                project_id=project_id,
+                seq=1,
+                role="assistant",
+                status="complete",
+                content_json={
+                    "kind": "answer",
+                    "text": "回答正文。",
+                    "blocks": [
+                        {"type": "text", "text": "回答正文。"},
+                        {
+                            "type": "citation",
+                            "text": "引用句。",
+                            "evidence_ids": [missing_evidence_id],
+                            "citation_state": "verified",
+                        },
+                    ],
+                    "cited_evidence_ids": [missing_evidence_id],
+                    "unverified_evidence_ids": [],
+                },
+                used_document_ids_json=[],
+            )
+        )
+
+    rejected = client.post("/api/v1/exports", json={"project_id": project_id, "kind": "json"})
+    assert rejected.status_code == 409, rejected.text
+    issues = rejected.json()["detail"]["issues"]
+    assert any(
+        issue.get("origin") == "message"
+        and issue.get("ref") == message_id
+        and issue.get("evidence_id") == missing_evidence_id
+        and issue.get("missing") is True
+        for issue in issues
+    )
+
+    allowed = client.post(
+        "/api/v1/exports",
+        json={"project_id": project_id, "kind": "json", "scope": {"allow_unverified": True}},
+    )
+    assert allowed.status_code == 201, allowed.text
+    downloaded = client.get(f"/api/v1/exports/{allowed.json()['export_id']}/download")
+    payload = json.loads(downloaded.content)
+    message = payload["messages"][0]
+    assert message["content"]["cited_evidence_ids"] == [missing_evidence_id]
+    assert message["content"]["blocks"][1]["evidence_ids"] == [missing_evidence_id]
+    assert message["unresolved_evidence"] == [
+        {"evidence_id": missing_evidence_id, "missing": True, "state": "missing", "reason": "missing"}
+    ]
+    assert message["omitted_evidence"] == []
+    locator = next(entry for entry in payload["evidence"] if entry["id"] == missing_evidence_id)
+    assert locator["missing"] is True
+
+    _, markdown = _download(client, project_id, "markdown", {"allow_unverified": True})
+    text = markdown.decode("utf-8")
+    assert "未解决引用" in text
+    assert missing_evidence_id in text
+    assert "（missing）" in text
 
 
 def test_invalid_evidence_used_by_question_message_and_annotation_still_blocks(

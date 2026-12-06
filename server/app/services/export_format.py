@@ -109,6 +109,9 @@ CSV_RELATION_HEADER = [
     "target_type",
     "target_id",
     "document_ids",
+    "omitted_evidence_ids",
+    "unresolved_evidence_ids",
+    "omitted_document_ids",
     "created_at",
     "updated_at",
 ]
@@ -147,6 +150,44 @@ def links_for_document(data: dict[str, Any], document_id: str) -> list[str]:
     for claim in claims_by_doc.get(document_id, []):
         collected.extend(links_by_claim.get(claim.id, []))
     return collected
+
+
+CONTENT_EVIDENCE_FIELDS = frozenset({"cited_evidence_ids", "unverified_evidence_ids", "evidence_ids"})
+CONTENT_EVIDENCE_ID_FIELDS = frozenset({"evidence_id"})
+
+
+def content_evidence_ids(content: Any) -> list[str]:
+    """Evidence ids referenced by the message content itself.
+
+    ``Thread`` renders ``blocks[].evidence_ids`` and ``omissions[].evidence_ids``;
+    ``cited_evidence_ids``/``unverified_evidence_ids`` are the matching
+    top-level indexes, and ``violations[].evidence_id`` carries validation
+    diagnostics. A recursive walk keeps future nested fields covered.
+    """
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def add(evidence_id: Any) -> None:
+        if isinstance(evidence_id, str) and evidence_id not in seen:
+            seen.add(evidence_id)
+            ordered.append(evidence_id)
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in CONTENT_EVIDENCE_FIELDS and isinstance(value, list):
+                    for item in value:
+                        add(item)
+                elif key in CONTENT_EVIDENCE_ID_FIELDS and isinstance(value, str):
+                    add(value)
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(content)
+    return ordered
 
 
 def used_evidence_ids(data: dict[str, Any]) -> list[str]:
@@ -196,6 +237,9 @@ def used_evidence_ids(data: dict[str, Any]) -> list[str]:
     for link in data["note_links"]:
         if link.target_type == "evidence":
             add(link.target_id)
+    for message in messages_entries(data):
+        for evidence_id in content_evidence_ids(message["content"]):
+            add(evidence_id)
     for link in data.get("question_links") or []:
         if link.target_type == "evidence":
             add(link.target_id)
@@ -394,21 +438,95 @@ def message_text(content: Any) -> str:
     )
 
 
+def _unresolved_evidence_records(
+    evidence_ids: list[str], all_evidence: dict[str, Any]
+) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for evidence_id in evidence_ids:
+        row = all_evidence.get(evidence_id)
+        if row is None:
+            records.append(
+                {
+                    "evidence_id": evidence_id,
+                    "missing": True,
+                    "state": "missing",
+                    "reason": "missing",
+                }
+            )
+        elif getattr(row, "state", "missing") != "active":
+            records.append(
+                {
+                    "evidence_id": evidence_id,
+                    "document_id": getattr(row, "document_id", None),
+                    "missing": False,
+                    "state": getattr(row, "state", "missing"),
+                    "reason": "stale",
+                }
+            )
+    return records
+
+
+# RESTORE07 message contract (JSON schema v2):
+# - ``content`` is the sanitised chat payload consumed by Thread. Archived
+#   evidence/document refs are already removed; missing/stale refs stay so the
+#   pre-flight check can block or an allow_unverified export can keep them.
+# - ``omitted_evidence`` / ``omitted_document_ids`` list the archived refs that
+#   were removed from content (non-recoverable in this archive).
+# - ``unresolved_evidence`` lists missing/stale refs still present in content
+#   (only reachable with allow_unverified); state/missing are explicit.
+# - A restore that remaps ids must atomically rewrite content.cited_evidence_ids,
+#   content.unverified_evidence_ids, every blocks[].evidence_ids,
+#   every omissions[].evidence_ids, violations[].evidence_id/document_id, all
+#   content document-id lists (used_document_ids, scope_document_ids,
+#   scope.*_document_ids), content.used_paper_nos, message.used_document_ids,
+#   message_evidence_links, parent_id/fork_from_message_id and question_links.
 def messages_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
-    return [
-        {
-            "id": message.id,
-            "conversation_id": message.conversation_id,
-            "seq": message.seq,
-            "role": message.role,
-            "status": message.status,
-            "content": message.content_json or {},
-            "used_document_ids": list(message.used_document_ids_json or []),
-            "run_id": message.run_id,
-            "created_at": isoformat_utc(message.created_at),
-        }
-        for message in data.get("messages") or []
-    ]
+    contents = data.get("message_contents") or {}
+    used_documents = data.get("message_used_document_ids") or {}
+    references = data.get("message_references") or {}
+    all_evidence = data.get("all_evidence") or {}
+    links_by_message: dict[str, list[str]] = {}
+    for link in data.get("message_evidence_links") or []:
+        links_by_message.setdefault(link.message_id, []).append(link.evidence_id)
+    entries: list[dict[str, Any]] = []
+    for message in data.get("messages") or []:
+        content = contents.get(message.id, message.content_json or {})
+        if message.id in references:
+            reference = references[message.id] or {}
+            unresolved = reference.get("unresolved_evidence") or []
+            omitted_evidence = reference.get("omitted_evidence") or []
+            omitted_document_ids = reference.get("omitted_document_ids") or []
+        else:
+            referenced = list(
+                dict.fromkeys(
+                    [
+                        *content_evidence_ids(content),
+                        *links_by_message.get(message.id, []),
+                    ]
+                )
+            )
+            unresolved = _unresolved_evidence_records(referenced, all_evidence)
+            omitted_evidence = []
+            omitted_document_ids = []
+        entries.append(
+            {
+                "id": message.id,
+                "conversation_id": message.conversation_id,
+                "seq": message.seq,
+                "role": message.role,
+                "status": message.status,
+                "content": content,
+                "used_document_ids": list(
+                    used_documents.get(message.id, message.used_document_ids_json or [])
+                ),
+                "omitted_evidence": list(omitted_evidence),
+                "unresolved_evidence": list(unresolved),
+                "omitted_document_ids": list(omitted_document_ids),
+                "run_id": message.run_id,
+                "created_at": isoformat_utc(message.created_at),
+            }
+        )
+    return entries
 
 
 def message_evidence_links_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -762,8 +880,10 @@ def csv_payload(data: dict[str, Any]) -> str:
         )
     for message in messages_entries(data):
         evidence_ids = [
-            link["evidence_id"] for link in message_links_by_message.get(message["id"], [])
+            *content_evidence_ids(message["content"]),
+            *[link["evidence_id"] for link in message_links_by_message.get(message["id"], [])],
         ]
+        evidence_ids = list(dict.fromkeys(evidence_ids))
         writer.writerow(
             _row(
                 [
@@ -784,6 +904,13 @@ def csv_payload(data: dict[str, Any]) -> str:
                 role=message["role"],
                 status=message["status"],
                 document_ids=";".join(message["used_document_ids"]),
+                omitted_evidence_ids=";".join(
+                    reference["evidence_id"] for reference in message["omitted_evidence"]
+                ),
+                unresolved_evidence_ids=";".join(
+                    reference["evidence_id"] for reference in message["unresolved_evidence"]
+                ),
+                omitted_document_ids=";".join(message["omitted_document_ids"]),
                 created_at=message["created_at"],
             )
         )
@@ -1060,8 +1187,40 @@ def markdown_payload(data: dict[str, Any]) -> str:
             if message["used_document_ids"]:
                 papers = "；".join(paper_label(document_id) for document_id in message["used_document_ids"])
                 lines.append(f"  - 使用论文：{papers}")
-            for link in message_links_by_message.get(message["id"], []):
-                lines.extend(citation(link["evidence_id"], indent="  ", paper=True))
+            message_evidence_ids = list(
+                dict.fromkeys(
+                    [
+                        *content_evidence_ids(message["content"]),
+                        *[
+                            link["evidence_id"]
+                            for link in message_links_by_message.get(message["id"], [])
+                        ],
+                    ]
+                )
+            )
+            for evidence_id in message_evidence_ids:
+                lines.extend(citation(evidence_id, indent="  ", paper=True))
+            if message["unresolved_evidence"]:
+                unresolved = "、".join(
+                    f"{identifier(reference['evidence_id'])}（{escape_markdown_text(reference['state'])}）"
+                    for reference in message["unresolved_evidence"]
+                )
+                lines.append(f"  - 未解决引用：{unresolved}（导出时已显式允许）")
+            if message["omitted_evidence"] or message["omitted_document_ids"]:
+                omitted_evidence = "、".join(
+                    identifier(reference["evidence_id"]) for reference in message["omitted_evidence"]
+                )
+                omitted_documents = "、".join(
+                    identifier(document_id) for document_id in message["omitted_document_ids"]
+                )
+                parts = []
+                if omitted_evidence:
+                    parts.append(f"证据 {omitted_evidence}")
+                if omitted_documents:
+                    parts.append(f"论文 {omitted_documents}")
+                lines.append(
+                    f"  - 已省略不可恢复引用：{'；'.join(parts)}（详见导出警告）"
+                )
         lines.append("")
 
     lines += ["## 正文批注", ""]
@@ -1108,6 +1267,7 @@ __all__ = [
     "FORMULA_PREFIXES",
     "annotation_entries",
     "cell_for",
+    "content_evidence_ids",
     "conversations_entries",
     "csv_payload",
     "difference_entries",
