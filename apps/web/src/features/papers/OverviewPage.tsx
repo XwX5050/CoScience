@@ -53,6 +53,10 @@ interface ReportFailure {
   message: string;
 }
 
+function sameRequest(left: ReportRequest, right: ReportRequest): boolean {
+  return left.documentId === right.documentId && left.focus === right.focus;
+}
+
 export function OverviewPage() {
   const { project, refetch } = useWorkspace();
   const [params] = useSearchParams();
@@ -64,8 +68,8 @@ export function OverviewPage() {
   const [importOpen, setImportOpen] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
   const [report, setReport] = useState<ReportState | null>(null);
-  const [reportError, setReportError] = useState<ReportFailure | null>(null);
-  const [pendingReport, setPendingReport] = useState<ReportRequest | null>(null);
+  const [reportErrors, setReportErrors] = useState<ReportFailure[]>([]);
+  const [pendingReports, setPendingReports] = useState<ReportRequest[]>([]);
   const focusStorageKey = selectedId ? `coscience.reportFocus.${selectedId}` : null;
   const [focus, setFocus] = useState(() => (focusStorageKey ? (localStorage.getItem(focusStorageKey) ?? "") : ""));
   const selectionRef = useRef<{ documentId: string | null; focus: string }>({ documentId: selectedId, focus });
@@ -128,37 +132,32 @@ export function OverviewPage() {
       return api.post<ReportPayload>(`/api/v1/documents/${request.documentId}/reports`, { focus: request.focus });
     },
     onMutate: (request) => {
-      setPendingReport(request);
-      setReportError((current) =>
-        current && current.request.documentId === request.documentId && current.request.focus === request.focus ? null : current,
-      );
+      setPendingReports((current) => [...current.filter((item) => !sameRequest(item, request)), request]);
+      setReportErrors((current) => current.filter((item) => !sameRequest(item.request, request)));
     },
     onSuccess: (data, request) => {
       queryClient.setQueryData(["report-current", request.documentId, request.focus], data);
-      setPendingReport((current) =>
-        current && current.documentId === request.documentId && current.focus === request.focus ? null : current,
-      );
+      setPendingReports((current) => current.filter((item) => !sameRequest(item, request)));
+      setReportErrors((current) => current.filter((item) => !sameRequest(item.request, request)));
       if (!data.reused) void refetch();
       const current = selectionRef.current;
       if (current.documentId === request.documentId && current.focus === request.focus) {
         setReport({ request, payload: data });
-        setReportError(null);
         setReportOpen(true);
       }
     },
     onError: (error, request) => {
-      setPendingReport((current) =>
-        current && current.documentId === request.documentId && current.focus === request.focus ? null : current,
-      );
-      const current = selectionRef.current;
-      if (current.documentId === request.documentId && current.focus === request.focus) {
-        setReportError({ request, message: error instanceof Error ? error.message : "报告生成失败" });
-      }
+      setPendingReports((current) => current.filter((item) => !sameRequest(item, request)));
+      setReportErrors((current) => [
+        ...current.filter((item) => !sameRequest(item.request, request)),
+        { request, message: error instanceof Error ? error.message : "报告生成失败" },
+      ]);
     },
   });
 
-  const isGeneratingCurrent =
-    pendingReport !== null && pendingReport.documentId === selectedId && pendingReport.focus === focus;
+  const isGeneratingCurrent = pendingReports.some(
+    (item) => item.documentId === selectedId && item.focus === focus,
+  );
   const reportMatchesCurrent =
     report !== null && report.request.documentId === selectedId && report.request.focus === focus;
 
@@ -170,13 +169,10 @@ export function OverviewPage() {
   });
   const displayedReport = reportMatchesCurrent ? report.payload : (restoreReport.data ?? null);
   const currentReportError =
-    reportError && reportError.request.documentId === selectedId && reportError.request.focus === focus
-      ? reportError.message
-      : null;
+    reportErrors.find((item) => item.request.documentId === selectedId && item.request.focus === focus)?.message ?? null;
 
   useEffect(() => {
     setReport(null);
-    setReportError(null);
     setReportOpen(false);
     setFocus(focusStorageKey ? (localStorage.getItem(focusStorageKey) ?? "") : "");
   }, [focusStorageKey]);
@@ -442,7 +438,7 @@ export function OverviewPage() {
                 type="button"
                 className="btn btn-primary btn-sm"
                 onClick={() => selectedId && generateReport.mutate({ documentId: selectedId, focus })}
-                disabled={degraded || generateReport.isPending || !detail.data.summary.length}
+                disabled={degraded || isGeneratingCurrent || !detail.data.summary.length}
               >
                 <Icon name="sparkles" size={13} />
                 <span>{isGeneratingCurrent ? "生成中…" : "生成精读报告（按需）"}</span>
@@ -486,7 +482,7 @@ export function OverviewPage() {
                 type="button"
                 className="btn btn-primary btn-sm"
                 onClick={() => selectedId && generateReport.mutate({ documentId: selectedId, focus })}
-                disabled={degraded || generateReport.isPending || !detail.data?.summary.length}
+                disabled={degraded || isGeneratingCurrent || !detail.data?.summary.length}
               >
                 {isGeneratingCurrent ? "生成中…" : "生成精读报告（按需）"}
               </button>

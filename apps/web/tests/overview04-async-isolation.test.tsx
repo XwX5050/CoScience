@@ -202,6 +202,144 @@ describe("OverviewPage report generation isolation", () => {
     expect(await screen.findByText("焦点A 独有结论")).toBeVisible();
     expect(apiMock.post).toHaveBeenCalledTimes(1);
   });
+
+  it("lets P2 generate while P1 is pending and keeps both results and pending state isolated", async () => {
+    let p1Generated = false;
+    let p2Generated = false;
+    const p1Report = deferred<ReturnType<typeof report>>();
+    const p2Report = deferred<ReturnType<typeof report>>();
+    apiMock.get.mockImplementation((path: string) => {
+      if (path === "/api/v1/documents/doc_1") return Promise.resolve(DOC_1);
+      if (path === "/api/v1/documents/doc_2") return Promise.resolve(DOC_2);
+      if (path.startsWith("/api/v1/documents/doc_1/reports/current")) {
+        return p1Generated ? Promise.resolve(report("方法与局限", "P1")) : notFound();
+      }
+      if (path.startsWith("/api/v1/documents/doc_2/reports/current")) {
+        return p2Generated ? Promise.resolve(report("P2 焦点", "P2")) : notFound();
+      }
+      return Promise.reject(new Error(`未 mock 的 GET：${path}`));
+    });
+    apiMock.post.mockImplementation((path: string) => {
+      if (path === "/api/v1/documents/doc_1/reports") return p1Report.promise;
+      if (path === "/api/v1/documents/doc_2/reports") return p2Report.promise;
+      return Promise.reject(new Error(`未 mock 的 POST：${path}`));
+    });
+
+    renderPage("/p/prj_test/overview?doc=doc_1");
+    expect(await screen.findByRole("heading", { name: "论文一" })).toBeVisible();
+    await userEvent.type(screen.getByLabelText("报告焦点"), "方法与局限");
+    await userEvent.click(screen.getByRole("button", { name: "生成精读报告（按需）" }));
+    await waitFor(() => expect(apiMock.post).toHaveBeenCalledWith("/api/v1/documents/doc_1/reports", { focus: "方法与局限" }));
+
+    await userEvent.click(screen.getByRole("link", { name: /P2/ }));
+    expect(await screen.findByRole("heading", { name: "论文二" })).toBeVisible();
+    await userEvent.type(screen.getByLabelText("报告焦点"), "P2 焦点");
+    const p2Button = screen.getByRole("button", { name: "生成精读报告（按需）" });
+    expect(p2Button).toBeEnabled();
+    await userEvent.click(p2Button);
+    await waitFor(() => expect(apiMock.post).toHaveBeenCalledWith("/api/v1/documents/doc_2/reports", { focus: "P2 焦点" }));
+    expect(screen.getByRole("button", { name: "生成中…" })).toBeDisabled();
+
+    p2Generated = true;
+    await act(async () => {
+      p2Report.resolve(report("P2 焦点", "P2"));
+      await p2Report.promise;
+    });
+    expect(await screen.findByText("P2 独有结论")).toBeVisible();
+    expect(screen.queryByText("P1 独有结论")).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("link", { name: /P1/ }));
+    expect(await screen.findByRole("heading", { name: "论文一" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "生成中…" })).toBeDisabled();
+
+    p1Generated = true;
+    await act(async () => {
+      p1Report.resolve(report("方法与局限", "P1"));
+      await p1Report.promise;
+    });
+    expect(await screen.findByText("P1 独有结论")).toBeVisible();
+    expect(screen.queryByText("P2 独有结论")).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("link", { name: /P2/ }));
+    expect(await screen.findByRole("heading", { name: "论文二" })).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "打开精读报告" }));
+    expect(await screen.findByText("P2 独有结论")).toBeVisible();
+    expect(apiMock.post).toHaveBeenCalledTimes(2);
+  });
+
+  it("lets another focus generate while one focus is pending and isolates a late error", async () => {
+    const focusAReport = deferred<ReturnType<typeof report>>();
+    const focusBReport = deferred<ReturnType<typeof report>>();
+    let generatedFocus: string | null = null;
+    apiMock.get.mockImplementation((path: string) => {
+      if (path === "/api/v1/documents/doc_1") return Promise.resolve(DOC_1);
+      if (path === "/api/v1/documents/doc_2") return Promise.resolve(DOC_2);
+      if (path.startsWith("/api/v1/documents/doc_1/reports/current")) {
+        if (generatedFocus && path.includes(`focus=${encodeURIComponent(generatedFocus)}`)) {
+          return Promise.resolve(report(generatedFocus, "焦点B"));
+        }
+        return notFound();
+      }
+      return Promise.reject(new Error(`未 mock 的 GET：${path}`));
+    });
+    apiMock.post.mockImplementation((path: string, body?: { focus?: string }) => {
+      if (path !== "/api/v1/documents/doc_1/reports") return Promise.reject(new Error(`未 mock 的 POST：${path}`));
+      return body?.focus === "主要结果" ? focusBReport.promise : focusAReport.promise;
+    });
+
+    const { client } = renderPage("/p/prj_test/overview?doc=doc_1");
+    expect(await screen.findByRole("heading", { name: "论文一" })).toBeVisible();
+    await userEvent.type(screen.getByLabelText("报告焦点"), "方法与局限");
+    await userEvent.click(screen.getByRole("button", { name: "生成精读报告（按需）" }));
+    await waitFor(() => expect(apiMock.post).toHaveBeenCalledWith("/api/v1/documents/doc_1/reports", { focus: "方法与局限" }));
+
+    await userEvent.clear(screen.getByLabelText("报告焦点"));
+    await userEvent.type(screen.getByLabelText("报告焦点"), "主要结果");
+    const focusBButton = screen.getByRole("button", { name: "生成精读报告（按需）" });
+    expect(focusBButton).toBeEnabled();
+    await userEvent.click(focusBButton);
+    await waitFor(() => expect(apiMock.post).toHaveBeenCalledWith("/api/v1/documents/doc_1/reports", { focus: "主要结果" }));
+
+    await userEvent.clear(screen.getByLabelText("报告焦点"));
+    await userEvent.type(screen.getByLabelText("报告焦点"), "方法与局限");
+    expect(screen.getByRole("button", { name: "生成中…" })).toBeDisabled();
+
+    generatedFocus = "主要结果";
+    await act(async () => {
+      focusBReport.resolve(report("主要结果", "焦点B"));
+      await focusBReport.promise;
+    });
+    await waitFor(() => expect(client.getQueryData(["report-current", "doc_1", "主要结果"])).toBeTruthy());
+    expect(screen.getByRole("button", { name: "生成中…" })).toBeDisabled();
+    expect(screen.queryByText("焦点B 独有结论")).not.toBeInTheDocument();
+
+    await userEvent.clear(screen.getByLabelText("报告焦点"));
+    await userEvent.type(screen.getByLabelText("报告焦点"), "主要结果");
+    await userEvent.click(screen.getByRole("button", { name: "打开精读报告" }));
+    expect(await screen.findByText("焦点B 独有结论")).toBeVisible();
+
+    await act(async () => {
+      focusAReport.reject(new ApiError({ code: "MODEL_UPSTREAM_FAILED", message: "焦点A 上游失败", retryable: true }, 502));
+      await focusAReport.promise.catch(() => {});
+    });
+    await waitFor(() => {
+      const failed = client.getMutationCache().getAll().find((mutation) => {
+        const variables = mutation.state.variables as { focus?: string } | undefined;
+        return variables?.focus === "方法与局限" && mutation.state.status === "error";
+      });
+      expect(failed).toBeTruthy();
+    });
+    expect(screen.queryByText(/焦点A 上游失败/)).not.toBeInTheDocument();
+    expect(screen.getByText("焦点B 独有结论")).toBeVisible();
+
+    const dialogFocus = screen.getByLabelText("报告焦点");
+    await userEvent.clear(dialogFocus);
+    await userEvent.type(dialogFocus, "方法与局限");
+    expect(await screen.findByText(/焦点A 上游失败/)).toBeVisible();
+    expect(screen.queryByText("焦点B 独有结论")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "生成精读报告（按需）" })).toBeEnabled();
+    expect(apiMock.post).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("OverviewPage document detail terminal state", () => {
