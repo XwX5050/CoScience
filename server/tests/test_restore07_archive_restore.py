@@ -1077,3 +1077,172 @@ def test_message_reference_omission_ids_are_bounded(runtime) -> None:
     warning = next(item for item in result["warnings"] if item["code"] == "MESSAGE_REFERENCES_OMITTED")
     assert warning["document_count"] == 25
     assert len(warning["document_ids"]) == 20
+
+
+# Data-driven malformed values are deliberately broad: unhashable enums and
+# numeric conversions must fail at the validation boundary, not escape as 500.
+_MALFORMED_ENUM_VALUES = (
+    ("list", []),
+    ("object", {}),
+    ("invalid-string", "not-an-allowed-value"),
+    ("huge-int", 10**400),
+    ("infinity", float("inf")),
+    ("nan", float("nan")),
+)
+
+
+def _set_question_status(archive, value):
+    archive["questions"][0]["status"] = value
+
+
+def _set_message_role(archive, value):
+    archive["messages"][0]["role"] = value
+
+
+def _set_question_link_target_type(archive, value):
+    archive["question_links"][0]["target_type"] = value
+
+
+def _set_annotation_kind(archive, value):
+    archive["annotations"][0]["kind"] = value
+
+
+def _set_note_link_type(archive, value):
+    archive["notes"][0]["links"][2]["type"] = value
+
+
+_ENUM_MUTATORS = (
+    ("question.status", "questions[0].status", _set_question_status),
+    ("message.role", "messages[0].role", _set_message_role),
+    ("question_link.target_type", "question_links[0].target_type", _set_question_link_target_type),
+    ("annotation.kind", "annotations[0].kind", _set_annotation_kind),
+    ("note.link.type", "notes[0].links[2].type", _set_note_link_type),
+)
+
+_ENUM_CASES = [
+    pytest.param(mutator, value, field, id=f"{name}-{value_name}")
+    for name, field, mutator in _ENUM_MUTATORS
+    for value_name, value in _MALFORMED_ENUM_VALUES
+]
+
+_BBOX_COMPONENT_VALUES = (
+    ("list", []),
+    ("object", {}),
+    ("string", "0.1"),
+    ("bool", True),
+    ("huge-int", 10**400),
+    ("too-large-finite", 1e300),
+    ("infinity", float("inf")),
+    ("nan", float("nan")),
+)
+
+_BBOX_COMPONENT_CASES = [
+    pytest.param(mutator, value, id=f"bbox-component-{name}")
+    for name, value in _BBOX_COMPONENT_VALUES
+    for mutator in (lambda archive, item: archive["evidence"][0].__setitem__("bbox", [item]),)
+]
+
+_BBOX_CONTAINER_CASES = [
+    pytest.param(value, id=f"bbox-container-{name}")
+    for name, value in (("object", {}), ("string", "[]"), ("list-of-list", [[]]), ("list-of-object", [{}]))
+]
+
+
+def _set_document_year(archive, value):
+    archive["documents"][0]["year"] = value
+
+
+def _set_message_seq(archive, value):
+    archive["messages"][0]["seq"] = value
+
+
+def _set_evidence_page_index(archive, value):
+    archive["evidence"][0]["page_index"] = value
+
+
+_NUMERIC_MUTATORS = (
+    ("document.year", "documents[0].year", _set_document_year),
+    ("message.seq", "messages[0].seq", _set_message_seq),
+    ("evidence.page_index", "evidence[0].page_index", _set_evidence_page_index),
+)
+
+_NUMERIC_CASES = [
+    pytest.param(mutator, value, field, id=f"{name}-{value_name}")
+    for name, field, mutator in _NUMERIC_MUTATORS
+    for value_name, value in (
+        ("list", []),
+        ("object", {}),
+        ("string", "2024"),
+        ("bool", True),
+        ("huge-int", 10**400),
+        ("infinity", float("inf")),
+        ("nan", float("nan")),
+    )
+]
+
+
+@pytest.mark.parametrize("mutator,value,field", _ENUM_CASES)
+def test_malformed_enum_values_are_field_level_validation_errors(runtime, mutator, value, field) -> None:
+    db, settings = runtime
+    archive = build_archive()
+    mutator(archive, value)
+
+    with pytest.raises(CoScienceError) as excinfo:
+        _restore(db, settings, archive)
+
+    assert excinfo.value.code == "VALIDATION_FAILED"
+    assert str(excinfo.value.detail.get("field", "")).endswith(field)
+    _assert_project_absent(db)
+
+
+@pytest.mark.parametrize("mutator,value", _BBOX_COMPONENT_CASES)
+def test_malformed_bbox_components_are_validation_errors(runtime, mutator, value) -> None:
+    db, settings = runtime
+    archive = build_archive()
+    mutator(archive, value)
+
+    with pytest.raises(CoScienceError) as excinfo:
+        _restore(db, settings, archive)
+
+    assert excinfo.value.code == "VALIDATION_FAILED"
+    assert str(excinfo.value.detail.get("field", "")).endswith("bbox[0]")
+    _assert_project_absent(db)
+
+
+@pytest.mark.parametrize("value", _BBOX_CONTAINER_CASES)
+def test_malformed_bbox_containers_are_validation_errors(runtime, value) -> None:
+    db, settings = runtime
+    archive = build_archive()
+    archive["evidence"][0]["bbox"] = value
+
+    with pytest.raises(CoScienceError) as excinfo:
+        _restore(db, settings, archive)
+
+    assert excinfo.value.code == "VALIDATION_FAILED"
+    assert "bbox" in str(excinfo.value.detail.get("field", ""))
+    _assert_project_absent(db)
+
+
+@pytest.mark.parametrize("mutator,value,field", _NUMERIC_CASES)
+def test_malformed_numeric_fields_are_field_level_validation_errors(runtime, mutator, value, field) -> None:
+    db, settings = runtime
+    archive = build_archive()
+    mutator(archive, value)
+
+    with pytest.raises(CoScienceError) as excinfo:
+        _restore(db, settings, archive)
+
+    assert excinfo.value.code == "VALIDATION_FAILED"
+    assert str(excinfo.value.detail.get("field", "")).endswith(field)
+    _assert_project_absent(db)
+
+
+def test_public_validation_boundary_normalizes_residual_data_driven_type_errors() -> None:
+    archive = build_archive()
+    archive["checks"]["not-json"] = {1, 2}
+
+    with pytest.raises(CoScienceError) as excinfo:
+        import_restore.validate_archive(archive)
+
+    assert excinfo.value.code == "VALIDATION_FAILED"
+    assert excinfo.value.detail.get("field")

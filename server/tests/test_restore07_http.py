@@ -15,7 +15,13 @@ from app.errors import CoScienceError
 from app.ids import new_id
 from app.models import Annotation, Document
 from app.services import import_restore
-from tests.test_restore07_archive_restore import build_archive
+from tests.test_restore07_archive_restore import (
+    _BBOX_COMPONENT_CASES,
+    _BBOX_CONTAINER_CASES,
+    _ENUM_CASES,
+    _NUMERIC_CASES,
+    build_archive,
+)
 
 
 def _post(client: httpx.Client, archive: dict[str, Any]) -> httpx.Response:
@@ -365,3 +371,51 @@ def test_http_restore_preflight_race_returns_409_not_500(client: httpx.Client, m
     assert response.status_code == 409, response.text
     assert response.json()["code"] == "CONFLICT"
     assert client.get(f"/api/v1/projects/{existing_id}").json()["name"] == "竞态宿主项目"
+
+
+def _post_raw_archive(client: httpx.Client, archive: dict[str, Any]) -> httpx.Response:
+    raw = json.dumps(archive, ensure_ascii=False).encode("utf-8")
+    return client.post(
+        "/api/v1/projects/restore",
+        content=raw,
+        headers={"Content-Type": "application/json"},
+    )
+
+
+def _assert_http_validation_failure(client: httpx.Client, mutator) -> None:
+    archive = build_archive()
+    project_id = new_id("prj")
+    archive["project"]["id"] = project_id
+    mutator(archive)
+
+    response = _post_raw_archive(client, archive)
+
+    assert response.status_code == 422, (project_id, response.text)
+    body = response.json()
+    assert body["code"] == "VALIDATION_FAILED"
+    assert isinstance(body.get("detail", {}).get("field"), str)
+    assert body["detail"]["field"]
+    assert client.get(f"/api/v1/projects/{project_id}").status_code == 404
+
+
+@pytest.mark.parametrize("mutator,value,field", _ENUM_CASES)
+def test_http_malformed_enum_matrix_is_422_with_zero_writes(client: httpx.Client, mutator, value, field) -> None:
+    _assert_http_validation_failure(client, lambda archive: mutator(archive, value))
+
+
+@pytest.mark.parametrize("mutator,value", _BBOX_COMPONENT_CASES)
+def test_http_malformed_bbox_component_matrix_is_422_with_zero_writes(client: httpx.Client, mutator, value) -> None:
+    _assert_http_validation_failure(client, lambda archive: mutator(archive, value))
+
+
+@pytest.mark.parametrize("value", _BBOX_CONTAINER_CASES)
+def test_http_malformed_bbox_container_matrix_is_422_with_zero_writes(client: httpx.Client, value) -> None:
+    def mutate(archive):
+        archive["evidence"][0]["bbox"] = value
+
+    _assert_http_validation_failure(client, mutate)
+
+
+@pytest.mark.parametrize("mutator,value,field", _NUMERIC_CASES)
+def test_http_malformed_numeric_matrix_is_422_with_zero_writes(client: httpx.Client, mutator, value, field) -> None:
+    _assert_http_validation_failure(client, lambda archive: mutator(archive, value))

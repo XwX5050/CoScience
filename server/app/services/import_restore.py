@@ -29,6 +29,7 @@ import hashlib
 import json
 import math
 import re
+from contextvars import ContextVar
 from typing import Any
 
 from sqlalchemy import select, text
@@ -67,6 +68,11 @@ MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 MAX_MESSAGE_CONTENT_BYTES = 1024 * 1024
 MAX_JSON_DEPTH = 32
 MAX_NOTE_LOCATOR_BYTES = 100 * 1024
+MAX_BBOX_COMPONENT = 1_000_000.0
+
+# Last field reached by the handwritten validator. The public validation
+# boundary uses it only when a data-driven type/value error escapes a helper.
+_VALIDATION_FIELD: ContextVar[str] = ContextVar("restore_validation_field", default="archive")
 
 MAX_SECTION_ITEMS = {
     "documents": 5000,
@@ -118,7 +124,9 @@ RESTORE_PARSER_VERSION = "restore-v1"
 
 
 def _fail(message: str, *, detail: dict[str, Any] | None = None) -> None:
-    raise CoScienceError("VALIDATION_FAILED", message=message, detail=detail or {})
+    payload = dict(detail or {})
+    payload.setdefault("field", _VALIDATION_FIELD.get())
+    raise CoScienceError("VALIDATION_FAILED", message=message, detail=payload)
 
 
 def parse_archive(raw: bytes) -> dict[str, Any]:
@@ -156,6 +164,7 @@ def _validate_finite_numbers(value: Any, *, field: str = "archive") -> None:
         node, path = stack.pop()
         if isinstance(node, float):
             if not math.isfinite(node):
+                _VALIDATION_FIELD.set(path)
                 _fail(
                     "项目归档包含非有限数字（NaN/Infinity），已拒绝解析。",
                     detail={"field": path[:200]},
@@ -174,6 +183,7 @@ def _archive_digest(payload: dict[str, Any]) -> str:
 
 
 def _id(value: Any, field: str, *, max_len: int = 40) -> str:
+    _VALIDATION_FIELD.set(field)
     if not isinstance(value, str) or not value:
         _fail(f"{field} 必须是非空字符串。", detail={"field": field})
     if value in {".", ".."} or len(value) > max_len or not _ID_RE.fullmatch(value):
@@ -185,6 +195,7 @@ def _id(value: Any, field: str, *, max_len: int = 40) -> str:
 
 
 def _text(value: Any, field: str, *, max_len: int, required: bool = False) -> str:
+    _VALIDATION_FIELD.set(field)
     if value is None:
         if required:
             _fail(f"{field} 不能为空。", detail={"field": field})
@@ -199,12 +210,14 @@ def _text(value: Any, field: str, *, max_len: int, required: bool = False) -> st
 
 
 def _optional_text(value: Any, field: str, *, max_len: int) -> str | None:
+    _VALIDATION_FIELD.set(field)
     if value is None or value == "":
         return None
     return _text(value, field, max_len=max_len)
 
 
 def _integer(value: Any, field: str, *, minimum: int, maximum: int) -> int:
+    _VALIDATION_FIELD.set(field)
     if isinstance(value, bool) or not isinstance(value, int):
         _fail(f"{field} 必须是整数。", detail={"field": field})
     if value < minimum or value > maximum:
@@ -213,6 +226,7 @@ def _integer(value: Any, field: str, *, minimum: int, maximum: int) -> int:
 
 
 def _timestamp(value: Any, field: str, *, default: dt.datetime | None = None) -> dt.datetime:
+    _VALIDATION_FIELD.set(field)
     if value is None or value == "":
         return default or utcnow()
     if not isinstance(value, str):
@@ -236,6 +250,7 @@ def _optional_timestamp(value: Any, field: str) -> dt.datetime | None:
 
 
 def _list(value: Any, field: str, *, maximum: int) -> list[Any]:
+    _VALIDATION_FIELD.set(field)
     if value is None:
         return []
     if not isinstance(value, list):
@@ -246,6 +261,7 @@ def _list(value: Any, field: str, *, maximum: int) -> list[Any]:
 
 
 def _dict(value: Any, field: str) -> dict[str, Any]:
+    _VALIDATION_FIELD.set(field)
     if value is None:
         return {}
     if not isinstance(value, dict):
@@ -254,6 +270,7 @@ def _dict(value: Any, field: str) -> dict[str, Any]:
 
 
 def _string_list(value: Any, field: str, *, item_max: int, maximum: int = 2000) -> list[str]:
+    _VALIDATION_FIELD.set(field)
     if value is None:
         return []
     if not isinstance(value, list):
@@ -266,6 +283,38 @@ def _string_list(value: Any, field: str, *, item_max: int, maximum: int = 2000) 
             _fail(f"{field} 中的条目必须是长度不超过 {item_max} 的字符串。", detail={"field": field})
         result.append(item)
     return result
+
+
+def _enum(value: Any, field: str, allowed: set[str]) -> str:
+    """Require a string before set membership; lists/dicts are unhashable."""
+    _VALIDATION_FIELD.set(field)
+    if not isinstance(value, str):
+        _fail(f"{field} 必须是字符串。", detail={"field": field})
+    if value not in allowed:
+        _fail(f"{field} 不是合法值。", detail={"field": field})
+    return value
+
+
+def _bbox(value: Any, field: str) -> list[Any]:
+    """Validate evidence coordinates without float(huge_int) overflow."""
+    _VALIDATION_FIELD.set(field)
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        _fail(f"{field} 必须是数字数组。", detail={"field": field})
+    if len(value) > 8:
+        _fail(f"{field} 条目数量超出上限（8）。", detail={"field": field, "count": len(value)})
+    for index, component in enumerate(value):
+        component_field = f"{field}[{index}]"
+        _VALIDATION_FIELD.set(component_field)
+        if isinstance(component, bool) or not isinstance(component, (int, float)):
+            _fail(f"{component_field} 必须是数字。", detail={"field": component_field})
+        if isinstance(component, float) and not math.isfinite(component):
+            _fail(f"{component_field} 必须是有限数字。", detail={"field": component_field})
+        if abs(component) > MAX_BBOX_COMPONENT:
+            _fail(f"{component_field} 超出合法坐标范围。", detail={"field": component_field})
+    _VALIDATION_FIELD.set(field)
+    return value
 
 
 def _json_depth(value: Any) -> int:
@@ -337,6 +386,27 @@ def _validate_content_refs(
 
 
 def validate_archive(payload: dict[str, Any]) -> dict[str, Any]:
+    """Public validation boundary for a v2 archive.
+
+    Precise helpers raise field-level VALIDATION_FAILED. If a data-driven
+    TypeError/ValueError/OverflowError still escapes while inspecting malformed
+    JSON, normalize only those exception types with the last field path; do not
+    catch Exception and mask programmer defects.
+    """
+    _VALIDATION_FIELD.set("archive")
+    try:
+        return _validate_archive(payload)
+    except CoScienceError:
+        raise
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CoScienceError(
+            "VALIDATION_FAILED",
+            message="项目归档包含类型或数值不合法的字段。",
+            detail={"field": _VALIDATION_FIELD.get(), "error": type(exc).__name__},
+        ) from exc
+
+
+def _validate_archive(payload: dict[str, Any]) -> dict[str, Any]:
     """Validate the whole archive and return normalised data for insertion."""
     if not isinstance(payload, dict):
         _fail("项目归档必须是 JSON 对象。")
@@ -412,24 +482,10 @@ def validate_archive(payload: dict[str, Any]) -> dict[str, Any]:
                 detail={"evidence_id": evidence_id},
             )
         state = item.get("state")
-        if state not in (None, "active"):
-            _fail(
-                "归档包含失效或已取代的证据，无法安全恢复。",
-                detail={"evidence_id": evidence_id, "state": state},
-            )
+        if state is not None:
+            _enum(state, f"evidence[{index}].state", {"active"})
         page_index = _integer(item.get("page_index"), f"evidence[{index}].page_index", minimum=0, maximum=1_000_000)
-        bbox = item.get("bbox")
-        if bbox is None:
-            bbox = []
-        if (
-            not isinstance(bbox, list)
-            or len(bbox) > 8
-            or any(
-                isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value))
-                for value in bbox
-            )
-        ):
-            _fail("证据坐标必须是有限的数字数组。", detail={"evidence_id": evidence_id})
+        bbox = _bbox(item.get("bbox"), f"evidence[{index}].bbox")
         evidence_by_id[evidence_id] = {
             "id": evidence_id,
             "document_id": document_id,
@@ -455,9 +511,7 @@ def validate_archive(payload: dict[str, Any]) -> dict[str, Any]:
                 # safe restore keeps the text and drops only the dead link.
                 dropped_question_documents.append({"question_id": question_id, "document_id": document_id})
                 document_id = None
-        status = item.get("status", "open")
-        if status not in QUESTION_STATUSES:
-            _fail("疑问状态不合法。", detail={"question_id": question_id, "status": status})
+        status = _enum(item.get("status", "open"), f"questions[{index}].status", QUESTION_STATUSES)
         created_at = _timestamp(item.get("created_at"), f"questions[{index}].created_at")
         updated_at = _timestamp(item.get("updated_at"), f"questions[{index}].updated_at", default=created_at)
         questions.append(
@@ -527,15 +581,12 @@ def validate_archive(payload: dict[str, Any]) -> dict[str, Any]:
                 "同一对话中存在重复的消息序号。",
                 detail={"conversation_id": conversation_id, "seq": seq},
             )
-        role = item.get("role")
-        if role not in ROLES:
-            _fail("消息角色不合法。", detail={"message_id": message_id, "role": role})
-        status = _text(item.get("status", "complete"), f"messages[{index}].status", max_len=16, required=True)
-        if status not in MESSAGE_STATUSES:
-            _fail(
-                "归档包含未完成或非终态的消息，请等待任务结束后重新导出。",
-                detail={"message_id": message_id, "status": status},
-            )
+        role = _enum(item.get("role"), f"messages[{index}].role", ROLES)
+        status = _enum(
+            _text(item.get("status", "complete"), f"messages[{index}].status", max_len=16, required=True),
+            f"messages[{index}].status",
+            MESSAGE_STATUSES,
+        )
         content = _dict(item.get("content"), f"messages[{index}].content")
         if _json_depth(content) > MAX_JSON_DEPTH:
             _fail("消息内容嵌套过深。", detail={"message_id": message_id})
@@ -655,9 +706,7 @@ def validate_archive(payload: dict[str, Any]) -> dict[str, Any]:
         question_id = _id(item.get("question_id"), f"question_links[{index}].question_id")
         if question_id not in question_ids:
             _fail("疑问关联指向不存在的疑问。", detail={"question_link_id": link_id})
-        target_type = item.get("target_type")
-        if target_type not in QUESTION_LINK_TARGETS:
-            _fail("疑问关联类型不合法。", detail={"question_link_id": link_id, "target_type": target_type})
+        target_type = _enum(item.get("target_type"), f"question_links[{index}].target_type", QUESTION_LINK_TARGETS)
         target_id = _id(item.get("target_id"), f"question_links[{index}].target_id", max_len=120)
         targets = {
             "conversation": conversation_ids,
@@ -750,9 +799,7 @@ def validate_archive(payload: dict[str, Any]) -> dict[str, Any]:
                     "批注与证据属于不同论文。",
                     detail={"annotation_id": annotation_id, "document_id": document_id},
                 )
-        kind = item.get("kind", "support")
-        if kind not in ANNOTATION_KINDS:
-            _fail("批注类型不合法。", detail={"annotation_id": annotation_id, "kind": kind})
+        kind = _enum(item.get("kind", "support"), f"annotations[{index}].kind", ANNOTATION_KINDS)
         locator = _dict(item.get("locator"), f"annotations[{index}].locator")
         if _json_depth(locator) > MAX_JSON_DEPTH:
             _fail("批注定位嵌套过深。", detail={"annotation_id": annotation_id})
@@ -787,9 +834,7 @@ def validate_archive(payload: dict[str, Any]) -> dict[str, Any]:
         note_links: list[dict[str, str]] = []
         for link_index, raw_link in enumerate(_list(item.get("links"), f"notes[{index}].links", maximum=1000)):
             link = _dict(raw_link, f"notes[{index}].links[{link_index}]")
-            target_type = link.get("type")
-            if target_type not in NOTE_LINK_TARGETS:
-                _fail("笔记链接类型不合法。", detail={"note_id": note_id, "type": target_type})
+            target_type = _enum(link.get("type"), f"notes[{index}].links[{link_index}].type", NOTE_LINK_TARGETS)
             target_id = _id(link.get("id"), f"notes[{index}].links[{link_index}].id", max_len=120)
             if target_type == "evidence":
                 if target_id not in evidence_by_id:
