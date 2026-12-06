@@ -22,6 +22,377 @@ from ..parsing.pdf import normalize_quote, quote_hash
 
 FORBIDDEN_MODEL_FIELDS = {"quote", "page", "page_index", "url", "link", "pdf_page"}
 
+# Qualitative direction checks are deterministic alerts, not claim approval.
+# They understand a deliberately narrow grammar: one subject, one explicit
+# up/down change and one outcome, optionally preceded by a comparison phrase.
+# Ambiguous, mixed or hedged passages abstain instead of guessing.
+_OUTCOMES = {
+    "accuracy": ("准确率", "正确率", "准确度", "accuracy", "accuracies"),
+    "error_rate": ("错误率", "差错率", "error rate", "error rates"),
+    "response_time": ("反应时长", "反应时间", "响应时间", "response time", "reaction time"),
+}
+_OUTCOME_NAMES = {name.casefold(): key for key, names in _OUTCOMES.items() for name in names}
+_METRIC = re.compile(
+    r"(?<![a-z])(?:" + "|".join(map(re.escape, sorted(_OUTCOME_NAMES, key=len, reverse=True))) + r")(?![a-z])",
+    re.I,
+)
+
+_UP_CN = r"提高|提升|增加|升高|上升|增高|增强|改善"
+_DOWN_CN = r"降低|减少|下降|减低|减弱|削弱"
+_EN_UP = r"(?<![a-z])(?:increase[ds]?|improve[ds]?|raise[ds]?|higher|greater|enhance[ds]?)\b"
+_EN_DOWN = r"(?<![a-z])(?:decrease[ds]?|reduce[ds]?|lower(?:ed|s)?|declin(?:e[ds]?|ing)|drop(?:s|ped)?|weaker)\b"
+_NEG_CN = r"(?:并未能|并没有|并未|并不能|未能|不曾|不能|无法|不会|未见|未发现|没有|未|没|不|无)"
+_ADV_CN = r"(?:显著地|显著|明显|统计学上|统计上)"
+_NEG_EN = r"(?:did\s+not|does\s+not|do\s+not|didn't|doesn't|don't|was\s+not|were\s+not|is\s+not|are\s+not|no\s+longer|never|not)"
+_ADV_EN = r"(?:significantly|substantially|markedly)"
+_CHANGE = re.compile(
+    rf"(?:(?P<neg_cn>{_NEG_CN})\s*)?(?:(?P<adv_cn>{_ADV_CN})\s*)?(?P<up_cn>{_UP_CN})"
+    rf"|(?:(?P<neg_cn_down>{_NEG_CN})\s*)?(?:(?P<adv_cn_down>{_ADV_CN})\s*)?(?P<down_cn>{_DOWN_CN})"
+    rf"|(?:(?P<neg_en>{_NEG_EN})\s+)?(?:(?P<adv_en>{_ADV_EN})\s+)?(?P<up_en>{_EN_UP})"
+    rf"|(?:(?P<neg_en_down>{_NEG_EN})\s+)?(?:(?P<adv_en_down>{_ADV_EN})\s+)?(?P<down_en>{_EN_DOWN})",
+    re.I,
+)
+_NO_DIFFERENCE = re.compile(
+    r"(?:没有|无|未见|未发现|不存在|未显示|未表现出)\s*"
+    r"(?:统计学上|统计上|统计学|显著|明显)?\s*(?:的)?\s*(?:显著|明显)?\s*"
+    r"(?:差异|区别|不同|变化|改变|影响|作用)"
+    r"|(?:差异|区别)\s*(?:并)?\s*(?:不显著|无统计学意义|无显著意义)"
+    r"|(?:不|未)\s*(?:显著|明显)\s*(?:不同|差异|变化|改变|影响)"
+    r"|(?:did\s+not|does\s+not|do\s+not|didn't|doesn't|don't)\s+(?:differ|change)\s+"
+    r"(?:significantly|substantially|markedly)?"
+    r"|(?:did\s+not|does\s+not|do\s+not|didn't|doesn't|don't)\s+show\s+(?:a\s+)?"
+    r"(?:statistically\s+)?(?:significant\s+)?(?:difference|effect|change)"
+    r"|(?:was|were|is|are)\s+not\s+(?:significantly|substantially|markedly)\s+different"
+    r"|(?:not|no)\s+(?:significantly|substantially|markedly)\s+different"
+    r"|(?:no|not\s+a|without\s+a)\s+(?:statistically\s+)?(?:significant\s+)?(?:difference|effect|change)",
+    re.I,
+)
+# Hedges and contrast/qualifier words make the sentence too weak to compare.
+# Conjunctions are checked per clause so that "与 X 相比，…" survives stripping.
+_SENTENCE_HEDGE = re.compile(
+    r"可能|或许|也许|大概|似乎|看来|如果|假如|假设|是否|能否|会不会|"
+    r"但|但是|然而|不过|仅|只|尤其|特别是|同时|分别|以及|则|而|"
+    r"\b(?:may|might|could|would|if|whether|possibly|probably|apparently|"
+    r"suggest(?:s|ed)?|but|however|whereas|while|although|though|only|respectively)\b"
+    r"|[?？]",
+    re.I,
+)
+_CLAUSE_HEDGE = re.compile(_SENTENCE_HEDGE.pattern + r"|和|与|\b(?:and|or)\b", re.I)
+_SUBJECT_ALIASES = {
+    "延迟反馈": "delayed feedback",
+    "延时反馈": "delayed feedback",
+    "延迟的反馈": "delayed feedback",
+    "即时反馈": "immediate feedback",
+    "立即反馈": "immediate feedback",
+    "delayed feedback": "delayed feedback",
+    "immediate feedback": "immediate feedback",
+}
+_COMPATIBLE_EFFECTS = {
+    "up": {"up", "not_down"},
+    "down": {"down", "not_up"},
+    "not_up": {"not_up", "not_down", "down", "none"},
+    "not_down": {"not_down", "not_up", "up", "none"},
+    "none": {"none", "not_up", "not_down"},
+}
+_CONFLICT_LABELS = {
+    "opposite": "方向相反",
+    "negation": "否定结论冲突",
+    "no_difference": "「无显著差异」结论冲突",
+}
+
+
+@dataclass(frozen=True)
+class DirectionConflict:
+    """A specific, displayable conflict between an answer and its quote."""
+
+    kind: str  # opposite | negation | no_difference
+    claim: str
+    quote: str
+    note: str
+
+
+@dataclass(frozen=True)
+class _DirectionalStatement:
+    subject: str | None  # canonical subject; None for a no-difference statement
+    metric: str  # accuracy | error_rate | response_time
+    effect: str  # up | down | not_up | not_down | none
+    sentence: str  # display excerpt (layout labels removed)
+    text_norm: str  # full normalized sentence, used for subject containment
+    subject_terms: frozenset[str] = frozenset()
+
+
+def _strip_layout(text: str) -> str:
+    value = str(text or "").strip()
+    value = re.sub(r"^\s*(?:\d{1,9}[.)、]|[-*•])\s+", "", value)
+    value = re.sub(r"^(?:\*\*)?P\d+(?:\*\*)?\s*[:：]\s*", "", value, flags=re.I)
+    return value.strip()
+
+
+def _strip_comparison(text: str) -> str:
+    value = text.strip()
+    value = re.sub(
+        r"^(?:相比|相较于|相比于|相对于|对比|与|和|跟)\s*[^，,；;:：]{1,40}?\s*(?:相比|相较|比较)?\s*[，,：:]\s*",
+        "",
+        value,
+    )
+    value = re.sub(
+        r"^(?:compared\s+(?:with|to)|in\s+comparison\s+(?:with|to)|versus|vs\.?)\s+[^,]{1,60}?,\s*",
+        "",
+        value,
+        flags=re.I,
+    )
+    value = re.sub(
+        r"\s*,?\s*(?:compared\s+(?:with|to)|versus|vs\.?)\s+[^,]{1,60}$",
+        "",
+        value,
+        flags=re.I,
+    )
+    return value.strip()
+
+
+def _split_sentences(text: str) -> list[str]:
+    parts = re.split(r"(?<=[。！？!?；;])|\n+", str(text or ""))
+    return [part.strip().strip("。！？!?；;.") for part in parts if part.strip().strip("。！？!?；;.")]
+
+
+def _split_clauses(sentence: str) -> list[str]:
+    return [part.strip() for part in re.split(r"[，,；;：:]", sentence) if part.strip()]
+
+
+def _canonical_subject(subject: str) -> str:
+    value = subject.casefold().strip()
+    return _SUBJECT_ALIASES.get(value, value)
+
+
+def _clean_subject_candidate(value: str) -> str | None:
+    candidate = value.strip()
+    candidate = re.sub(
+        r"^(?:在|对于|关于|there\s+(?:was|were|is|are)\s+|in\s+|on\s+|for\s+|the\s+)",
+        "",
+        candidate,
+        flags=re.I,
+    )
+    candidate = re.sub(
+        r"(?:上|中|方面|的|在|里|之间|相比|比较|in|on|for|of|with|regarding)+$",
+        "",
+        candidate,
+        flags=re.I,
+    )
+    candidate = candidate.strip()
+    if re.fullmatch(r"[\u4e00-\u9fff]{2,18}", candidate):
+        return candidate
+    if re.fullmatch(r"[A-Za-z]+(?:[ -][A-Za-z]+){0,5}", candidate):
+        return candidate.casefold()
+    return None
+
+
+def _no_difference_subject_terms(sentence: str) -> frozenset[str]:
+    terms: set[str] = set()
+    metric = _METRIC.search(sentence)
+    marker = _NO_DIFFERENCE.search(sentence) if metric is None else None
+    boundary = metric.start() if metric is not None else (marker.start() if marker is not None else len(sentence))
+    prefix = sentence[:boundary]
+    for part in re.split(r"(?:与|和|跟|、|,|，|\band\b|\bbetween\b)", prefix, flags=re.I):
+        cleaned = _clean_subject_candidate(part)
+        if cleaned:
+            terms.add(_canonical_subject(cleaned))
+    for match in re.finditer(
+        r"between\s+(.+?)\s+and\s+(.+?)(?=\s+(?:in|on|for|with|regarding)\b|[.,;]|$)",
+        sentence,
+        re.I,
+    ):
+        for part in match.groups():
+            cleaned = _clean_subject_candidate(part)
+            if cleaned:
+                terms.add(_canonical_subject(cleaned))
+    lowered = sentence.casefold()
+    for alias, canonical in _SUBJECT_ALIASES.items():
+        if alias in lowered:
+            terms.add(canonical)
+    return frozenset(terms)
+
+
+def _no_difference_statements(sentence: str, display: str, text_norm: str) -> list[_DirectionalStatement]:
+    metrics: list[str] = []
+    for match in _METRIC.finditer(sentence):
+        key = _OUTCOME_NAMES[match.group(0).casefold()]
+        if key not in metrics:
+            metrics.append(key)
+    terms = _no_difference_subject_terms(display)
+    if not metrics:
+        # A comparison such as "延迟反馈与即时反馈没有显著差异" names the
+        # groups but not the outcome. Only an explicit two-group comparison
+        # may use the wildcard; a bare "没有显著差异" is too vague to scope.
+        if len(terms) < 2:
+            return []
+        metrics = ["*"]
+    return [
+        _DirectionalStatement(
+            subject=None,
+            metric=metric,
+            effect="none",
+            sentence=display,
+            text_norm=text_norm,
+            subject_terms=terms,
+        )
+        for metric in metrics
+    ]
+
+
+def _directional_statement(clause: str, display: str, text_norm: str) -> _DirectionalStatement | None:
+    metric_matches = list(_METRIC.finditer(clause))
+    if len(metric_matches) != 1:
+        return None
+    changes = list(_CHANGE.finditer(clause))
+    if len(changes) != 1:
+        return None
+    change = changes[0]
+    metric_match = metric_matches[0]
+    if change.end() > metric_match.start():
+        return None
+    between = clause[change.end() : metric_match.start()]
+    if not re.fullmatch(r"\s*(?:了|the)?\s*", between, re.I):
+        return None
+    after = clause[metric_match.end() :].strip()
+    if after:
+        return None
+
+    subject = clause[: change.start()].strip()
+    subject = re.sub(r"^the\s+", "", subject, flags=re.I)
+    if re.fullmatch(r"[\u4e00-\u9fff]{2,18}", subject):
+        pass
+    elif re.fullmatch(r"[A-Za-z]+(?:[ -][A-Za-z]+){0,5}", subject):
+        subject = subject.casefold()
+    else:
+        return None
+
+    is_up = bool(change.group("up_cn") or change.group("up_en"))
+    if not is_up and not (change.group("down_cn") or change.group("down_en")):
+        return None
+    negated = any(
+        change.group(name)
+        for name in ("neg_cn", "neg_cn_down", "neg_en", "neg_en_down")
+    )
+    effect = ("not_" if negated else "") + ("up" if is_up else "down")
+    canonical = _canonical_subject(subject)
+    terms = frozenset({subject.casefold(), canonical})
+    return _DirectionalStatement(
+        subject=canonical,
+        metric=_OUTCOME_NAMES[metric_match.group(0).casefold()],
+        effect=effect,
+        sentence=display,
+        text_norm=text_norm,
+        subject_terms=terms,
+    )
+
+
+def _parse_statements(text: str) -> list[_DirectionalStatement]:
+    statements: list[_DirectionalStatement] = []
+    for sentence in _split_sentences(text):
+        layout = _strip_layout(sentence)
+        stripped = _strip_comparison(layout)
+        if not stripped:
+            continue
+        text_norm = layout.casefold()
+        if _SENTENCE_HEDGE.search(stripped):
+            continue
+        for clause in _split_clauses(stripped):
+            if _NO_DIFFERENCE.search(clause):
+                statements.extend(_no_difference_statements(clause, layout, text_norm))
+                continue
+            if not _METRIC.search(clause):
+                continue
+            if _CLAUSE_HEDGE.search(clause):
+                continue
+            statement = _directional_statement(clause, layout, text_norm)
+            if statement is not None:
+                statements.append(statement)
+    return statements
+
+
+def _same_scope(claim: _DirectionalStatement, statement: _DirectionalStatement) -> bool:
+    if claim.metric != "*" and statement.metric != "*" and claim.metric != statement.metric:
+        return False
+    if claim.subject and statement.subject:
+        return claim.subject == statement.subject
+    claim_terms = set(claim.subject_terms)
+    if claim.subject:
+        claim_terms.add(claim.subject)
+    statement_terms = set(statement.subject_terms)
+    if statement.subject:
+        statement_terms.add(statement.subject)
+    if claim_terms & statement_terms:
+        return True
+    for term in claim_terms:
+        if term and term in statement.text_norm:
+            return True
+    for term in statement_terms:
+        if term and term in claim.text_norm:
+            return True
+    return False
+
+
+def _effects_conflict(claim_effect: str, quote_effect: str) -> bool:
+    return quote_effect not in _COMPATIBLE_EFFECTS[claim_effect]
+
+
+def _conflict_kind(claim_effect: str, quote_effect: str) -> str:
+    if "none" in (claim_effect, quote_effect):
+        return "no_difference"
+    if claim_effect.startswith("not_") or quote_effect.startswith("not_"):
+        return "negation"
+    return "opposite"
+
+
+def _excerpt(text: str, limit: int = 90) -> str:
+    value = " ".join(str(text or "").split())
+    if len(value) > limit:
+        value = value[:limit].rstrip() + "…"
+    return value
+
+
+def direction_conflict(text: str, quotes: list[str]) -> DirectionConflict | None:
+    """Return the first clear direction conflict, or None when unsure.
+
+    Every quote that mentions the same subject and outcome must conflict; one
+    compatible or ambiguous source suppresses the alert rather than guessing.
+    """
+    claim_statements = _parse_statements(text)
+    if len(claim_statements) != 1:
+        return None
+    claim = claim_statements[0]
+
+    relevant: list[_DirectionalStatement] = []
+    for quote in quotes or []:
+        statements = _parse_statements(str(quote or ""))
+        # A quote covering several subjects is likely a summary of multiple
+        # sentences; without a more precise scope, abstain for the whole quote.
+        subjects = {statement.subject for statement in statements if statement.subject and statement.effect != "none"}
+        if len(subjects) > 1:
+            continue
+        for statement in statements:
+            if _same_scope(claim, statement):
+                relevant.append(statement)
+
+    if not relevant:
+        return None
+    if any(not _effects_conflict(claim.effect, statement.effect) for statement in relevant):
+        return None
+
+    first = relevant[0]
+    kind = _conflict_kind(claim.effect, first.effect)
+    note = (
+        f"{_CONFLICT_LABELS[kind]}："
+        f"引文「{_excerpt(first.sentence)}」，回答「{_excerpt(claim.sentence)}」。"
+    )
+    return DirectionConflict(kind=kind, claim=claim.sentence, quote=first.sentence, note=note)
+
+
+def citation_direction_warning(text: str, quotes: list[str]) -> str | None:
+    conflict = direction_conflict(text, quotes)
+    return conflict.note if conflict else None
+
+
 
 def build_evidence_id(project_id: str, document_id: str, page_index: int, block_no: int, text: str, parser_major: int = 1) -> str:
     digest = quote_hash(text)[:10].upper()
