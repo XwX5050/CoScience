@@ -257,18 +257,67 @@ def test_exclusion_without_comma_resumes_inclusive_parsing_after_wai(session: Se
     assert _paper_nos(ranged) == ["P1", "P3", "P4"]
 
 
-def test_lowercase_scientific_identifiers_keep_the_project_scope(session: Session) -> None:
+@pytest.mark.parametrize("verb", ["分析", "讨论", "介绍", "列出"])
+def test_exclusion_list_ends_before_an_inclusive_verb(session: Session, verb: str) -> None:
+    _seed_papers(session)
+
+    documents = resolve_document_scope(session, PROJECT, f"除了 P2 {verb} P1 和 P3", None)
+
+    assert _paper_nos(documents) == ["P1", "P3"]
+
+
+def test_exclusion_list_covers_multiple_labels_ranges_and_terminators(session: Session) -> None:
+    _seed_papers(session)
+
+    multiple = resolve_document_scope(session, PROJECT, "除了 P2 和 P3 外分析 P1", None)
+    assert _paper_nos(multiple) == ["P1"]
+
+    ranged = resolve_document_scope(session, PROJECT, "除了 P2 到 P4 分析 P5", None)
+    assert _paper_nos(ranged) == ["P5"]
+
+    zhizhi = resolve_document_scope(session, PROJECT, "除了 P2 之外分析 P1 和 P3", None)
+    assert _paper_nos(zhizhi) == ["P1", "P3"]
+
+    yiwai = resolve_document_scope(session, PROJECT, "除了 P2 以外分析 P1 和 P3", None)
+    assert _paper_nos(yiwai) == ["P1", "P3"]
+
+    listed = resolve_document_scope(session, PROJECT, "除了 P2、P3 外分析 P1 和 P4", None)
+    assert _paper_nos(listed) == ["P1", "P4"]
+
+    yiji = resolve_document_scope(session, PROJECT, "除了 P2 以及 P3 外分析 P1", None)
+    assert _paper_nos(yiji) == ["P1"]
+
+    multi_clause = resolve_document_scope(session, PROJECT, "除了 P2 外，除了 P3 分析 P1 和 P4", None)
+    assert _paper_nos(multi_clause) == ["P1", "P4"]
+
+
+def test_lowercase_scientific_identifiers_are_never_paper_labels(session: Session) -> None:
     _seed_papers(session)
 
     question = resolve_document_scope(session, PROJECT, "p53 和 p21 的表达有何差异？", None)
     assert _paper_nos(question) == list(ALL_PAPERS)
 
-    # A generic comparison is not enough to read lowercase identifiers as papers.
     compared = resolve_document_scope(session, PROJECT, "比较 p53 和 p21 的表达", None)
     assert _paper_nos(compared) == list(ALL_PAPERS)
 
-    # An explicit paper-selection verb still accepts the lowercase label.
-    assert resolve_document_scope(session, PROJECT, "只讲 p53", None) == []
+    # Even an explicit selection verb does not turn a lowercase identifier into P53.
+    assert _paper_nos(resolve_document_scope(session, PROJECT, "只讲 p53", None)) == list(ALL_PAPERS)
+
+
+def test_paper_anchor_does_not_pull_lowercase_identifiers_into_scope(session: Session) -> None:
+    papers = ("P1", "P2", "P3", "P4", "P5", "P21", "P53")
+    _seed_papers(session, papers)
+
+    # The project really contains P21/P53; a whole-sentence lowercase switch
+    # would select them even though the question is about genes inside P4/P2.
+    anchored = resolve_document_scope(session, PROJECT, "P4 中 p53 和 p21 的表达有何差异？", None)
+    assert _paper_nos(anchored) == ["P4"]
+
+    ordinal = resolve_document_scope(session, PROJECT, "只讲第二篇中 p53 和 p21 的表达", None)
+    assert _paper_nos(ordinal) == ["P2"]
+
+    explicit = resolve_document_scope(session, PROJECT, "只讲 P4 中 p53 和 p21 的表达", None)
+    assert _paper_nos(explicit) == ["P4"]
 
 
 def test_exclusion_respects_an_explicit_document_scope(session: Session) -> None:
@@ -296,10 +345,11 @@ def test_explicit_empty_scope_stays_empty_with_a_paper_selection(session: Sessio
     ("question", "expected"),
     [
         ("比较第二至第四篇", ["P2", "P3", "P4"]),
-        ("对照Ｐ４～ｐ２", ["P2", "P3", "P4"]),
+        ("对照Ｐ４～Ｐ２", ["P2", "P3", "P4"]),
         ("第二篇到第四篇和第十篇", ["P2", "P3", "P4", "P10"]),
-        ("只讲 p2", ["P2"]),
-        ("P4和p02", ["P2", "P4"]),
+        ("只讲 p2", ["P1", "P2", "P3", "P4", "P10"]),
+        ("P4和P02", ["P2", "P4"]),
+        ("P4和p02", ["P4"]),
         ("第十一篇", []),
         ("概括这5篇论文，尤其是第2页", ["P1", "P2", "P3", "P4", "P10"]),
     ],
@@ -339,6 +389,7 @@ def test_existing_reference_behaviours_remain_locked(session: Session) -> None:
         ("只讲第二篇", ["P2"]),
         ("比较 P1 和 P100", ["P1"]),
         ("除了 P2 外比较 P1 和 P3", ["P1", "P3"]),
+        ("除了 P2 分析 P1 和 P3", ["P1", "P3"]),
         ("比较 p53 和 p21 的表达", ["P1", "P2", "P3", "P4", "P5"]),
     ],
 )
@@ -374,6 +425,36 @@ async def test_model_request_contains_only_the_resolved_papers(
     assert traces
     expected_ids = {documents[paper_no] for paper_no in expected}
     assert all(set(trace.filters_json["document_ids"]) == expected_ids for trace in traces)
+
+
+async def test_model_request_anchor_does_not_add_lowercase_identifiers(database: Database) -> None:
+    with database.session() as active:
+        documents = _seed_papers(active, ("P1", "P2", "P3", "P4", "P5", "P21", "P53"), fts=True)
+        _add_conversation(active)
+
+    turn = chat_service.create_turn(
+        database,
+        conversation_id="cnv_scope",
+        question="P4 中 p53 和 p21 的表达有何差异？",
+        project_id=PROJECT,
+    )
+    gateway = _StubGateway(
+        {
+            "query_rewrite": {"keywords": ["样本", "sample"]},
+            "chat": {"statements": []},
+        }
+    )
+    result = await _execute(database, gateway, turn["turn_id"])
+
+    assert result["status"] == "complete", result
+    payload = gateway.call_for("chat")["payload"]
+    assert {item["paper_no"] for item in payload["evidence"]} == {"P4"}
+    with database.session() as active:
+        traces = active.execute(
+            select(RetrievalTrace).where(RetrievalTrace.run_id == turn["run_id"])
+        ).scalars().all()
+    assert traces
+    assert all(set(trace.filters_json["document_ids"]) == {documents["P4"]} for trace in traces)
 
 
 async def test_missing_p100_is_reported_without_a_model_request(database: Database) -> None:

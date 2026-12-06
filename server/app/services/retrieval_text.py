@@ -25,29 +25,21 @@ _ORDINAL_RANGE = re.compile(rf"第\s*(?P<start>{_ORDINAL})\s*篇?{_TO}第?\s*(?P
 _ORDINAL_REF = re.compile(rf"第\s*(?P<ordinal>{_ORDINAL})\s*篇")
 _FIRST_N = re.compile(rf"(?<!目)(?<!当)前\s*(?P<count>{_ORDINAL})\s*篇")
 _LABEL_RANGE = re.compile(
-    rf"(?<![A-Za-z0-9_])(?P<first_prefix>[Pp])(?P<first>[0-9]{{1,3}}){_TO}"
-    rf"(?:(?P<last_prefix>[Pp]))?(?P<last>[0-9]{{1,3}})(?![0-9A-Za-z_])"
+    rf"(?<![A-Za-z0-9_])P(?P<first>[0-9]{{1,3}}){_TO}P(?P<last>[0-9]{{1,3}})(?![0-9A-Za-z_])"
 )
 _UPPER_LOOSE_LABEL_REF = re.compile(r"(?<![A-Za-z0-9_])P(?P<number>[0-9]{1,3})(?![0-9A-Za-z_])")
-_LOWER_LABEL_REF = re.compile(r"(?<![A-Za-z0-9_])p[0-9]{1,2}(?![0-9A-Za-z_])")
-_LOWER_LOOSE_LABEL_REF = re.compile(r"(?<![A-Za-z0-9_])p(?P<number>[0-9]{1,3})(?![0-9A-Za-z_])")
-_ANY_LABEL_REF = re.compile(r"(?<![A-Za-z0-9_])[Pp][0-9]{1,3}(?![0-9A-Za-z_])")
-_INCLUSION_START = (
-    r"(?:比较|对比|对照|逐篇|概括|总结|其余|其他|剩下|剩余"
-    r"|只(?:讲|谈|看|说|聊|讨论|比较|对比|分析|概括|总结|列出|介绍)"
-    r"|仅(?:讲|谈|看|说|比较|对比|分析|列出|介绍))"
+_EXCLUSION_MARKER = re.compile(
+    r"除了|除去|不包括|不包含|排除|剔除|去掉|不要"
+    r"|(?<![A-Za-z0-9_\u4e00-\u9fff])除(?=[^，,。；;\n]{0,20}?外)"
 )
-_EXCLUSION = re.compile(
-    r"(?:除了|除去|不包括|不包含|排除|剔除|去掉|不要|除(?=[^，,。；;\n]{0,20}?外))"
-    rf"\s*(?P<body>[^，,。；;\n]*?(?:外|(?=[，,。；;\n]|$)|(?={_INCLUSION_START})))"
+_LIST_CONNECTOR = re.compile(r"\s*(?:以及|和|与|及|、)\s*")
+_LIST_TERMINATOR = re.compile(r"\s*(?:之外|以外|外)")
+_LIST_RANGE = re.compile(
+    r"(?<![A-Za-z0-9_])P(?P<first>[0-9]{1,3})\s*(?:到|至|[-–—~～])\s*P(?P<last>[0-9]{1,3})(?![0-9A-Za-z_])"
 )
-# Lowercase labels p2/p53 are ordinary identifiers unless an explicit limiter
-# or another unambiguous paper construct anchors them.
-_EXPLICIT_SELECTION_CUE = re.compile(
-    r"只(?:讲|谈|看|说|聊|讨论|比较|对比|分析|概括|总结|列出|介绍)"
-    r"|仅(?:讲|谈|看|说|比较|对比|分析|列出|介绍)"
-    r"|除了|除去|不包括|不包含|排除|剔除|去掉|不要"
-)
+_LIST_ORDINAL_RANGE = re.compile(rf"第\s*(?P<start>{_ORDINAL})\s*篇?\s*(?:到|至|[-–—~～])\s*第?\s*(?P<end>{_ORDINAL})\s*篇")
+_LIST_ORDINAL = re.compile(rf"第\s*(?P<ordinal>{_ORDINAL})\s*篇")
+_LIST_LABEL = re.compile(r"(?<![A-Za-z0-9_])P(?P<number>[0-9]{1,3})(?![0-9A-Za-z_])")
 # Uppercase P100/P123 are paper-shaped and may use broader selection wording.
 _UPPER_LOOSE_CUE = re.compile(
     r"只(?:讲|谈|看|说|聊|讨论|比较|对比|要|用|分析|概括|总结|列出|介绍)"
@@ -105,29 +97,17 @@ def _add_range(numbers: set[int], first: int, last: int) -> None:
     numbers.update(range(low, high + 1))
 
 
-def _numbers_in_text(
-    text: str,
-    *,
-    uppercase_loose_labels: bool,
-    lowercase_labels: bool,
-    lowercase_loose_labels: bool = False,
-    include_first_n: bool = False,
-) -> set[int]:
+def _numbers_in_text(text: str, *, loose_labels: bool, include_first_n: bool = False) -> set[int]:
     numbers: set[int] = set()
     for match in _LABEL_RANGE.finditer(text):
-        if match["first_prefix"] == "P" or match["last_prefix"] == "P" or lowercase_labels:
-            _add_range(numbers, int(match["first"]), int(match["last"]))
+        _add_range(numbers, int(match["first"]), int(match["last"]))
     for match in _ORDINAL_RANGE.finditer(text):
         _add_range(numbers, _ordinal_number(match["start"]), _ordinal_number(match["end"]))
     for match in _ORDINAL_REF.finditer(text):
         numbers.add(_ordinal_number(match["ordinal"]))
-    upper_ref = _UPPER_LOOSE_LABEL_REF if uppercase_loose_labels else PAPER_REF
-    for match in upper_ref.finditer(text):
+    label_ref = _UPPER_LOOSE_LABEL_REF if loose_labels else PAPER_REF
+    for match in label_ref.finditer(text):
         numbers.add(int(match[0][1:]))
-    if lowercase_labels:
-        lower_ref = _LOWER_LOOSE_LABEL_REF if lowercase_loose_labels else _LOWER_LABEL_REF
-        for match in lower_ref.finditer(text):
-            numbers.add(int(match[0][1:]))
     if include_first_n:
         for match in _FIRST_N.finditer(text):
             count = _ordinal_number(match["count"])
@@ -137,32 +117,99 @@ def _numbers_in_text(
 
 
 def _is_bare_label(text: str) -> bool:
-    remainder = _ANY_LABEL_REF.sub("", text)
+    remainder = _UPPER_LOOSE_LABEL_REF.sub("", text)
     return not re.sub(r"[\s，,。.？?！!；;：:、~～\-–—]+", "", remainder)
+
+
+def _skip_spaces(text: str, index: int) -> int:
+    while index < len(text) and text[index].isspace():
+        index += 1
+    return index
+
+
+def _consume_paper_item(text: str, index: int) -> tuple[set[int], int] | None:
+    """Consume one paper label, range or ordinal at *index*.
+
+    Anything else ends the exclusion list; a following inclusive clause is
+    therefore never read as another excluded item.
+    """
+    start = _skip_spaces(text, index)
+    match = _LIST_RANGE.match(text, start)
+    if match:
+        numbers: set[int] = set()
+        _add_range(numbers, int(match["first"]), int(match["last"]))
+        return numbers, match.end()
+    match = _LIST_ORDINAL_RANGE.match(text, start)
+    if match:
+        numbers = set()
+        _add_range(numbers, _ordinal_number(match["start"]), _ordinal_number(match["end"]))
+        return numbers, match.end()
+    match = _LIST_ORDINAL.match(text, start)
+    if match:
+        return {_ordinal_number(match["ordinal"])}, match.end()
+    match = _FIRST_N.match(text, start)
+    if match:
+        count = _ordinal_number(match["count"])
+        return (set(range(1, count + 1)) if count > 0 else set()), match.end()
+    match = _LIST_LABEL.match(text, start)
+    if match:
+        return {int(match["number"])}, match.end()
+    return None
+
+
+def _consume_paper_list(text: str, index: int) -> tuple[set[int], int]:
+    numbers: set[int] = set()
+    item = _consume_paper_item(text, index)
+    if item is None:
+        return numbers, index
+    item_numbers, end = item
+    numbers |= item_numbers
+    while True:
+        connector = _LIST_CONNECTOR.match(text, end)
+        if connector is None:
+            break
+        item = _consume_paper_item(text, connector.end())
+        if item is None:
+            break
+        item_numbers, end = item
+        numbers |= item_numbers
+    return numbers, end
+
+
+def _exclusion_spans(text: str) -> list[tuple[int, int, set[int]]]:
+    spans: list[tuple[int, int, set[int]]] = []
+    position = 0
+    while True:
+        marker = _EXCLUSION_MARKER.search(text, position)
+        if marker is None:
+            break
+        numbers, end = _consume_paper_list(text, marker.end())
+        if not numbers:
+            position = marker.end()
+            continue
+        terminator = _LIST_TERMINATOR.match(text, end)
+        if terminator is not None:
+            end = terminator.end()
+        spans.append((marker.start(), end, numbers))
+        position = end
+    return spans
 
 
 def paper_scope_in_question(question: str) -> PaperSelection:
     """Parse exclusion, first-N, range, ordinal and explicit-P paper scopes.
 
-    Lowercase ``p53``/``p21`` are scientific identifiers unless an explicit
-    selection verb or another paper construct anchors them. ``P123`` stays a
-    long identifier; ``P100`` in ``只讲 P100`` is explicit and resolves to an
-    empty scope when that paper does not exist.
+    Paper labels are uppercase ``P`` only; lowercase ``p53``/``p21`` stay
+    scientific identifiers. An exclusion is a bounded list of labels, ranges
+    or ordinals, so a following inclusive clause never enters ``excluded``.
+    ``P123`` stays a long identifier; ``P100`` in ``只讲 P100`` is explicit and
+    resolves to an empty scope when that paper does not exist.
     """
     text = (question or "").translate(_FULLWIDTH_LABELS)
     excluded: set[int] = set()
     masked = text
-    for match in reversed(list(_EXCLUSION.finditer(text))):
-        excluded.update(
-            _numbers_in_text(
-                match["body"],
-                uppercase_loose_labels=True,
-                lowercase_labels=True,
-                lowercase_loose_labels=True,
-                include_first_n=True,
-            )
-        )
-        masked = masked[: match.start()] + " " * (match.end() - match.start()) + masked[match.end():]
+    for start, end, numbers in reversed(_exclusion_spans(text)):
+        excluded |= numbers
+        masked = masked[:start] + " " * (end - start) + masked[end:]
     first: int | None = None
     for match in _FIRST_N.finditer(masked):
         count = _ordinal_number(match["count"])
@@ -174,18 +221,8 @@ def paper_scope_in_question(question: str) -> PaperSelection:
         or _ORDINAL_REF.search(masked)
         or first is not None
     )
-    bare = _is_bare_label(masked)
-    uppercase_label_present = bool(PAPER_REF.search(masked))
-    ordinal_present = bool(_ORDINAL_RANGE.search(masked) or _ORDINAL_REF.search(masked) or first is not None)
-    explicit_selection = bool(_EXPLICIT_SELECTION_CUE.search(masked))
-    uppercase_loose_labels = has_construct or bool(_UPPER_LOOSE_CUE.search(masked)) or bare
-    lowercase_labels = explicit_selection or uppercase_label_present or ordinal_present
-    numbers = _numbers_in_text(
-        masked,
-        uppercase_loose_labels=uppercase_loose_labels,
-        lowercase_labels=lowercase_labels,
-        lowercase_loose_labels=explicit_selection,
-    )
+    loose_labels = has_construct or bool(_UPPER_LOOSE_CUE.search(masked)) or _is_bare_label(masked)
+    numbers = _numbers_in_text(masked, loose_labels=loose_labels)
     return PaperSelection(numbers, excluded, first, bool(numbers or excluded or first is not None))
 
 
