@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, ApiError } from "../../api/client";
@@ -38,6 +38,21 @@ interface ReportPayload {
   content: { sections: Array<{ key: string; title: string; origin: string; paragraphs: Array<{ text: string; evidence_ids: string[] }> }> };
 }
 
+interface ReportRequest {
+  documentId: string;
+  focus: string;
+}
+
+interface ReportState {
+  request: ReportRequest;
+  payload: ReportPayload;
+}
+
+interface ReportFailure {
+  request: ReportRequest;
+  message: string;
+}
+
 export function OverviewPage() {
   const { project, refetch } = useWorkspace();
   const [params] = useSearchParams();
@@ -48,10 +63,16 @@ export function OverviewPage() {
   const selectedId = params.get("doc") ?? documents[0]?.id ?? null;
   const [importOpen, setImportOpen] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
-  const [report, setReport] = useState<ReportPayload | null>(null);
-  const [reportError, setReportError] = useState<string | null>(null);
+  const [report, setReport] = useState<ReportState | null>(null);
+  const [reportError, setReportError] = useState<ReportFailure | null>(null);
+  const [pendingReport, setPendingReport] = useState<ReportRequest | null>(null);
   const focusStorageKey = selectedId ? `coscience.reportFocus.${selectedId}` : null;
   const [focus, setFocus] = useState(() => (focusStorageKey ? (localStorage.getItem(focusStorageKey) ?? "") : ""));
+  const selectionRef = useRef<{ documentId: string | null; focus: string }>({ documentId: selectedId, focus });
+
+  useLayoutEffect(() => {
+    selectionRef.current = { documentId: selectedId, focus };
+  }, [selectedId, focus]);
 
   const detail = useQuery({
     queryKey: ["document", selectedId],
@@ -95,44 +116,74 @@ export function OverviewPage() {
   });
 
   const generateReport = useMutation({
-    mutationFn: async () => {
-      if (!selectedId) throw new Error("未选择文献");
-      if (report && (report.focus ?? "") === focus) return report;
+    mutationFn: async (request: ReportRequest) => {
       try {
-        return await api.get<ReportPayload>(`/api/v1/documents/${selectedId}/reports/current?focus=${encodeURIComponent(focus)}`);
+        return await api.get<ReportPayload>(
+          `/api/v1/documents/${request.documentId}/reports/current?focus=${encodeURIComponent(request.focus)}`,
+        );
       } catch (error) {
         const status = error instanceof ApiError ? error.status : (error as { status?: number }).status;
         if (status !== 404) throw error;
       }
-      return api.post<ReportPayload>(`/api/v1/documents/${selectedId}/reports`, { focus });
+      return api.post<ReportPayload>(`/api/v1/documents/${request.documentId}/reports`, { focus: request.focus });
     },
-    onSuccess: (data) => {
-      setReportOpen(true);
-      setReport(data);
-      setReportError(null);
+    onMutate: (request) => {
+      setPendingReport(request);
+      setReportError((current) =>
+        current && current.request.documentId === request.documentId && current.request.focus === request.focus ? null : current,
+      );
+    },
+    onSuccess: (data, request) => {
+      queryClient.setQueryData(["report-current", request.documentId, request.focus], data);
+      setPendingReport((current) =>
+        current && current.documentId === request.documentId && current.focus === request.focus ? null : current,
+      );
       if (!data.reused) void refetch();
+      const current = selectionRef.current;
+      if (current.documentId === request.documentId && current.focus === request.focus) {
+        setReport({ request, payload: data });
+        setReportError(null);
+        setReportOpen(true);
+      }
     },
-    onError: (error) => setReportError(error instanceof Error ? error.message : "报告生成失败"),
+    onError: (error, request) => {
+      setPendingReport((current) =>
+        current && current.documentId === request.documentId && current.focus === request.focus ? null : current,
+      );
+      const current = selectionRef.current;
+      if (current.documentId === request.documentId && current.focus === request.focus) {
+        setReportError({ request, message: error instanceof Error ? error.message : "报告生成失败" });
+      }
+    },
   });
+
+  const isGeneratingCurrent =
+    pendingReport !== null && pendingReport.documentId === selectedId && pendingReport.focus === focus;
+  const reportMatchesCurrent =
+    report !== null && report.request.documentId === selectedId && report.request.focus === focus;
 
   const restoreReport = useQuery({
     queryKey: ["report-current", selectedId, focus],
     queryFn: () => api.get<ReportPayload>(`/api/v1/documents/${selectedId}/reports/current?focus=${encodeURIComponent(focus)}`),
-    enabled: Boolean(selectedId) && reportOpen && !report && !generateReport.isPending,
+    enabled: Boolean(selectedId) && reportOpen && !reportMatchesCurrent && !isGeneratingCurrent,
     retry: false,
   });
-  useEffect(() => {
-    if (restoreReport.data && !report) setReport(restoreReport.data);
-  }, [restoreReport.data, report]);
+  const displayedReport = reportMatchesCurrent ? report.payload : (restoreReport.data ?? null);
+  const currentReportError =
+    reportError && reportError.request.documentId === selectedId && reportError.request.focus === focus
+      ? reportError.message
+      : null;
 
   useEffect(() => {
     setReport(null);
     setReportError(null);
+    setReportOpen(false);
     setFocus(focusStorageKey ? (localStorage.getItem(focusStorageKey) ?? "") : "");
   }, [focusStorageKey]);
 
   const analysedCount = useMemo(() => documents.filter((document) => document.has_card).length, [documents]);
-  const reportFocusChanged = (report?.focus ?? "") !== focus;
+  const selectedDocument = documents.find((document) => document.id === selectedId);
+  const selectedPaperNo = selectedDocument?.paper_no ?? "该篇";
 
   const [mergeOpen, setMergeOpen] = useState(false);
   const [mergeGroups, setMergeGroups] = useState<Array<{ key: string; reason: string; documents: Array<{ id: string; paper_no: string; title: string; year: number | null }> }>>([]);
@@ -385,21 +436,33 @@ export function OverviewPage() {
               <Icon name="file-text" size={13} />
               <span>打开精读报告</span>
             </button>
-            {!reportOpen && reportError ? <span className="tiny" role="alert" style={{ color: "var(--danger)" }}>{reportError} · </span> : null}
+            {!reportOpen && currentReportError ? <span className="tiny" role="alert" style={{ color: "var(--danger)" }}>{currentReportError} · </span> : null}
             {!reportOpen ? (
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                onClick={() => generateReport.mutate()}
+                onClick={() => selectedId && generateReport.mutate({ documentId: selectedId, focus })}
                 disabled={degraded || generateReport.isPending || !detail.data.summary.length}
               >
                 <Icon name="sparkles" size={13} />
-                <span>{generateReport.isPending ? "生成中…" : "生成精读报告（按需）"}</span>
+                <span>{isGeneratingCurrent ? "生成中…" : "生成精读报告（按需）"}</span>
               </button>
             ) : null}
             <span className="tiny muted">报告只在用户主动请求时生成，不占首轮预算；相同焦点自动复用本地结果。</span>
           </div>
         </article>
+      ) : detail.isError ? (
+        <div className="empty-state stack" role="alert" style={{ alignItems: "center" }}>
+          <p style={{ margin: 0 }}>
+            {selectedPaperNo} 文献加载失败
+            {detail.error instanceof Error ? `：${detail.error.message}` : ""}
+          </p>
+          <p className="tiny muted" style={{ margin: 0 }}>自动重试已停止，请检查本地服务后重试该篇文献。</p>
+          <button type="button" className="btn btn-primary btn-sm" onClick={() => void detail.refetch()} disabled={detail.isFetching}>
+            <Icon name="refresh" size={12} />
+            <span>{detail.isFetching ? "重试中…" : "重试加载"}</span>
+          </button>
+        </div>
       ) : (
         <div className="empty-state">正在加载文献…</div>
       )}
@@ -418,24 +481,24 @@ export function OverviewPage() {
                 if (focusStorageKey) localStorage.setItem(focusStorageKey, value);
               }}
             />
-            {!report || reportFocusChanged ? (
+            {!displayedReport ? (
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                onClick={() => generateReport.mutate()}
+                onClick={() => selectedId && generateReport.mutate({ documentId: selectedId, focus })}
                 disabled={degraded || generateReport.isPending || !detail.data?.summary.length}
               >
-                {generateReport.isPending ? "生成中…" : "生成精读报告（按需）"}
+                {isGeneratingCurrent ? "生成中…" : "生成精读报告（按需）"}
               </button>
             ) : null}
           </div>
         ) : null}
-        {reportOpen && reportError ? <div className="error-block" role="alert">{reportError}</div> : null}
-        {generateReport.isPending ? (
+        {reportOpen && currentReportError ? <div className="error-block" role="alert">{currentReportError}</div> : null}
+        {isGeneratingCurrent ? (
           <p className="muted ai-shimmer">正在使用独立预算生成报告…</p>
-        ) : report ? (
+        ) : displayedReport ? (
           <div className="stack" style={{ gap: 14 }}>
-            {report.content.sections.map((section) => (
+            {displayedReport.content.sections.map((section) => (
               <section key={section.key} className="card-quiet stack" style={{ gap: 8 }}>
                 <div className="row-between">
                   <h3 style={{ fontSize: 14 }}>{section.title}</h3>
@@ -454,7 +517,9 @@ export function OverviewPage() {
               </section>
             ))}
           </div>
-        ) : reportOpen && !report ? (
+        ) : reportOpen && restoreReport.isPending ? (
+          <p className="muted">正在读取报告…</p>
+        ) : reportOpen ? (
           <p className="muted">尚未生成报告。</p>
         ) : null}
       </Dialog>
