@@ -101,6 +101,7 @@ export function MessageBlocks({ message, onBranch }: { message: ChatMessage; onB
 
   const streaming = message.status === "streaming";
   const streamingLabel =
+    content.stream_label ??
     blocks.find((block) => block.type === "run_status" && block.label)?.label ??
     "正在检索本地证据并生成回答…";
 
@@ -135,8 +136,9 @@ export function MessageBlocks({ message, onBranch }: { message: ChatMessage; onB
             );
           }
           if (block.type === "run_status") {
+            const cancelled = block.state === "cancelled";
             return (
-              <span key={index} className="run-status ai-shimmer">
+              <span key={index} className={`run-status${cancelled ? " is-cancelled" : " ai-shimmer"}`}>
                 {block.label ?? block.state}
               </span>
             );

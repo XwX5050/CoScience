@@ -49,6 +49,11 @@ class Settings(BaseSettings):
     llm_max_concurrency: int = 4
     llm_temperature: float = 0.0
     llm_max_output_tokens: int = 4000
+    # Live answer stages stream from the supplier. The local Mock/Replay stubs
+    # stay non-streaming and deterministic; the gateway still emits one
+    # coalesced provisional delta for them before completion.
+    llm_stream_enabled: bool = True
+    llm_stream_max_bytes: int = 8 * 1024 * 1024
 
     vector_search: bool = False
     embedding_model_dir: pathlib.Path | None = None

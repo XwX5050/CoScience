@@ -252,6 +252,14 @@ export interface ChatMessage {
       not_retrieved_document_ids: string[];
     };
     provider_mode?: string;
+    provisional?: boolean;
+    stream_revision?: number;
+    stream_label?: string;
+    citation_state?: string;
+    cited_evidence_ids?: string[];
+    unverified_evidence_ids?: string[];
+    truncated?: boolean;
+    reply_mode?: string;
   };
   used_document_ids: string[];
   created_at?: string | null;

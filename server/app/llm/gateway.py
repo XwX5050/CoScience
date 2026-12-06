@@ -21,6 +21,7 @@ import hashlib
 import json
 import time
 import traceback
+from collections.abc import Callable
 from typing import Any
 
 from ..config import Settings
@@ -186,6 +187,8 @@ class ModelGateway:
         deadline_at: dt.datetime | None = None,
         cancel_event: asyncio.Event | None = None,
         extra_system: str = "",
+        on_text_delta: Callable[[str], bool | None] | None = None,
+        on_text_reset: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         # A hot provider switch must not mix two configurations within one call.
         settings = self.settings.model_copy(deep=True)
@@ -233,6 +236,25 @@ class ModelGateway:
         error_tokens_counted = False
         response: AdapterResponse | None = None
         data: dict[str, Any] | None = None
+        streamed = False
+
+        def emit_stream(fragment: str) -> None:
+            nonlocal streamed
+            visible: bool | None = None
+            if on_text_delta is not None:
+                result = on_text_delta(fragment)
+                if isinstance(result, bool):
+                    visible = result
+            if visible is None:
+                visible = bool(fragment.strip())
+            if visible:
+                streamed = True
+
+        stream_callback = (
+            emit_stream
+            if mode == "live" and settings.llm_stream_enabled and on_text_delta is not None
+            else None
+        )
         try:
             if cancel_event is not None and cancel_event.is_set():
                 raise CoScienceError("CANCELLED")
@@ -263,6 +285,7 @@ class ModelGateway:
                         deadline_limited=deadline_limited,
                         cancel_event=cancel_event,
                         settings=attempt_settings,
+                        on_delta=stream_callback,
                     )
                 except CoScienceError as exc:
                     # Adapter-raised truncation can still be billed; count those
@@ -274,10 +297,14 @@ class ModelGateway:
                         _recovery_settings(attempt_settings)
                         if _has_missing_output(exc)
                         and attempts == 1
+                        and not streamed
                         and not (cancel_event is not None and cancel_event.is_set())
                         else None
                     )
                     if recovery is not None:
+                        if on_text_reset is not None:
+                            on_text_reset()
+                        streamed = False
                         attempt_settings = recovery
                         log("model.truncation_recovery", stage=stage, call_id=call_id, attempt=attempts)
                         continue
@@ -286,8 +313,34 @@ class ModelGateway:
                     raise
                 record_usage(response)
                 if response.meta.get("truncated"):
-                    # A non-empty truncated JSON payload cannot be repaired by
-                    # repeating the same full prompt; terminate before repair.
+                    # A non-empty truncated JSON payload still has no visible
+                    # answer when the extractor only saw JSON syntax. In live
+                    # streaming, spend the same single bounded recovery that
+                    # the adapter-raised path uses; once statement text was
+                    # visible, retrying would duplicate it. Non-streaming
+                    # callers keep the existing "do not repeat a truncated
+                    # JSON prompt" contract.
+                    recovery = (
+                        _recovery_settings(attempt_settings)
+                        if stream_callback is not None
+                        and not streamed
+                        and attempts == 1
+                        and not (cancel_event is not None and cancel_event.is_set())
+                        else None
+                    )
+                    if recovery is not None:
+                        if on_text_reset is not None:
+                            on_text_reset()
+                        streamed = False
+                        attempt_settings = recovery
+                        log(
+                            "model.truncation_recovery",
+                            stage=stage,
+                            call_id=call_id,
+                            attempt=attempts,
+                            had_visible_text=False,
+                        )
+                        continue
                     raise CoScienceError(
                         "MODEL_OUTPUT_TRUNCATED",
                         detail={
@@ -297,8 +350,13 @@ class ModelGateway:
                         },
                     )
                 data = _parse_json(response.content)
+                if data is not None and on_text_delta is not None and not streamed:
+                    on_text_delta(response.content)
                 break
             if data is None:
+                if on_text_reset is not None:
+                    on_text_reset()
+                streamed = False
                 repair_messages = messages + [
                     {"role": "assistant", "content": response.content[:2000]},
                     {
@@ -324,6 +382,7 @@ class ModelGateway:
                         deadline_limited=repair_deadline_limited,
                         cancel_event=cancel_event,
                         settings=attempt_settings,
+                        on_delta=stream_callback,
                     )
                 except CoScienceError as exc:
                     tokens_in += _detail_token_count(exc.detail, "tokens_in")
@@ -337,6 +396,8 @@ class ModelGateway:
                         detail={"stage": stage, "finish_reason": response.meta.get("finish_reason")},
                     )
                 data = _parse_json(response.content)
+                if data is not None and on_text_delta is not None and not streamed:
+                    on_text_delta(response.content)
             if data is None:
                 raise CoScienceError("MODEL_SCHEMA_VIOLATION", detail={"stage": stage, "call_id": call_id})
             if cancel_event is not None and cancel_event.is_set():
@@ -437,6 +498,8 @@ class ModelGateway:
         deadline_at: dt.datetime | None = None,
         cancel_event: asyncio.Event | None = None,
         extra_system: str = "",
+        on_text_delta: Callable[[str], bool | None] | None = None,
+        on_text_reset: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Return a natural-language answer with at most one recovery attempt.
 
@@ -502,6 +565,25 @@ class ModelGateway:
         error_tokens_counted = False
         response: AdapterResponse | None = None
         text = ""
+        streamed = False
+
+        def emit_stream(fragment: str) -> None:
+            nonlocal streamed
+            visible: bool | None = None
+            if on_text_delta is not None:
+                result = on_text_delta(fragment)
+                if isinstance(result, bool):
+                    visible = result
+            if visible is None:
+                visible = bool(fragment.strip())
+            if visible:
+                streamed = True
+
+        stream_callback = (
+            emit_stream
+            if mode == "live" and settings.llm_stream_enabled and on_text_delta is not None
+            else None
+        )
         try:
             if cancel_event is not None and cancel_event.is_set():
                 raise CoScienceError("CANCELLED")
@@ -531,6 +613,7 @@ class ModelGateway:
                         cancel_event=cancel_event,
                         settings=attempt_settings,
                         plain_text=True,
+                        on_delta=stream_callback,
                     )
                 except CoScienceError as exc:
                     tokens_in += _detail_token_count(exc.detail, "tokens_in")
@@ -540,10 +623,14 @@ class ModelGateway:
                         _recovery_settings(attempt_settings)
                         if _has_missing_output(exc)
                         and attempts == 1
+                        and not streamed
                         and not (cancel_event is not None and cancel_event.is_set())
                         else None
                     )
                     if recovery is not None:
+                        if on_text_reset is not None:
+                            on_text_reset()
+                        streamed = False
                         attempt_settings = recovery
                         log("model.text_truncation_recovery", stage=stage, call_id=call_id, attempt=attempts)
                         continue
@@ -557,12 +644,17 @@ class ModelGateway:
                     else response.content.strip()
                 )
                 if text and not response.meta.get("truncated"):
+                    if on_text_delta is not None and not streamed and not response.meta.get("streamed"):
+                        on_text_delta(text)
                     break
-                if attempts == 1:
+                if attempts == 1 and not streamed:
                     recovery = _recovery_settings(attempt_settings)
                     if recovery is not None and not (
                         cancel_event is not None and cancel_event.is_set()
                     ):
+                        if on_text_reset is not None:
+                            on_text_reset()
+                        streamed = False
                         attempt_settings = recovery
                         log(
                             "model.text_truncation_recovery",
@@ -720,6 +812,7 @@ class ModelGateway:
         cancel_event: asyncio.Event | None,
         settings: Settings | None = None,
         plain_text: bool = False,
+        on_delta: Callable[[str], None] | None = None,
     ) -> AdapterResponse:
         return await run_with_cancel(
             self._request(
@@ -732,6 +825,7 @@ class ModelGateway:
                 deadline_limited=deadline_limited,
                 settings=settings,
                 plain_text=plain_text,
+                on_delta=on_delta,
             ),
             cancel_event=cancel_event,
         )
@@ -748,6 +842,7 @@ class ModelGateway:
         deadline_limited: bool = False,
         settings: Settings | None = None,
         plain_text: bool = False,
+        on_delta: Callable[[str], None] | None = None,
     ):
         settings = settings or self.settings
         if mode == "replay":
@@ -779,6 +874,7 @@ class ModelGateway:
             mock_context={"stage": stage, "mode": mode},
             deadline_limited=deadline_limited,
             plain_text=plain_text,
+            on_delta=on_delta if mode == "live" else None,
         )
 
     # -- ledger -----------------------------------------------------------
