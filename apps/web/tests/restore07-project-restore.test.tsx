@@ -148,6 +148,31 @@ describe("RESTORE07 项目归档恢复", () => {
     expect(await screen.findByText(/疑问正文已恢复，论文链接已移除/)).toBeVisible();
   });
 
+  it("展示消息引用已在导出时省略的警告", async () => {
+    apiMock.post.mockResolvedValue({
+      ...RESTORED,
+      warnings: [
+        ...RESTORED.warnings,
+        {
+          code: "MESSAGE_REFERENCES_OMITTED",
+          message: "2 条消息在导出时已省略 3 条证据引用和 1 篇论文关联；这些引用不在归档中，恢复后不会出现。",
+          count: 2,
+          messages: 2,
+          evidence_count: 3,
+          document_count: 1,
+          evidence_ids: ["EV-ARCHIVED-1"],
+          document_ids: ["doc-archived-1"],
+        },
+      ],
+    });
+    renderPage();
+
+    await userEvent.upload(screen.getByLabelText("项目归档 JSON 文件"), archiveFile());
+    await userEvent.click(screen.getByRole("button", { name: "恢复项目" }));
+
+    expect(await screen.findByText(/2 条消息在导出时已省略 3 条证据引用/)).toBeVisible();
+  });
+
   it("冲突时显示错误且不打开项目，文件仍可重试", async () => {
     apiMock.post.mockRejectedValue(new Error("项目归档中的标识与当前工作区已有数据冲突，为避免覆盖现有项目，本次恢复未做任何修改。"));
     renderPage();

@@ -35,7 +35,17 @@ export interface ProjectRestoreResult {
     note: string;
   };
   unrestored: Array<{ section: string; reason: string }>;
-  warnings: Array<{ code: string; message: string; count?: number; question_ids?: string[] }>;
+  warnings: Array<{
+    code: string;
+    message: string;
+    count?: number;
+    question_ids?: string[];
+    messages?: number;
+    evidence_count?: number;
+    document_count?: number;
+    evidence_ids?: string[];
+    document_ids?: string[];
+  }>;
 }
 
 export interface DocumentSummary {

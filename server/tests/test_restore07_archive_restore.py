@@ -11,6 +11,7 @@ not restorable without their AI artifacts; PDF bytes are never in the archive.
 from __future__ import annotations
 
 import copy
+import json
 import pathlib
 from collections.abc import Callable
 from typing import Any
@@ -920,3 +921,159 @@ def test_restore_rejects_a_truncated_v2_section(runtime) -> None:
 
     assert excinfo.value.code == "VALIDATION_FAILED"
     _assert_project_absent(db)
+
+
+def test_restore_accepts_interrupted_terminal_messages(runtime) -> None:
+    db, settings = runtime
+    archive = build_archive()
+    archive["messages"][1]["status"] = "interrupted"
+
+    result = _restore(db, settings, archive)
+
+    assert result["status"] == "restored"
+    with db.session() as session:
+        message = session.get(Message, "msg_restore_answer")
+        assert message is not None
+        assert message.status == "interrupted"
+
+
+@pytest.mark.parametrize("nonfinite", [float("inf"), float("-inf"), float("nan")])
+def test_restore_rejects_non_finite_numbers_in_message_content(runtime, nonfinite: float) -> None:
+    db, settings = runtime
+    archive = build_archive()
+    archive["messages"][1]["content"]["overflow"] = nonfinite
+
+    with pytest.raises(CoScienceError) as excinfo:
+        _restore(db, settings, archive)
+
+    assert excinfo.value.code == "VALIDATION_FAILED"
+    _assert_project_absent(db)
+
+
+def test_validate_archive_rejects_non_finite_numbers_in_ignored_sections() -> None:
+    archive = build_archive()
+    archive["checks"]["overflow"] = float("inf")
+
+    with pytest.raises(CoScienceError) as excinfo:
+        import_restore.validate_archive(archive)
+
+    assert excinfo.value.code == "VALIDATION_FAILED"
+
+
+def test_parse_archive_rejects_numeric_overflow_that_becomes_inf() -> None:
+    archive = build_archive()
+    archive["messages"][1]["content"]["overflow"] = "__OVERFLOW__"
+    raw = json.dumps(archive, ensure_ascii=False).replace('"__OVERFLOW__"', "1e400").encode("utf-8")
+
+    with pytest.raises(CoScienceError) as excinfo:
+        import_restore.parse_archive(raw)
+
+    assert excinfo.value.code == "VALIDATION_FAILED"
+
+
+@pytest.mark.parametrize(
+    "timestamp",
+    ["0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-14:00"],
+)
+def test_restore_rejects_iso_timestamp_utc_overflow(runtime, timestamp: str) -> None:
+    db, settings = runtime
+    archive = build_archive()
+    archive["questions"][0]["created_at"] = timestamp
+
+    with pytest.raises(CoScienceError) as excinfo:
+        _restore(db, settings, archive)
+
+    assert excinfo.value.code == "VALIDATION_FAILED"
+    _assert_project_absent(db)
+
+
+def test_restore_reports_bounded_message_reference_omissions(runtime) -> None:
+    db, settings = runtime
+    archive = build_archive()
+    archive["messages"][1]["omitted_evidence"] = [
+        {"evidence_id": "EV-ARCHIVED-1", "document_id": "doc-archived-1", "reason": "documents_archived"}
+    ]
+    archive["messages"][2]["omitted_evidence"] = [
+        {"evidence_id": "EV-ARCHIVED-2", "document_id": "doc-archived-2", "reason": "documents_archived"}
+    ]
+    archive["messages"][1]["omitted_document_ids"] = ["doc-archived-1"]
+    archive["messages"][2]["omitted_document_ids"] = ["doc-archived-2"]
+
+    result = _restore(db, settings, archive)
+
+    warning = next(item for item in result["warnings"] if item["code"] == "MESSAGE_REFERENCES_OMITTED")
+    assert warning["messages"] == 2
+    assert warning["evidence_ids"] == ["EV-ARCHIVED-1", "EV-ARCHIVED-2"]
+    assert warning["document_ids"] == ["doc-archived-1", "doc-archived-2"]
+    assert warning["count"] == 2
+
+
+def test_integrity_race_for_the_same_archive_returns_duplicate(runtime, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both sessions pass the preflight; the second insert races the first."""
+    db, settings = runtime
+    archive = build_archive()
+    with db.session() as session:
+        first = import_restore.restore_archive(session, settings, archive)
+    assert first["status"] == "restored"
+
+    original_receipt = import_restore._receipt_result
+    calls = {"count": 0}
+
+    def miss_receipt_once(session, key):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return None
+        return original_receipt(session, key)
+
+    monkeypatch.setattr(import_restore, "_receipt_result", miss_receipt_once)
+    monkeypatch.setattr(import_restore, "_existing_conflicts", lambda *_: [])
+    with db.session() as session:
+        second = import_restore.restore_archive(session, settings, archive)
+
+    assert calls["count"] == 2
+    assert second["status"] == "duplicate"
+    assert second["project_id"] == first["project_id"]
+    with db.session() as session:
+        assert session.scalar(select(func.count()).select_from(Project)) == 1
+        assert session.scalar(select(func.count()).select_from(Message)) == 4
+
+
+def test_integrity_race_for_a_different_archive_returns_conflict(runtime, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A different archive that loses the same ID race must be a 409, not 500."""
+    db, settings = runtime
+    first_archive = build_archive()
+    with db.session() as session:
+        import_restore.restore_archive(session, settings, first_archive)
+
+    other_archive = copy.deepcopy(first_archive)
+    other_archive["project"]["name"] = "另一个归档"
+    conflict_calls = {"count": 0}
+
+    def conflicts_after_preflight(session, validated):
+        conflict_calls["count"] += 1
+        return []
+
+    monkeypatch.setattr(import_restore, "_existing_conflicts", conflicts_after_preflight)
+
+    with pytest.raises(CoScienceError) as excinfo:
+        with db.session() as session:
+            import_restore.restore_archive(session, settings, other_archive)
+
+    assert excinfo.value.code == "CONFLICT"
+    assert conflict_calls["count"] >= 2
+    with db.session() as session:
+        project = session.get(Project, "prj_restore07")
+        assert project is not None and project.name == "完整交接项目"
+        assert session.scalar(select(func.count()).select_from(Message)) == 4
+
+
+def test_message_reference_omission_ids_are_bounded(runtime) -> None:
+    db, settings = runtime
+    archive = build_archive()
+    archive["messages"][1]["omitted_document_ids"] = [f"doc-omitted-{index}" for index in range(25)]
+
+    result = _restore(db, settings, archive)
+
+    warning = next(item for item in result["warnings"] if item["code"] == "MESSAGE_REFERENCES_OMITTED")
+    assert warning["document_count"] == 25
+    assert len(warning["document_ids"]) == 20

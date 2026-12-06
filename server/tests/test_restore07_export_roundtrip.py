@@ -16,6 +16,7 @@ import pytest
 
 from app.config import Settings
 from app.db import Database
+from app.ids import new_id
 from app.models import Annotation, Conversation, Document, Evidence, Message, Project, Question
 from app.services.import_restore import restore_archive
 from tests.test_export07_complete_data import _download, _project_with_complete_data
@@ -135,6 +136,12 @@ def test_export_with_an_archived_paper_restores_user_history_and_drops_the_dead_
     assert result["counts"]["messages"] == 4
     warning = next(item for item in result["warnings"] if item["code"] == "QUESTION_DOCUMENT_LINKS_DROPPED")
     assert warning["count"] == 1
+    message_omissions = next(item for item in result["warnings"] if item["code"] == "MESSAGE_REFERENCES_OMITTED")
+    assert message_omissions["messages"] >= 2
+    assert fixture["evidence_id"] in message_omissions["evidence_ids"]
+    assert fixture["document_id"] in message_omissions["document_ids"]
+    assert message_omissions["evidence_count"] >= 1
+    assert message_omissions["document_count"] >= 1
 
     with db.session() as session:
         question = session.get(Question, fixture["question_id"])
@@ -151,3 +158,55 @@ def test_export_with_an_archived_paper_restores_user_history_and_drops_the_dead_
             for block in answer.content_json.get("blocks") or []
         )
         assert answer.used_document_ids_json == []
+
+
+def test_runner_recover_interrupted_message_exports_and_restores(
+    client: httpx.Client,
+    live_server: dict[str, Any],
+    fresh_runtime,
+) -> None:
+    project = client.post("/api/v1/projects", json={"name": "重启中断项目", "research_direction": "中断恢复"})
+    assert project.status_code == 201, project.text
+    project_id = project.json()["id"]
+    conversation = client.post("/api/v1/conversations", json={"project_id": project_id, "title": "中断对话"})
+    assert conversation.status_code == 201, conversation.text
+    conversation_id = conversation.json()["id"]
+    message_id = new_id("msg")
+    with live_server["app"].state.db.session() as session:
+        session.add(
+            Message(
+                id=message_id,
+                conversation_id=conversation_id,
+                project_id=project_id,
+                seq=1,
+                role="assistant",
+                status="streaming",
+                content_json={
+                    "kind": "answer",
+                    "text": "尚未完成的回答",
+                    "blocks": [{"type": "text", "text": "尚未完成的回答"}],
+                },
+            )
+        )
+
+    live_server["app"].state.runner.recover()
+    with live_server["app"].state.db.session() as session:
+        message = session.get(Message, message_id)
+        assert message is not None and message.status == "interrupted"
+
+    body, content = _download(client, project_id, "json")
+    assert body["checks"]["ok"] is True, body["checks"]["issues"]
+    payload = json.loads(content)
+    exported = next(item for item in payload["messages"] if item["id"] == message_id)
+    assert exported["status"] == "interrupted"
+
+    db, settings = fresh_runtime
+    with db.session() as session:
+        result = restore_archive(session, settings, payload)
+    assert result["status"] == "restored"
+
+    with db.session() as session:
+        restored = session.get(Message, message_id)
+        assert restored is not None
+        assert restored.status == "interrupted"
+        assert restored.content_json["text"] == "上次运行因本地服务重启而中断。"

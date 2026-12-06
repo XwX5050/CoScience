@@ -32,6 +32,7 @@ import re
 from typing import Any
 
 from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..config import Settings
@@ -80,7 +81,7 @@ MAX_SECTION_ITEMS = {
 }
 
 ROLES = {"user", "assistant", "system", "tool"}
-MESSAGE_STATUSES = {"complete", "failed", "cancelled"}
+MESSAGE_STATUSES = {"complete", "failed", "cancelled", "interrupted"}
 QUESTION_STATUSES = {"open", "partial", "resolved"}
 ANNOTATION_KINDS = {"support", "refute", "question", "definition"}
 QUESTION_LINK_TARGETS = {"conversation", "message", "evidence"}
@@ -140,11 +141,31 @@ def parse_archive(raw: bytes) -> dict[str, Any]:
         _fail("项目归档不是有效的 JSON。", detail={"error": type(exc).__name__})
     if not isinstance(payload, dict):
         _fail("项目归档的顶层必须是 JSON 对象。")
+    _validate_finite_numbers(payload)
     return payload
 
 
 def _reject_json_constant(value: str) -> None:
     raise ValueError(f"非标准 JSON 常量: {value}")
+
+
+def _validate_finite_numbers(value: Any, *, field: str = "archive") -> None:
+    """Reject NaN/Infinity anywhere, including 1e400 parsed as ``inf``."""
+    stack: list[tuple[Any, str]] = [(value, field)]
+    while stack:
+        node, path = stack.pop()
+        if isinstance(node, float):
+            if not math.isfinite(node):
+                _fail(
+                    "项目归档包含非有限数字（NaN/Infinity），已拒绝解析。",
+                    detail={"field": path[:200]},
+                )
+        elif isinstance(node, dict):
+            for key, child in node.items():
+                stack.append((child, f"{path}.{key}"[:200]))
+        elif isinstance(node, list):
+            for index, child in enumerate(node):
+                stack.append((child, f"{path}[{index}]"))
 
 
 def _archive_digest(payload: dict[str, Any]) -> str:
@@ -198,11 +219,14 @@ def _timestamp(value: Any, field: str, *, default: dt.datetime | None = None) ->
         _fail(f"{field} 必须是 ISO-8601 时间字符串。", detail={"field": field})
     try:
         parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        _fail(f"{field} 不是合法的 ISO-8601 时间。", detail={"field": field})
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt.UTC)
-    return parsed.astimezone(dt.UTC)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.UTC)
+        return parsed.astimezone(dt.UTC)
+    except (ValueError, OverflowError):
+        _fail(
+            f"{field} 不是合法的 ISO-8601 时间，或超出 UTC 可转换范围。",
+            detail={"field": field},
+        )
 
 
 def _optional_timestamp(value: Any, field: str) -> dt.datetime | None:
@@ -316,6 +340,7 @@ def validate_archive(payload: dict[str, Any]) -> dict[str, Any]:
     """Validate the whole archive and return normalised data for insertion."""
     if not isinstance(payload, dict):
         _fail("项目归档必须是 JSON 对象。")
+    _validate_finite_numbers(payload)
     if _json_depth(payload) > MAX_JSON_DEPTH:
         _fail("项目归档嵌套层级过深，已拒绝解析。")
     schema_version = payload.get("schema_version")
@@ -482,6 +507,9 @@ def validate_archive(payload: dict[str, Any]) -> dict[str, Any]:
     message_ids: set[str] = set()
     message_conversations: dict[str, str] = {}
     message_seqs: set[tuple[str, int]] = set()
+    omitted_message_evidence: set[str] = set()
+    omitted_message_documents: set[str] = set()
+    omitted_message_count = 0
     for index, raw in enumerate(_list(payload.get("messages"), "messages", maximum=MAX_SECTION_ITEMS["messages"])):
         item = _dict(raw, f"messages[{index}]")
         message_id = _id(item.get("id"), f"messages[{index}].id")
@@ -524,6 +552,34 @@ def validate_archive(payload: dict[str, Any]) -> dict[str, Any]:
                 "归档包含未解析或失效的消息证据引用，无法安全恢复。",
                 detail={"message_id": message_id, "refs": len(unresolved) if isinstance(unresolved, list) else 1},
             )
+        omitted_evidence = item.get("omitted_evidence")
+        if omitted_evidence is not None:
+            if not isinstance(omitted_evidence, list) or len(omitted_evidence) > 1000:
+                _fail(
+                    "消息省略证据元数据必须是数组且不超过 1000 条。",
+                    detail={"message_id": message_id},
+                )
+            for ref_index, raw_reference in enumerate(omitted_evidence):
+                reference = _dict(raw_reference, f"messages[{index}].omitted_evidence[{ref_index}]")
+                evidence_id = reference.get("evidence_id")
+                if evidence_id is not None:
+                    omitted_message_evidence.add(
+                        _id(evidence_id, f"messages[{index}].omitted_evidence[{ref_index}].evidence_id", max_len=120)
+                    )
+                document_id = reference.get("document_id")
+                if document_id is not None:
+                    omitted_message_documents.add(
+                        _id(document_id, f"messages[{index}].omitted_evidence[{ref_index}].document_id")
+                    )
+        omitted_document_ids = [
+            _id(value, f"messages[{index}].omitted_document_ids[{ref_index}]")
+            for ref_index, value in enumerate(
+                _list(item.get("omitted_document_ids"), f"messages[{index}].omitted_document_ids", maximum=1000)
+            )
+        ]
+        omitted_message_documents.update(omitted_document_ids)
+        if omitted_evidence or omitted_document_ids:
+            omitted_message_count += 1
         used_document_ids = _string_list(
             item.get("used_document_ids"), f"messages[{index}].used_document_ids", item_max=40
         )
@@ -795,6 +851,24 @@ def validate_archive(payload: dict[str, Any]) -> dict[str, Any]:
                 "question_ids": [item["question_id"] for item in dropped_question_documents],
             }
         )
+    if omitted_message_count:
+        warnings.append(
+            {
+                "code": "MESSAGE_REFERENCES_OMITTED",
+                "message": (
+                    f"{omitted_message_count} 条消息在导出时已省略 "
+                    f"{len(omitted_message_evidence)} 条证据引用和 "
+                    f"{len(omitted_message_documents)} 篇论文关联；"
+                    "这些引用不在归档中，恢复后不会出现。"
+                ),
+                "count": omitted_message_count,
+                "messages": omitted_message_count,
+                "evidence_count": len(omitted_message_evidence),
+                "document_count": len(omitted_message_documents),
+                "evidence_ids": sorted(omitted_message_evidence)[:20],
+                "document_ids": sorted(omitted_message_documents)[:20],
+            }
+        )
 
     return {
         "archive_sha256": _archive_digest(payload),
@@ -902,19 +976,9 @@ def restore_archive(session: Session, settings: Settings, payload: dict[str, Any
     digest = validated["archive_sha256"]
     idempotency_key = f"restore:{digest}"
 
-    previous = session.get(IdempotencyKey, idempotency_key)
-    if previous is not None:
-        stored = previous.response_json if isinstance(previous.response_json, dict) else {}
-        stored_project = session.get(Project, stored.get("project_id")) if stored.get("project_id") else None
-        if stored_project is not None and stored_project.deleted_at is None:
-            result = copy.deepcopy(stored)
-            result["status"] = "duplicate"
-            return result
-        # The project was deleted after the first attempt: the old receipt must
-        # not claim a live restore, and the ID preflight below will still
-        # protect any lingering rows from being overwritten.
-        session.delete(previous)
-        session.flush()
+    existing = _receipt_result(session, idempotency_key)
+    if existing is not None:
+        return existing
 
     conflicts = _existing_conflicts(session, validated)
     if conflicts:
@@ -927,6 +991,61 @@ def restore_archive(session: Session, settings: Settings, payload: dict[str, Any
             detail={"conflicts": conflicts[:10], "conflict_count": len(conflicts)},
         )
 
+    try:
+        with session.begin_nested():
+            return _insert_validated(session, settings, validated, idempotency_key, digest)
+    except IntegrityError as exc:
+        # A concurrent writer passed the same preflight between our check and
+        # insert. Roll back the failed savepoint/transaction, then re-read the
+        # receipt: the same archive becomes an idempotent duplicate, any other
+        # archive is a conflict, never a 500.
+        session.rollback()
+        receipt = _receipt_result(session, idempotency_key)
+        if receipt is not None:
+            return receipt
+        conflicts = _existing_conflicts(session, validated)
+        detail: dict[str, Any] = {
+            "conflicts": conflicts[:10],
+            "conflict_count": len(conflicts),
+            "error": type(exc).__name__,
+        }
+        raise CoScienceError(
+            "CONFLICT",
+            message=(
+                "项目归档在恢复过程中与当前工作区发生并发写入冲突，本次恢复未做任何修改。"
+                "请确认该归档是否已恢复，或使用空工作区恢复。"
+            ),
+            detail=detail,
+        ) from exc
+
+
+def _receipt_result(session: Session, idempotency_key: str) -> dict[str, Any] | None:
+    """Return a duplicate receipt for a live restored project, if any."""
+    previous = session.get(IdempotencyKey, idempotency_key)
+    if previous is None:
+        return None
+    stored = previous.response_json if isinstance(previous.response_json, dict) else {}
+    stored_project = session.get(Project, stored.get("project_id")) if stored.get("project_id") else None
+    if stored_project is not None and stored_project.deleted_at is None:
+        result = copy.deepcopy(stored)
+        result["status"] = "duplicate"
+        return result
+    # The project was deleted after the first attempt: the old receipt must
+    # not claim a live restore, and the ID preflight will still protect any
+    # lingering rows from being overwritten.
+    session.delete(previous)
+    session.flush()
+    return None
+
+
+def _insert_validated(
+    session: Session,
+    settings: Settings,
+    validated: dict[str, Any],
+    idempotency_key: str,
+    digest: str,
+) -> dict[str, Any]:
+    """Insert every validated row inside the caller's savepoint."""
     project_data = validated["project"]
     project = Project(
         id=project_data["id"],

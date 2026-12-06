@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import copy
+import json
 from typing import Any
 
 import httpx
+import pytest
+from starlette.requests import Request
 
+from app.api.v1.projects import _read_limited_archive_body
+from app.errors import CoScienceError
 from app.ids import new_id
 from app.models import Annotation, Document
+from app.services import import_restore
 from tests.test_restore07_archive_restore import build_archive
 
 
@@ -165,3 +171,197 @@ def test_restore_route_requires_the_sidecar_token(live_server: dict[str, Any]) -
     )
     assert response.status_code == 401
     assert response.json()["code"] == "SIDECAR_UNAUTHORIZED"
+
+
+def _minimal_archive(
+    suffix: str,
+    *,
+    message_content: dict[str, Any] | None = None,
+    question_created_at: str | None = None,
+) -> dict[str, Any]:
+    archive: dict[str, Any] = {
+        "schema_version": 2,
+        "provider_mode": "mock",
+        "project": {"id": f"prj_{suffix}", "name": f"最小归档 {suffix}", "research_direction": ""},
+        "documents": [],
+        "matrix": None,
+        "materials": [],
+        "reports": [],
+        "notes": [],
+        "questions": [],
+        "question_links": [],
+        "conversations": [],
+        "messages": [],
+        "message_evidence_links": [],
+        "annotations": [],
+        "evidence": [],
+        "checks": {"ok": True, "issues": []},
+    }
+    if message_content is not None:
+        archive["conversations"] = [
+            {
+                "id": f"cnv_{suffix}",
+                "title": "最小会话",
+                "parent_id": None,
+                "fork_from_message_id": None,
+                "created_at": "2026-01-02T03:00:00Z",
+                "updated_at": "2026-01-02T03:00:00Z",
+            }
+        ]
+        archive["messages"] = [
+            {
+                "id": f"msg_{suffix}",
+                "conversation_id": f"cnv_{suffix}",
+                "seq": 1,
+                "role": "assistant",
+                "status": "complete",
+                "content": message_content,
+                "used_document_ids": [],
+                "omitted_evidence": [],
+                "unresolved_evidence": [],
+                "omitted_document_ids": [],
+                "run_id": None,
+                "created_at": "2026-01-02T03:00:01Z",
+            }
+        ]
+    if question_created_at is not None:
+        archive["questions"] = [
+            {
+                "id": f"qst_{suffix}",
+                "document_id": None,
+                "body": "极端时间疑问？",
+                "status": "open",
+                "answer_note": "",
+                "created_at": question_created_at,
+                "updated_at": question_created_at,
+            }
+        ]
+    return archive
+
+
+def test_http_restore_rejects_1e400_as_inf_without_writing(client: httpx.Client) -> None:
+    archive = _minimal_archive("nonfinite", message_content={"kind": "answer", "text": "x", "overflow": "__OVERFLOW__"})
+    raw = json.dumps(archive, ensure_ascii=False).replace('"__OVERFLOW__"', "1e400").encode("utf-8")
+
+    response = client.post(
+        "/api/v1/projects/restore",
+        content=raw,
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 422, response.text
+    assert response.json()["code"] == "VALIDATION_FAILED"
+    assert client.get("/api/v1/projects/prj_nonfinite").status_code == 404
+
+
+@pytest.mark.parametrize(
+    "timestamp",
+    ["0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-14:00"],
+)
+def test_http_restore_rejects_iso_utc_overflow_without_writing(client: httpx.Client, timestamp: str) -> None:
+    archive = _minimal_archive("iso_overflow", question_created_at=timestamp)
+
+    response = _post(client, archive)
+
+    assert response.status_code == 422, response.text
+    assert response.json()["code"] == "VALIDATION_FAILED"
+    assert client.get("/api/v1/projects/prj_iso_overflow").status_code == 404
+
+
+def test_http_restore_rejects_oversized_content_length(client: httpx.Client, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(import_restore, "MAX_ARCHIVE_BYTES", 64)
+    body = json.dumps(_minimal_archive("too_large"), ensure_ascii=False).encode("utf-8")
+    assert len(body) > 64
+
+    response = client.post(
+        "/api/v1/projects/restore",
+        content=body,
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 413, response.text
+    assert response.json()["code"] == "PAYLOAD_TOO_LARGE"
+    assert client.get("/api/v1/projects/prj_too_large").status_code == 404
+
+
+async def test_http_restore_rejects_oversized_chunked_body(
+    live_server: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(import_restore, "MAX_ARCHIVE_BYTES", 64)
+    yielded = {"count": 0}
+
+    async def body():
+        for _ in range(20):
+            yielded["count"] += 1
+            yield b"x" * 32
+
+    async with httpx.AsyncClient(
+        base_url=live_server["base"],
+        headers={"X-CoScience-Token": live_server["token"]},
+        timeout=10,
+        trust_env=False,
+    ) as async_client:
+        response = await async_client.post(
+            "/api/v1/projects/restore",
+            content=body(),
+            headers={"Content-Type": "application/json"},
+        )
+
+    assert response.status_code == 413, response.text
+    assert response.json()["code"] == "PAYLOAD_TOO_LARGE"
+
+
+async def test_read_limited_archive_body_stops_after_crossing_the_limit() -> None:
+    delivered: list[int] = []
+    pending = [b"x" * 32 for _ in range(20)]
+
+    async def receive():
+        if not pending:
+            return {"type": "http.disconnect"}
+        chunk = pending.pop(0)
+        delivered.append(len(chunk))
+        return {"type": "http.request", "body": chunk, "more_body": True}
+
+    request = Request({"type": "http", "method": "POST", "headers": []}, receive)
+
+    with pytest.raises(CoScienceError) as excinfo:
+        await _read_limited_archive_body(request, 64)
+
+    assert excinfo.value.code == "PAYLOAD_TOO_LARGE"
+    assert len(delivered) == 3
+
+
+async def test_read_limited_archive_body_rejects_declared_size_without_reading() -> None:
+    called = False
+
+    async def receive():
+        nonlocal called
+        called = True
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    request = Request(
+        {"type": "http", "method": "POST", "headers": [(b"content-length", b"999")]},
+        receive,
+    )
+
+    with pytest.raises(CoScienceError) as excinfo:
+        await _read_limited_archive_body(request, 64)
+
+    assert excinfo.value.code == "PAYLOAD_TOO_LARGE"
+    assert called is False
+
+
+def test_http_restore_preflight_race_returns_409_not_500(client: httpx.Client, monkeypatch: pytest.MonkeyPatch) -> None:
+    existing = client.post("/api/v1/projects", json={"name": "竞态宿主项目"})
+    assert existing.status_code == 201, existing.text
+    existing_id = existing.json()["id"]
+    archive = copy.deepcopy(build_archive())
+    archive["project"]["id"] = existing_id
+    archive["project"]["name"] = "竞态归档"
+    monkeypatch.setattr(import_restore, "_existing_conflicts", lambda *_: [])
+
+    response = _post(client, archive)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "CONFLICT"
+    assert client.get(f"/api/v1/projects/{existing_id}").json()["name"] == "竞态宿主项目"
