@@ -8,12 +8,19 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..models import Document, Evidence
-from .retrieval_text import PAPER_REF
+from .retrieval_text import paper_scope_in_question
 
-# CJK-adjacent refs ("P1的", "比较P1和P3") need the ASCII-safe lookarounds from
-# retrieval_text; \b treats Chinese characters as word characters and misses them.
-PAPER_REFERENCE = PAPER_REF
 MAX_EVIDENCE_PER_TURN = 12
+
+
+def _paper_number(document: Document) -> int | None:
+    label = document.paper_no or ""
+    return int(label[1:]) if label[:1] in ("P", "p") and label[1:].isdigit() else None
+
+
+def _paper_order(document: Document) -> tuple[int, int, str]:
+    number = _paper_number(document)
+    return (0, number, document.paper_no) if number is not None else (1, 0, document.paper_no)
 
 
 def resolve_document_scope(
@@ -28,7 +35,6 @@ def resolve_document_scope(
         session.execute(
             select(Document)
             .where(Document.project_id == project_id, Document.deleted_at.is_(None))
-            .order_by(Document.paper_no)
         ).scalars()
     )
     # An explicit empty scope is a real scope: it must stay empty instead of
@@ -36,15 +42,27 @@ def resolve_document_scope(
     if scope is not None and scope.get("document_ids") is not None:
         allowed = set(scope["document_ids"])
         documents = [document for document in documents if document.id in allowed]
-    refs = PAPER_REFERENCE.findall(question)
-    if refs:
-        # P01 and P1 name the same paper; paper_no is stored unpadded. An
-        # explicit paper reference is a real scope: if it does not intersect
-        # the selected documents, stay empty instead of widening to the
-        # project or silently searching the selected documents anyway.
-        wanted = {f"P{int(ref[1:])}" for ref in refs}
-        return [document for document in documents if document.paper_no in wanted]
-    return documents
+    documents.sort(key=_paper_order)
+    selection = paper_scope_in_question(question)
+    if not selection.explicit:
+        return documents
+    # P01 and P1 name the same paper; paper_no is stored unpadded. A named but
+    # missing paper is still an explicit scope: if it does not intersect the
+    # selected documents, stay empty instead of widening to the project.
+    if selection.first is not None:
+        first_ids = {document.id for document in documents[: selection.first]}
+        selected = [
+            document
+            for document in documents
+            if document.id in first_ids or _paper_number(document) in selection.numbers
+        ]
+    elif selection.numbers:
+        selected = [document for document in documents if _paper_number(document) in selection.numbers]
+    else:
+        selected = documents
+    if selection.excluded:
+        selected = [document for document in selected if _paper_number(document) not in selection.excluded]
+    return selected
 
 
 def merge_evidence_results(
