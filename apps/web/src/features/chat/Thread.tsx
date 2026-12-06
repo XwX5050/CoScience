@@ -100,6 +100,9 @@ export function MessageBlocks({ message, onBranch }: { message: ChatMessage; onB
   }
 
   const streaming = message.status === "streaming";
+  const streamingLabel =
+    blocks.find((block) => block.type === "run_status" && block.label)?.label ??
+    "正在检索本地证据并生成回答…";
 
   return (
     <div className="msg msg-assistant">
@@ -114,10 +117,14 @@ export function MessageBlocks({ message, onBranch }: { message: ChatMessage; onB
       <div className="msg-bubble stack">
         {streaming ? (
           <span className="run-status ai-shimmer" aria-live="polite">
-            正在检索本地证据并生成回答…
+            {streamingLabel}
           </span>
         ) : null}
         {blocks.map((block, index) => {
+          if (streaming && block.type === "run_status") {
+            // The waiting row above already shows the current phase.
+            return null;
+          }
           if (block.type === "error") {
             return (
               <div key={index} className="error-block" role="alert">

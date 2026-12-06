@@ -21,7 +21,7 @@ ERROR_CATALOG: dict[str, tuple[int, str, bool]] = {
     "MODEL_RATE_LIMITED": (503, "模型接口触发限流，请稍后重试。", True),
     "MODEL_TIMEOUT": (504, "模型响应超时，可对该阶段单独重试。", True),
     "MODEL_SCHEMA_VIOLATION": (422, "模型返回结构不符合契约，已拒绝写入结果。", True),
-    "MODEL_OUTPUT_TRUNCATED": (422, "模型在输出有效 JSON 前耗尽输出预算。请降低思考强度或增大输出预算后重试。", True),
+    "MODEL_OUTPUT_TRUNCATED": (422, "模型在输出最终回答前耗尽了输出预算。请降低思考强度或增大输出预算后重试。", True),
     "MODEL_REQUEST_REJECTED": (422, "模型接口拒绝了本次请求，请检查模型配置或请求内容。", False),
     "CONTEXT_TOO_LARGE": (422, "本次请求超出模型上下文限制，请缩小检索范围。", False),
     "DEADLINE_EXCEEDED": (504, "本轮任务超出时间预算，已保留完成部分。", True),

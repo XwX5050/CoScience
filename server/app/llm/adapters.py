@@ -60,6 +60,43 @@ def _blocks(value: Any) -> list[dict[str, Any]]:
     return value
 
 
+def _text_from_parts(value: Any) -> str | None:
+    """Final answer text from a string or a content-part list.
+
+    Some OpenAI-compatible reasoning models return ``content`` as a list that
+    interleaves ``reasoning``/``thinking`` parts with ``text`` parts.  Only the
+    non-empty text parts are the answer; reasoning parts are never promoted.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    pieces: list[str] = []
+    for part in _blocks(value):
+        if part.get("type") in ("text", "output_text"):
+            text = part.get("text")
+            if isinstance(text, str) and text.strip():
+                pieces.append(text)
+    return "".join(pieces)
+
+
+def _has_reasoning_content(message: dict[str, Any], content: Any) -> bool:
+    for key in ("reasoning_content", "reasoning"):
+        value = message.get(key)
+        if isinstance(value, str) and value.strip():
+            return True
+    if isinstance(content, list):
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") in ("reasoning", "thinking"):
+                for key in ("text", "thinking", "reasoning"):
+                    value = part.get(key)
+                    if isinstance(value, str) and value.strip():
+                        return True
+    return False
+
+
 class OpenAICompatAdapter:
     """OpenAI Chat Completions, also used by the local Mock stub."""
 
@@ -80,20 +117,22 @@ class OpenAICompatAdapter:
         fault: str | None = None,
         mock_context: dict[str, Any] | None = None,
         deadline_limited: bool = False,
+        plain_text: bool = False,
     ) -> AdapterResponse:
         validate_request_params(self.settings, max_tokens)
         url = self.base_url.rstrip("/") + "/chat/completions"
         headers = build_headers(self.settings, self.token, self.mode)
         if fault and self.mode != "live":
             headers["X-Mock-Fault"] = fault
-        body = {
+        body: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
-            "response_format": {"type": "json_object"},
             "stream": False,
         }
+        if not plain_text:
+            body["response_format"] = {"type": "json_object"}
         effort = normalized_reasoning_effort(self.settings)
         if effort:
             body["reasoning_effort"] = effort
@@ -104,27 +143,35 @@ class OpenAICompatAdapter:
         first = choices[0] if choices else {}
         finish_reason = first.get("finish_reason")
         message = first.get("message") if isinstance(first.get("message"), dict) else {}
-        content = message.get("content")
-        # Parse usage before the content checks: a truncated response is still
-        # billed, and the ledger needs these counts even though we raise.
+        raw_content = message.get("content")
+        # Parse usage before the content checks: a truncated or malformed
+        # response is still billed, and the ledger needs these counts.
         usage = _usage(data)
         tokens_in = _token_count(usage, "prompt_tokens")
         tokens_out = _token_count(usage, "completion_tokens")
+        content = _text_from_parts(raw_content)
         if not isinstance(content, str) or not content.strip():
-            reasoning = message.get("reasoning_content")
+            has_reasoning = _has_reasoning_content(message, raw_content)
             if finish_reason == "length":
                 raise CoScienceError(
                     "MODEL_OUTPUT_TRUNCATED",
                     detail={
                         "reason": "output_truncated",
                         "finish_reason": "length",
-                        "has_reasoning_content": isinstance(reasoning, str) and bool(reasoning.strip()),
+                        "has_reasoning_content": has_reasoning,
                         "tokens_in": tokens_in,
                         "tokens_out": tokens_out,
                     },
                 )
-        if not isinstance(content, str) or not content.strip():
-            raise CoScienceError("MODEL_SCHEMA_VIOLATION", detail={"reason": "content"})
+            raise CoScienceError(
+                "MODEL_SCHEMA_VIOLATION",
+                detail={
+                    "reason": "content",
+                    "has_reasoning_content": has_reasoning,
+                    "tokens_in": tokens_in,
+                    "tokens_out": tokens_out,
+                },
+            )
         return AdapterResponse(
             content=content,
             model_id=_model_id(data, model),
@@ -161,6 +208,7 @@ class OpenAIResponsesAdapter:
         fault: str | None = None,
         mock_context: dict[str, Any] | None = None,
         deadline_limited: bool = False,
+        plain_text: bool = False,
     ) -> AdapterResponse:
         validate_request_params(self.settings, max_tokens)
         url = self.base_url.rstrip("/") + "/responses"
@@ -171,15 +219,16 @@ class OpenAIResponsesAdapter:
                 continue
             content_type = "output_text" if message["role"] == "assistant" else "input_text"
             input_messages.append({"role": message["role"], "content": [{"type": content_type, "text": message["content"]}]})
-        body = {
+        body: dict[str, Any] = {
             "model": model,
             "instructions": instructions,
             "input": input_messages,
             "temperature": temperature,
             "max_output_tokens": max_tokens,
-            "text": {"format": {"type": "json_object"}},
             "stream": False,
         }
+        if not plain_text:
+            body["text"] = {"format": {"type": "json_object"}}
         effort = normalized_reasoning_effort(self.settings)
         if effort:
             body["reasoning"] = {"effort": effort}
@@ -201,29 +250,44 @@ class OpenAIResponsesAdapter:
         content = data.get("output_text")
         if content is not None and not isinstance(content, str):
             raise CoScienceError("MODEL_SCHEMA_VIOLATION", detail={"reason": "content"})
+        output_items = _blocks(data.get("output"))
         if not isinstance(content, str) or not content.strip():
             content = None
-            for item in _blocks(data.get("output")):
+            pieces: list[str] = []
+            for item in output_items:
                 if item.get("type") != "message":
                     continue
                 for part in _blocks(item.get("content")):
-                    if part.get("type") == "output_text" and isinstance(part.get("text"), str):
-                        content = part["text"]
-                        break
-                if content:
-                    break
+                    if part.get("type") == "output_text":
+                        text = part.get("text")
+                        if not isinstance(text, str):
+                            raise CoScienceError("MODEL_SCHEMA_VIOLATION", detail={"reason": "content"})
+                        if text.strip():
+                            pieces.append(text)
+            if pieces:
+                content = "".join(pieces)
         if not isinstance(content, str) or not content:
+            has_reasoning = any(item.get("type") == "reasoning" for item in output_items)
             if data.get("status") == "incomplete" and finish_reason == "max_output_tokens":
                 raise CoScienceError(
                     "MODEL_OUTPUT_TRUNCATED",
                     detail={
                         "reason": "output_truncated",
                         "finish_reason": finish_reason,
+                        "has_reasoning_content": has_reasoning,
                         "tokens_in": tokens_in,
                         "tokens_out": tokens_out,
                     },
                 )
-            raise CoScienceError("MODEL_SCHEMA_VIOLATION", detail={"reason": "content"})
+            raise CoScienceError(
+                "MODEL_SCHEMA_VIOLATION",
+                detail={
+                    "reason": "content",
+                    "has_reasoning_content": has_reasoning,
+                    "tokens_in": tokens_in,
+                    "tokens_out": tokens_out,
+                },
+            )
         return AdapterResponse(
             content=content,
             model_id=_model_id(data, model),
@@ -259,11 +323,12 @@ class AnthropicAdapter:
         fault: str | None = None,
         mock_context: dict[str, Any] | None = None,
         deadline_limited: bool = False,
+        plain_text: bool = False,
     ) -> AdapterResponse:
         validate_request_params(self.settings, max_tokens)
         url = self.base_url.rstrip("/") + "/v1/messages"
         system = "\n".join(message["content"] for message in messages if message["role"] == "system")
-        body = {
+        body: dict[str, Any] = {
             "model": model,
             "system": system,
             "messages": [message for message in messages if message["role"] != "system"],
@@ -273,10 +338,16 @@ class AnthropicAdapter:
         }
         effort = normalized_reasoning_effort(self.settings)
         if effort:
-            budgets = {"low": 2000, "high": 8000, "max": 16000}
-            budget = min(budgets[effort], max(1, max_tokens - 1))
-            body["thinking"] = {"type": "enabled", "budget_tokens": budget}
-            body["temperature"] = 1.0
+            # Anthropic counts thinking inside max_tokens, so a thinking budget
+            # of max_tokens - 1 leaves no room for the final answer.  Keep a
+            # real answer reserve (at least 1024, up to 2000) and skip thinking
+            # when the configured budget is too small to honour both.
+            desired = {"low": 2000, "high": 8000, "max": 16000}[effort]
+            answer_reserve = min(2000, max(1024, max_tokens // 2))
+            budget = min(desired, max_tokens - answer_reserve)
+            if budget >= 1024:
+                body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+                body["temperature"] = 1.0
         data = await post_json(
             url,
             build_headers(self.settings, self.token, self.mode, anthropic=True),
@@ -289,8 +360,14 @@ class AnthropicAdapter:
         tokens_in = _token_count(usage, "input_tokens")
         tokens_out = _token_count(usage, "output_tokens")
         stop_reason = data.get("stop_reason")
-        texts = [part.get("text") for part in _blocks(data.get("content")) if part.get("type") == "text"]
-        content = next((text for text in texts if isinstance(text, str)), None)
+        blocks = _blocks(data.get("content"))
+        texts = [
+            part["text"]
+            for part in blocks
+            if part.get("type") == "text" and isinstance(part.get("text"), str) and part["text"].strip()
+        ]
+        content = "\n".join(texts) if texts else None
+        has_reasoning = any(part.get("type") in ("thinking", "redacted_thinking") for part in blocks)
         if content is None:
             if stop_reason == "max_tokens":
                 raise CoScienceError(
@@ -298,11 +375,20 @@ class AnthropicAdapter:
                     detail={
                         "reason": "output_truncated",
                         "finish_reason": stop_reason,
+                        "has_reasoning_content": has_reasoning,
                         "tokens_in": tokens_in,
                         "tokens_out": tokens_out,
                     },
                 )
-            raise CoScienceError("MODEL_SCHEMA_VIOLATION", detail={"reason": "content"})
+            raise CoScienceError(
+                "MODEL_SCHEMA_VIOLATION",
+                detail={
+                    "reason": "content",
+                    "has_reasoning_content": has_reasoning,
+                    "tokens_in": tokens_in,
+                    "tokens_out": tokens_out,
+                },
+            )
         return AdapterResponse(
             content=content,
             model_id=_model_id(data, model),
@@ -335,6 +421,7 @@ class ReplayAdapter:
         fault: str | None = None,
         mock_context: dict[str, Any] | None = None,
         deadline_limited: bool = False,
+        plain_text: bool = False,
     ) -> AdapterResponse:
         stage = (mock_context or {}).get("stage", "paper_card")
         path = self.fixture_dir / f"{stage}.json"
