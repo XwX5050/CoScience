@@ -15,8 +15,8 @@ from ...errors import CoScienceError
 from ...ids import new_id
 from ...models import Document, IdempotencyKey, Matrix, MatrixCell, Revision, Tag, Template
 from ...services import documents as documents_service
+from ...services import import_restore, views
 from ...services import projects as projects_service
-from ...services import views
 from .common import (
     MAX_DEADLINE_SECONDS,
     acceptance_mapping,
@@ -44,6 +44,16 @@ async def create_project(request: Request, payload: dict[str, Any]) -> dict[str,
             purpose=payload.get("purpose", ""),
         )
         return projects_service.project_payload(project)
+
+
+@router.post("/projects/restore")
+async def restore_project_archive(request: Request) -> JSONResponse:
+    """Restore a version-2 project archive in one all-or-nothing transaction."""
+    raw = await request.body()
+    payload = import_restore.parse_archive(raw)
+    with db_for(request).session() as session:
+        result = import_restore.restore_archive(session, settings_for(request), payload)
+    return JSONResponse(status_code=200 if result.get("status") == "duplicate" else 201, content=result)
 
 
 @router.get("/projects")
