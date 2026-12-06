@@ -42,7 +42,7 @@ export class ApiError extends Error {
 
 async function request<T>(method: string, path: string, body?: unknown, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json", ...authHeaders() };
-  let payload: BodyInit | undefined;
+  let payload: BodyInit | undefined = init?.body ?? undefined;
   if (body instanceof FormData) {
     payload = body;
   } else if (body !== undefined) {
@@ -77,6 +77,8 @@ export const api = {
   get: <T>(path: string) => request<T>("GET", path),
   post: <T>(path: string, body?: unknown, init?: RequestInit) => request<T>("POST", path, body, init),
   postForm: <T>(path: string, form: FormData) => request<T>("POST", path, form),
+  postRaw: <T>(path: string, body: Blob | ArrayBuffer | string, contentType = "application/json") =>
+    request<T>("POST", path, undefined, { body, headers: { "Content-Type": contentType } }),
   put: <T>(path: string, body?: unknown) => request<T>("PUT", path, body),
   patch: <T>(path: string, body?: unknown) => request<T>("PATCH", path, body),
   delete: <T>(path: string) => request<T>("DELETE", path),

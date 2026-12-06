@@ -11,6 +11,43 @@ export interface ProjectSummary {
   updated_at?: string | null;
 }
 
+export interface ProjectRestoreCounts {
+  documents: number;
+  evidence: number;
+  questions: number;
+  question_links: number;
+  conversations: number;
+  messages: number;
+  message_evidence_links: number;
+  annotations: number;
+  notes: number;
+}
+
+export interface ProjectRestoreResult {
+  status: "restored" | "duplicate";
+  archive_sha256: string;
+  project_id: string;
+  project: { id: string; name: string; research_direction: string };
+  counts: ProjectRestoreCounts;
+  assets: {
+    pdf_included: boolean;
+    pdf_missing_document_ids: string[];
+    note: string;
+  };
+  unrestored: Array<{ section: string; reason: string }>;
+  warnings: Array<{
+    code: string;
+    message: string;
+    count?: number;
+    question_ids?: string[];
+    messages?: number;
+    evidence_count?: number;
+    document_count?: number;
+    evidence_ids?: string[];
+    document_ids?: string[];
+  }>;
+}
+
 export interface DocumentSummary {
   id: string;
   paper_no: string;

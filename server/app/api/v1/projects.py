@@ -15,8 +15,8 @@ from ...errors import CoScienceError
 from ...ids import new_id
 from ...models import Document, IdempotencyKey, Matrix, MatrixCell, Revision, Tag, Template
 from ...services import documents as documents_service
+from ...services import import_restore, views
 from ...services import projects as projects_service
-from ...services import views
 from .common import (
     MAX_DEADLINE_SECONDS,
     acceptance_mapping,
@@ -44,6 +44,46 @@ async def create_project(request: Request, payload: dict[str, Any]) -> dict[str,
             purpose=payload.get("purpose", ""),
         )
         return projects_service.project_payload(project)
+
+
+@router.post("/projects/restore")
+async def restore_project_archive(request: Request) -> JSONResponse:
+    """Restore a version-2 project archive in one all-or-nothing transaction."""
+    raw = await _read_limited_archive_body(request, import_restore.MAX_ARCHIVE_BYTES)
+    payload = import_restore.parse_archive(raw)
+    with db_for(request).session() as session:
+        result = import_restore.restore_archive(session, settings_for(request), payload)
+    return JSONResponse(status_code=200 if result.get("status") == "duplicate" else 201, content=result)
+
+
+async def _read_limited_archive_body(request: Request, limit: int) -> bytes:
+    """Read at most ``limit`` bytes; never buffer an arbitrary archive body."""
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            declared_size = int(declared)
+        except ValueError as exc:
+            raise CoScienceError("VALIDATION_FAILED", message="Content-Length 不是合法整数。") from exc
+        if declared_size < 0:
+            raise CoScienceError("VALIDATION_FAILED", message="Content-Length 不能为负数。")
+        if declared_size > limit:
+            raise CoScienceError(
+                "PAYLOAD_TOO_LARGE",
+                message="项目归档超过接收上限，已拒绝。",
+                detail={"size": declared_size, "max_bytes": limit},
+            )
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            raise CoScienceError(
+                "PAYLOAD_TOO_LARGE",
+                message="项目归档超过接收上限，已拒绝。",
+                detail={"max_bytes": limit},
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @router.get("/projects")
