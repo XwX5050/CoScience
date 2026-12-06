@@ -70,6 +70,11 @@ class SSEDecoder:
         # A supplier may close immediately after the last data line without the
         # customary trailing blank line; treat the tail as one final frame.
         if self._buffer.strip():
+            if len(self._buffer) > self._max_event_chars:
+                self._buffer = ""
+                raise CoScienceError(
+                    "MODEL_SCHEMA_VIOLATION", detail={"reason": "stream_frame_too_large"}
+                )
             frame = _parse_frame(self._buffer)
             self._buffer = ""
             if frame is not None:
@@ -82,7 +87,13 @@ class SSEDecoder:
             match = _FRAME_BREAK.search(self._buffer)
             if match is None:
                 break
-            raw = self._buffer[: match.start()]
+            frame_length = match.start()
+            if frame_length > self._max_event_chars:
+                self._buffer = ""
+                raise CoScienceError(
+                    "MODEL_SCHEMA_VIOLATION", detail={"reason": "stream_frame_too_large"}
+                )
+            raw = self._buffer[:frame_length]
             self._buffer = self._buffer[match.end() :]
             frame = _parse_frame(raw)
             if frame is not None:
@@ -137,6 +148,12 @@ async def post_stream(
     and answered with a normal completion envelope.  The caller then parses that
     fallback exactly like a non-streaming response, so local servers that do not
     implement streaming keep working.
+
+    Every body path is bounded: the declared Content-Length is only an early
+    rejection optimisation, and the actual read stops at ``max_bytes`` whether
+    the supplier declares a length or not.  Wrong ``Content-Type`` responses
+    are classified from the first bytes and, when they are SSE, fed to the
+    decoder incrementally instead of buffering the whole answer.
     """
     loopback = url.startswith("http://127.0.0.1") or url.startswith("http://localhost")
     try:
@@ -144,13 +161,22 @@ async def post_stream(
             async with httpx.AsyncClient(timeout=timeout, trust_env=not loopback) as client:
                 async with client.stream("POST", url, headers=headers, json=body) as response:
                     if response.status_code >= 400:
-                        raw_error = await response.aread()
+                        # Diagnostics only: a supplier error body is never
+                        # allowed to grow memory without limit.
+                        raw_error = await _read_bounded(
+                            response, min(max(1, max_bytes), 64 * 1024), partial=True
+                        )
                         raise provider_error(
                             response.status_code,
                             raw_error.decode("utf-8", "replace"),
                             adapter,
                             retry_after=response.headers.get("retry-after"),
                         )
+
+                    declared = _declared_length(response.headers)
+                    if declared is not None and declared > max_bytes:
+                        raise _too_large()
+
                     content_type = (response.headers.get("content-type") or "").lower()
                     if "text/event-stream" in content_type:
                         decoder = SSEDecoder()
@@ -158,48 +184,141 @@ async def post_stream(
                         async for chunk in response.aiter_bytes():
                             total += len(chunk)
                             if total > max_bytes:
-                                raise CoScienceError(
-                                    "MODEL_SCHEMA_VIOLATION",
-                                    detail={"reason": "stream_too_large"},
-                                )
+                                raise _too_large()
                             for frame in decoder.feed(chunk):
                                 on_frame(frame)
                         for frame in decoder.close():
                             on_frame(frame)
                         return None
 
-                    raw = await response.aread()
-                    if len(raw) > max_bytes:
-                        raise CoScienceError(
-                            "MODEL_SCHEMA_VIOLATION",
-                            detail={"reason": "stream_too_large"},
+                    if "application/json" in content_type:
+                        text = (await _read_bounded(response, max_bytes)).decode(
+                            "utf-8", "replace"
                         )
-                    text = raw.decode("utf-8", "replace")
-                    if text.lstrip().startswith(("event:", "data:")):
-                        # Wrong content type but a real SSE payload: still parse
-                        # it instead of treating every line as one JSON error.
-                        decoder = SSEDecoder()
-                        for frame in decoder.feed(raw):
-                            on_frame(frame)
-                        for frame in decoder.close():
-                            on_frame(frame)
-                        return None
-                    try:
-                        data = json.loads(text)
-                    except ValueError as exc:
-                        raise CoScienceError(
-                            "MODEL_SCHEMA_VIOLATION", detail={"reason": "envelope"}
-                        ) from exc
-                    if not isinstance(data, dict):
-                        raise CoScienceError(
-                            "MODEL_SCHEMA_VIOLATION", detail={"reason": "envelope"}
-                        )
-                    return data
+                        return _parse_json_body(text)
+
+                    # Wrong or missing Content-Type: sniff the first bytes and
+                    # keep either path bounded and incremental.
+                    return await _stream_wrong_content_type(response, max_bytes, on_frame)
     except (TimeoutError, httpx.TimeoutException) as exc:
         code = "DEADLINE_EXCEEDED" if deadline_limited else "MODEL_TIMEOUT"
         raise CoScienceError(code, detail={"adapter": adapter}) from exc
     except httpx.HTTPError as exc:
         raise CoScienceError("MODEL_TIMEOUT", message="无法连接模型接口。", retryable=True) from exc
+
+
+def _too_large() -> CoScienceError:
+    return CoScienceError("MODEL_SCHEMA_VIOLATION", detail={"reason": "stream_too_large"})
+
+
+def _declared_length(headers: Any) -> int | None:
+    value = headers.get("content-length")
+    if value is None:
+        return None
+    try:
+        parsed = int(str(value).strip())
+    except ValueError:
+        return None
+    return parsed if parsed >= 0 else None
+
+
+async def _read_bounded(response: httpx.Response, limit: int, *, partial: bool = False) -> bytes:
+    """Read at most *limit* bytes, never buffering the full declared body.
+
+    ``partial=True`` returns the prefix already read when the limit is reached
+    (used only for supplier error diagnostics); otherwise the response is
+    rejected as ``stream_too_large``.
+    """
+    limit = max(0, limit)
+    buffer = bytearray()
+    async for chunk in response.aiter_bytes():
+        room = limit - len(buffer)
+        if room <= 0:
+            if partial:
+                return bytes(buffer)
+            raise _too_large()
+        if len(chunk) > room:
+            buffer.extend(chunk[:room])
+            if partial:
+                return bytes(buffer)
+            raise _too_large()
+        buffer.extend(chunk)
+    return bytes(buffer)
+
+
+def _parse_json_body(text: str) -> dict[str, Any]:
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise CoScienceError("MODEL_SCHEMA_VIOLATION", detail={"reason": "envelope"}) from exc
+    if not isinstance(data, dict):
+        raise CoScienceError("MODEL_SCHEMA_VIOLATION", detail={"reason": "envelope"})
+    return data
+
+
+_SSE_FIELD_PREFIXES = (b"event:", b"data:", b"id:", b"retry:", b":")
+
+
+def _classify_wrong_content_type(prefix: bytes) -> str | None:
+    stripped = prefix.lstrip(b"\xef\xbb\xbf \t\r\n")
+    if not stripped:
+        return None
+    if stripped[:1] in (b"{", b"["):
+        return "json"
+    if any(field.startswith(stripped) for field in _SSE_FIELD_PREFIXES):
+        # Too early to tell (for example the first TCP chunk contains "da").
+        return None
+    if any(stripped.startswith(field) for field in _SSE_FIELD_PREFIXES):
+        return "sse"
+    return "json"
+
+
+async def _stream_wrong_content_type(
+    response: httpx.Response,
+    max_bytes: int,
+    on_frame: Callable[[SSEFrame], None],
+) -> dict[str, Any] | None:
+    """Sniff and consume a body whose Content-Type was not set correctly."""
+    decoder = SSEDecoder()
+    mode: str | None = None
+    prefix = b""
+    json_body = bytearray()
+    total = 0
+    async for chunk in response.aiter_bytes():
+        total += len(chunk)
+        if total > max_bytes:
+            raise _too_large()
+        if mode is None:
+            prefix += chunk
+            mode = _classify_wrong_content_type(prefix)
+            if mode is None:
+                # Still whitespace or a partial SSE field name; wait for the
+                # next chunk (the total byte cap bounds this wait).
+                continue
+            if mode == "sse":
+                for frame in decoder.feed(prefix):
+                    on_frame(frame)
+                prefix = b""
+                continue
+            json_body.extend(prefix)
+            prefix = b""
+            continue
+        if mode == "json":
+            json_body.extend(chunk)
+        else:
+            for frame in decoder.feed(chunk):
+                on_frame(frame)
+
+    if mode is None:
+        if not prefix.strip():
+            raise CoScienceError("MODEL_SCHEMA_VIOLATION", detail={"reason": "envelope"})
+        json_body.extend(prefix)
+        mode = "json"
+    if mode == "sse":
+        for frame in decoder.close():
+            on_frame(frame)
+        return None
+    return _parse_json_body(json_body.decode("utf-8", "replace"))
 
 
 class StatementTextStream:

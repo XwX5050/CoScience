@@ -187,7 +187,7 @@ class ModelGateway:
         deadline_at: dt.datetime | None = None,
         cancel_event: asyncio.Event | None = None,
         extra_system: str = "",
-        on_text_delta: Callable[[str], None] | None = None,
+        on_text_delta: Callable[[str], bool | None] | None = None,
         on_text_reset: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         # A hot provider switch must not mix two configurations within one call.
@@ -240,10 +240,15 @@ class ModelGateway:
 
         def emit_stream(fragment: str) -> None:
             nonlocal streamed
-            if fragment:
-                streamed = True
+            visible: bool | None = None
             if on_text_delta is not None:
-                on_text_delta(fragment)
+                result = on_text_delta(fragment)
+                if isinstance(result, bool):
+                    visible = result
+            if visible is None:
+                visible = bool(fragment.strip())
+            if visible:
+                streamed = True
 
         stream_callback = (
             emit_stream
@@ -297,6 +302,9 @@ class ModelGateway:
                         else None
                     )
                     if recovery is not None:
+                        if on_text_reset is not None:
+                            on_text_reset()
+                        streamed = False
                         attempt_settings = recovery
                         log("model.truncation_recovery", stage=stage, call_id=call_id, attempt=attempts)
                         continue
@@ -464,7 +472,8 @@ class ModelGateway:
         deadline_at: dt.datetime | None = None,
         cancel_event: asyncio.Event | None = None,
         extra_system: str = "",
-        on_text_delta: Callable[[str], None] | None = None,
+        on_text_delta: Callable[[str], bool | None] | None = None,
+        on_text_reset: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Return a natural-language answer with at most one recovery attempt.
 
@@ -534,10 +543,15 @@ class ModelGateway:
 
         def emit_stream(fragment: str) -> None:
             nonlocal streamed
-            if fragment:
-                streamed = True
+            visible: bool | None = None
             if on_text_delta is not None:
-                on_text_delta(fragment)
+                result = on_text_delta(fragment)
+                if isinstance(result, bool):
+                    visible = result
+            if visible is None:
+                visible = bool(fragment.strip())
+            if visible:
+                streamed = True
 
         stream_callback = (
             emit_stream
@@ -588,6 +602,9 @@ class ModelGateway:
                         else None
                     )
                     if recovery is not None:
+                        if on_text_reset is not None:
+                            on_text_reset()
+                        streamed = False
                         attempt_settings = recovery
                         log("model.text_truncation_recovery", stage=stage, call_id=call_id, attempt=attempts)
                         continue
@@ -609,6 +626,9 @@ class ModelGateway:
                     if recovery is not None and not (
                         cancel_event is not None and cancel_event.is_set()
                     ):
+                        if on_text_reset is not None:
+                            on_text_reset()
+                        streamed = False
                         attempt_settings = recovery
                         log(
                             "model.text_truncation_recovery",

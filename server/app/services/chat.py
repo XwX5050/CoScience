@@ -549,29 +549,44 @@ class _ProvisionalAnswer:
         self._closed = False
         self._extractor = StatementTextStream(self._append) if json_mode else None
 
-    def feed(self, fragment: str) -> None:
-        if self._closed or self.cancel_event.is_set() or not fragment:
-            return
-        if self._extractor is not None:
-            self._extractor.feed(fragment)
-        else:
-            self._append(fragment)
+    def feed(self, fragment: str) -> bool:
+        """Accept one raw provider fragment and report visible answer text.
+
+        The return value is authoritative for the gateway's retry guard:
+        whitespace-only text (and, for research, JSON syntax with no extracted
+        statement text) must not count as an answer the user has seen.
+        """
+        if self._closed or self.cancel_event.is_set():
+            return self.has_visible_text
+        if fragment:
+            if self._extractor is not None:
+                self._extractor.feed(fragment)
+            else:
+                self._append(fragment)
+        return self.has_visible_text
+
+    @property
+    def has_visible_text(self) -> bool:
+        return bool(self.text.strip())
 
     def reset(self) -> None:
-        """Clear provisional text before a JSON-repair retry."""
+        """Clear provisional text before a retry or a JSON repair."""
         if self._closed or self.cancel_event.is_set():
             return
+        persisted = self._emitted_events > 0
         self.text = ""
         self._last_emitted_len = 0
         self._last_emitted_text = ""
         if self._extractor is not None:
             self._extractor.reset()
-        # Keep both the revision and the event budget monotonic: a reset must
-        # reach the client as a newer snapshot that clears the old text, and the
-        # total number of durable delta rows must stay bounded.
-        self._persist()
-        # Show the first fragment of the repaired answer immediately instead of
-        # waiting for a coalescing window that belonged to the old text.
+        if persisted:
+            # Keep both the revision and the event budget monotonic: a reset
+            # must reach the client as a newer snapshot that clears the old
+            # text (including whitespace), and the total number of durable
+            # delta rows must stay bounded.
+            self._persist()
+        # Show the first fragment of the repaired/retried answer immediately
+        # instead of waiting for a coalescing window that belonged to old text.
         self._last_emitted_at = 0.0
 
     def close(self) -> None:
@@ -1252,6 +1267,7 @@ async def _run_smalltalk_turn(
             fault=fault,
             cancel_event=cancel_event,
             on_text_delta=provisional.feed,
+            on_text_reset=provisional.reset,
         )
     except CoScienceError as exc:
         prefix = provisional.text

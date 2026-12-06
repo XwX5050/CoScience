@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -45,23 +46,17 @@ class _Provider(BaseHTTPRequestHandler):
         )
         if self.server.json_fallback is not None:
             payload = json.dumps(self.server.json_fallback, ensure_ascii=False).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+            self._write_payload(200, payload, self.server.content_type or "application/json")
             return
         if self.server.status != 200:
             payload = json.dumps(self.server.error_payload, ensure_ascii=False).encode()
-            self.send_response(self.server.status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+            self._write_payload(
+                self.server.status, payload, self.server.content_type or "application/json"
+            )
             return
 
         self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Type", self.server.content_type or "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "close")
         self.end_headers()
@@ -81,7 +76,31 @@ class _Provider(BaseHTTPRequestHandler):
                     if piece:
                         self.wfile.write(piece)
                         self.wfile.flush()
-            self.server.finished_at = __import__("time").monotonic()
+            self.server.finished_at = time.monotonic()
+        except (BrokenPipeError, ConnectionResetError):
+            self.server.client_disconnected = True
+        finally:
+            self.close_connection = True
+
+    def _write_payload(self, status: int, payload: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        if self.server.omit_content_length:
+            self.send_header("Connection", "close")
+        else:
+            self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        try:
+            if not self.server.slow_body:
+                self.wfile.write(payload)
+                self.server.finished_at = time.monotonic()
+                return
+            chunk_size = max(1, len(payload) // 10)
+            for offset in range(0, len(payload), chunk_size):
+                self.wfile.write(payload[offset : offset + chunk_size])
+                self.wfile.flush()
+                threading.Event().wait(self.server.body_delay)
+            self.server.finished_at = time.monotonic()
         except (BrokenPipeError, ConnectionResetError):
             self.server.client_disconnected = True
         finally:
@@ -101,6 +120,11 @@ def provider():
     server.error_payload = {"error": {"message": "boom"}}
     server.finished_at = None
     server.client_disconnected = False
+    server.content_type = None
+    server.omit_content_length = False
+    server.slow_body = False
+    server.body_delay = 0.1
+    server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     server.url = f"http://127.0.0.1:{server.server_address[1]}"
@@ -112,9 +136,9 @@ def provider():
         thread.join(timeout=2)
 
 
-def _settings(tmp_path, provider, protocol: str) -> Settings:
+def _settings(tmp_path, provider, protocol: str, *, max_bytes: int | None = None) -> Settings:
     base = provider.url + ("/v1" if protocol != "anthropic" else "")
-    return Settings(
+    settings = Settings(
         mode="live",
         llm_protocol=protocol,
         llm_base_url=base,
@@ -124,6 +148,9 @@ def _settings(tmp_path, provider, protocol: str) -> Settings:
         log_dir=tmp_path / "logs",
         llm_timeout_seconds=10.0,
     )
+    if max_bytes is not None:
+        settings = settings.model_copy(update={"llm_stream_max_bytes": max_bytes})
+    return settings
 
 
 def _messages() -> list[dict[str, str]]:
@@ -439,3 +466,167 @@ async def test_stream_error_frames_are_not_shown_as_answer_text(tmp_path, provid
     assert caught.value.code == "MODEL_SCHEMA_VIOLATION"
     assert deltas == ["可见"]
     assert "upstream exploded" not in caught.value.message
+
+
+# ---------------------------------------------------------------------------
+# P2-2: frame limits and fallback/error body reads must be truly bounded
+# ---------------------------------------------------------------------------
+
+
+def test_sse_decoder_rejects_a_complete_oversized_frame() -> None:
+    decoder = SSEDecoder(max_event_chars=16)
+    with pytest.raises(CoScienceError) as caught:
+        decoder.feed(b"data: 12345678901234567890\n\n")
+    assert caught.value.code == "MODEL_SCHEMA_VIOLATION"
+    assert caught.value.detail["reason"] == "stream_frame_too_large"
+
+
+def _wait_for_disconnect(provider, timeout: float = 2.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if provider.client_disconnected:
+            return
+        time.sleep(0.02)
+    raise AssertionError("the client kept reading the oversized body to EOF")
+
+
+def _oversized_fallback() -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-big",
+        "model": "test-model",
+        "choices": [{"message": {"content": "x" * 5000}, "finish_reason": "stop"}],
+    }
+
+
+def _slow_oversized_provider(provider) -> None:
+    provider.json_fallback = _oversized_fallback()
+    provider.slow_body = True
+    provider.body_delay = 0.1
+
+
+@pytest.mark.asyncio
+async def test_json_fallback_with_declared_oversized_length_is_rejected_before_reading(tmp_path, provider) -> None:
+    _slow_oversized_provider(provider)
+    adapter = OpenAICompatAdapter(
+        _settings(tmp_path, provider, "openai-chat", max_bytes=64),
+        "token",
+        mode="live",
+        base_url=provider.url + "/v1",
+    )
+    with pytest.raises(CoScienceError) as caught:
+        await adapter.complete(
+            _messages(), "test-model", temperature=0.0, max_tokens=1000, timeout=10, on_delta=[].append
+        )
+    assert caught.value.code == "MODEL_SCHEMA_VIOLATION"
+    assert caught.value.detail["reason"] == "stream_too_large"
+    _wait_for_disconnect(provider)
+
+
+@pytest.mark.asyncio
+async def test_json_fallback_without_length_still_enforces_the_stream_cap(tmp_path, provider) -> None:
+    _slow_oversized_provider(provider)
+    provider.omit_content_length = True
+    adapter = OpenAICompatAdapter(
+        _settings(tmp_path, provider, "openai-chat", max_bytes=64),
+        "token",
+        mode="live",
+        base_url=provider.url + "/v1",
+    )
+    with pytest.raises(CoScienceError) as caught:
+        await adapter.complete(
+            _messages(), "test-model", temperature=0.0, max_tokens=1000, timeout=10, on_delta=[].append
+        )
+    assert caught.value.code == "MODEL_SCHEMA_VIOLATION"
+    assert caught.value.detail["reason"] == "stream_too_large"
+    _wait_for_disconnect(provider)
+
+
+@pytest.mark.asyncio
+async def test_http_error_body_is_read_bounded(tmp_path, provider) -> None:
+    provider.status = 500
+    provider.error_payload = {"error": {"message": "x" * 5000}}
+    provider.slow_body = True
+    provider.body_delay = 0.1
+    adapter = OpenAICompatAdapter(
+        _settings(tmp_path, provider, "openai-chat", max_bytes=64),
+        "token",
+        mode="live",
+        base_url=provider.url + "/v1",
+    )
+    with pytest.raises(CoScienceError) as caught:
+        await adapter.complete(
+            _messages(), "test-model", temperature=0.0, max_tokens=1000, timeout=10, on_delta=[].append
+        )
+    assert caught.value.code == "MODEL_TIMEOUT"
+    _wait_for_disconnect(provider)
+
+
+@pytest.mark.asyncio
+async def test_wrong_content_type_sse_is_parsed_incrementally(tmp_path, provider) -> None:
+    provider.content_type = "text/plain"
+    frames = [
+        (None, _chat_chunk({"content": "第一段"}), 0),
+        (None, _chat_chunk({"content": "第二段"}), 0.6),
+        (None, _chat_chunk({}, "stop", usage={"prompt_tokens": 3, "completion_tokens": 2}), 0),
+        (None, "[DONE]", 0),
+    ]
+    provider.script = frames
+    adapter = OpenAICompatAdapter(
+        _settings(tmp_path, provider, "openai-chat"),
+        "token",
+        mode="live",
+        base_url=provider.url + "/v1",
+    )
+    times: list[float] = []
+
+    def collect(fragment: str) -> None:
+        times.append(time.monotonic())
+
+    response = await adapter.complete(
+        _messages(), "test-model", temperature=0.0, max_tokens=1000, timeout=10, on_delta=collect
+    )
+    assert response.content == "第一段第二段"
+    assert provider.finished_at is not None
+    assert times and times[0] < provider.finished_at
+
+
+@pytest.mark.asyncio
+async def test_wrong_content_type_json_body_still_parses(tmp_path, provider) -> None:
+    provider.content_type = "text/plain"
+    provider.json_fallback = {
+        "id": "chatcmpl-plain",
+        "model": "test-model",
+        "choices": [{"message": {"content": "整段回答"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+    }
+    adapter = OpenAICompatAdapter(
+        _settings(tmp_path, provider, "openai-chat"),
+        "token",
+        mode="live",
+        base_url=provider.url + "/v1",
+    )
+    deltas: list[str] = []
+    response = await adapter.complete(
+        _messages(), "test-model", temperature=0.0, max_tokens=1000, timeout=10, on_delta=deltas.append
+    )
+    assert response.content == "整段回答"
+    assert deltas == ["整段回答"]
+
+
+@pytest.mark.asyncio
+async def test_wrong_content_type_oversized_body_is_rejected(tmp_path, provider) -> None:
+    provider.content_type = "text/plain"
+    _slow_oversized_provider(provider)
+    adapter = OpenAICompatAdapter(
+        _settings(tmp_path, provider, "openai-chat", max_bytes=64),
+        "token",
+        mode="live",
+        base_url=provider.url + "/v1",
+    )
+    with pytest.raises(CoScienceError) as caught:
+        await adapter.complete(
+            _messages(), "test-model", temperature=0.0, max_tokens=1000, timeout=10, on_delta=[].append
+        )
+    assert caught.value.code == "MODEL_SCHEMA_VIOLATION"
+    assert caught.value.detail["reason"] == "stream_too_large"
+    _wait_for_disconnect(provider)

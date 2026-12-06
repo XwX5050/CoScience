@@ -13,6 +13,7 @@ from sqlalchemy import select
 from app.db import Database
 from app.errors import CoScienceError
 from app.llm.gateway import ModelGateway
+from app.llm.streaming import StatementTextStream
 from app.models import ModelCall
 from tests.test_stream08_helpers import (
     FakeStreamProvider,
@@ -241,3 +242,135 @@ async def test_json_reset_is_called_before_a_repair_request(runtime, provider) -
     assert data["statements"]
     assert resets == [True]
     assert len(provider.requests) == 2
+
+
+# ---------------------------------------------------------------------------
+# P2-1: retry guard tracks *visible* text, not raw (possibly blank) fragments
+# ---------------------------------------------------------------------------
+
+
+def _chat_delta(delta: dict[str, Any], finish: str | None = None, usage: dict[str, Any] | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "id": "chatcmpl-retry",
+        "model": "fake-model",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+    }
+    if usage is not None:
+        payload["usage"] = usage
+    return payload
+
+
+@pytest.mark.asyncio
+async def test_blank_stream_then_reasoning_truncation_still_recovers_for_text(runtime, provider) -> None:
+    gateway, _database = runtime
+    replies = [
+        ProviderReply(
+            frames=[
+                (None, _chat_delta({"reasoning_content": "hidden thinking", "content": " "})),
+                (None, _chat_delta({}, "length", {"prompt_tokens": 5, "completion_tokens": 4000})),
+                (None, "[DONE]"),
+            ]
+        ),
+        ProviderReply(frames=stream_json_answer(chunks=["完整回答"])),
+    ]
+
+    def respond(_record):
+        return replies.pop(0) if len(replies) > 1 else replies[0]
+
+    provider.server.responder = respond
+    accumulated: list[str] = []
+    resets: list[bool] = []
+
+    def on_delta(fragment: str) -> bool:
+        accumulated.append(fragment)
+        return bool("".join(accumulated).strip())
+
+    data = await gateway.complete_text(
+        stage="chat_text",
+        payload={"question": "你好"},
+        project_id="prj_stream",
+        on_text_delta=on_delta,
+        on_text_reset=lambda: resets.append(True),
+    )
+
+    assert data["text"] == "完整回答"
+    assert data["attempts"] == 2
+    assert len(provider.requests) == 2
+    assert resets == [True]
+    assert accumulated[0] == " "
+
+
+@pytest.mark.asyncio
+async def test_blank_stream_then_reasoning_truncation_still_recovers_for_json(runtime, provider) -> None:
+    gateway, _database = runtime
+    replies = [
+        ProviderReply(
+            frames=[
+                (None, _chat_delta({"reasoning_content": "hidden thinking", "content": "   "})),
+                (None, _chat_delta({}, "length", {"prompt_tokens": 5, "completion_tokens": 4000})),
+                (None, "[DONE]"),
+            ]
+        ),
+        ProviderReply(frames=stream_json_answer(chunks=split_json(answer_payload(), 40))),
+    ]
+
+    def respond(_record):
+        return replies.pop(0) if len(replies) > 1 else replies[0]
+
+    provider.server.responder = respond
+    stream = StatementTextStream()
+    resets: list[bool] = []
+
+    def on_delta(fragment: str) -> bool:
+        stream.feed(fragment)
+        return bool(stream.text.strip())
+
+    def reset() -> None:
+        stream.reset()
+        resets.append(True)
+
+    data = await gateway.complete_json(
+        stage="chat",
+        payload={"question": "q"},
+        alias_map={"E1": "EV-STREAM08"},
+        project_id="prj_stream",
+        on_text_delta=on_delta,
+        on_text_reset=reset,
+    )
+
+    assert data["statements"]
+    assert data["_meta"]["attempts"] == 2
+    assert len(provider.requests) == 2
+    assert resets == [True]
+
+
+@pytest.mark.asyncio
+async def test_visible_statement_text_then_truncation_does_not_retry(runtime, provider) -> None:
+    gateway, _database = runtime
+    provider.state["reply"] = ProviderReply(
+        frames=[
+            (None, _chat_delta({"content": '{"statements":[{"text":"第一段"}'})),
+            (None, _chat_delta({}, "length")),
+            (None, "[DONE]"),
+        ]
+    )
+    stream = StatementTextStream()
+    resets: list[bool] = []
+
+    def reset() -> None:
+        stream.reset()
+        resets.append(True)
+
+    with pytest.raises(CoScienceError) as caught:
+        await gateway.complete_json(
+            stage="chat",
+            payload={"question": "q"},
+            alias_map={"E1": "EV-STREAM08"},
+            project_id="prj_stream",
+            on_text_delta=lambda fragment: (stream.feed(fragment), bool(stream.text.strip()))[1],
+            on_text_reset=reset,
+        )
+    assert caught.value.code == "MODEL_OUTPUT_TRUNCATED"
+    assert stream.text == "第一段"
+    assert len(provider.requests) == 1
+    assert resets == []

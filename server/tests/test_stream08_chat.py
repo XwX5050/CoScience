@@ -369,3 +369,55 @@ def test_delta_events_are_coalesced_and_do_not_create_extra_messages(runtime) ->
             ).scalars().all()
         )
     assert assistant_count == 1
+
+
+def test_provisional_feed_reports_only_visible_text_and_reset_clears_whitespace(runtime) -> None:
+    db, seeded = runtime
+    turn = _smalltalk_turn(db, seeded)
+    event = cancellations.get(turn["turn_id"])
+    assert event is not None
+    provisional = chat_service._ProvisionalAnswer(
+        db,
+        turn_id=turn["turn_id"],
+        message_id=turn["message_id"],
+        project_id=seeded["project_id"],
+        conversation_id=seeded["conversation_id"],
+        seq=2,
+        run_id=turn["run_id"],
+        cancel_event=event,
+        json_mode=False,
+        label="正在生成回答",
+    )
+
+    assert provisional.feed(" ") is False
+    whitespace = _snapshot(db, turn["message_id"])["content"]
+    assert whitespace["text"] == " "
+    provisional.reset()
+    cleared = _snapshot(db, turn["message_id"])["content"]
+    assert cleared["text"] == ""
+    assert cleared["stream_revision"] > whitespace["stream_revision"]
+    assert provisional.feed("正文") is True
+    provisional.close()
+
+
+def test_research_provisional_visibility_ignores_json_syntax(runtime) -> None:
+    db, seeded = runtime
+    turn = _research_turn(db, seeded)
+    event = cancellations.get(turn["turn_id"])
+    assert event is not None
+    provisional = chat_service._ProvisionalAnswer(
+        db,
+        turn_id=turn["turn_id"],
+        message_id=turn["message_id"],
+        project_id=seeded["project_id"],
+        conversation_id=seeded["conversation_id"],
+        seq=2,
+        run_id=turn["run_id"],
+        cancel_event=event,
+        json_mode=True,
+        label="正在生成回答 · 引用核验中",
+    )
+
+    assert provisional.feed('{"statements":[{"text":" ') is False
+    assert provisional.feed('正文"}]}') is True
+    provisional.close()
