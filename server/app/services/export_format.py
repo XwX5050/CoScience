@@ -2,8 +2,10 @@
 
 Formatters consume the read-side selection produced by
 ``services.export_collect`` and never query the database. They preserve the
-public payload shape, evidence locators (id/page/quote/bbox), CSV formula
-injection defence and Markdown plain-text escaping.
+public payload shape (JSON schema v2 adds questions/question links, project
+conversations/messages/message evidence links and body annotations), evidence
+locators (id/page/quote/bbox), CSV formula injection defence and Markdown
+plain-text escaping.
 """
 
 from __future__ import annotations
@@ -12,6 +14,8 @@ import csv
 import io
 import re
 from typing import Any
+
+from .datetimes import isoformat_utc
 
 FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
@@ -78,7 +82,7 @@ def _card_relevance(card: dict[str, Any]) -> str:
     return "" if value is None else str(value)
 
 
-CSV_HEADER = [
+CSV_BASE_HEADER = [
     "record_type",
     "paper_no",
     "document_id",
@@ -89,6 +93,26 @@ CSV_HEADER = [
     "evidence_ids",
     "note",
 ]
+# Relation columns shared by the new user-authored rows. They stay empty for
+# rows that do not carry the relation so older consumers reading by column name
+# keep working.
+CSV_RELATION_HEADER = [
+    "record_id",
+    "question_id",
+    "conversation_id",
+    "message_id",
+    "parent_id",
+    "fork_from_message_id",
+    "seq",
+    "role",
+    "status",
+    "target_type",
+    "target_id",
+    "document_ids",
+    "created_at",
+    "updated_at",
+]
+CSV_HEADER = [*CSV_BASE_HEADER, *CSV_RELATION_HEADER]
 
 
 def safe_cell(value: Any) -> str:
@@ -96,6 +120,13 @@ def safe_cell(value: Any) -> str:
     if text.startswith(FORMULA_PREFIXES):
         return "'" + text
     return text
+
+
+def _row(base: list[Any], **relation: Any) -> list[Any]:
+    return [
+        *[safe_cell(value) for value in base],
+        *[safe_cell(relation.get(key, "")) for key in CSV_RELATION_HEADER],
+    ]
 
 
 def summary_sentences(data: dict[str, Any], document_id: str) -> list[dict[str, Any]]:
@@ -165,6 +196,14 @@ def used_evidence_ids(data: dict[str, Any]) -> list[str]:
     for link in data["note_links"]:
         if link.target_type == "evidence":
             add(link.target_id)
+    for link in data.get("question_links") or []:
+        if link.target_type == "evidence":
+            add(link.target_id)
+    for link in data.get("message_evidence_links") or []:
+        add(link.evidence_id)
+    for annotation in data.get("annotations") or []:
+        if annotation.evidence_id:
+            add(annotation.evidence_id)
     return used
 
 
@@ -295,6 +334,127 @@ def notes_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def questions_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": question.id,
+            "document_id": question.document_id,
+            "body": question.body,
+            "status": question.status,
+            "answer_note": question.answer_note,
+            "created_at": isoformat_utc(question.created_at),
+            "updated_at": isoformat_utc(question.updated_at),
+        }
+        for question in data.get("questions") or []
+    ]
+
+
+def question_links_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": link.id,
+            "question_id": link.question_id,
+            "target_type": link.target_type,
+            "target_id": link.target_id,
+            "created_at": isoformat_utc(link.created_at),
+        }
+        for link in data.get("question_links") or []
+    ]
+
+
+def conversations_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": conversation.id,
+            "title": conversation.title,
+            "parent_id": conversation.parent_id,
+            "fork_from_message_id": conversation.fork_from_message_id,
+            "created_at": isoformat_utc(conversation.created_at),
+            "updated_at": isoformat_utc(conversation.updated_at),
+        }
+        for conversation in data.get("conversations") or []
+    ]
+
+
+def message_text(content: Any) -> str:
+    if not isinstance(content, dict):
+        return ""
+    text = content.get("text")
+    if isinstance(text, str) and text.strip():
+        return text
+    blocks = content.get("blocks")
+    if not isinstance(blocks, list):
+        return ""
+    return "\n".join(
+        block.get("text", "")
+        for block in blocks
+        if isinstance(block, dict)
+        and block.get("type") in {"text", "citation"}
+        and isinstance(block.get("text"), str)
+    )
+
+
+def messages_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": message.id,
+            "conversation_id": message.conversation_id,
+            "seq": message.seq,
+            "role": message.role,
+            "status": message.status,
+            "content": message.content_json or {},
+            "used_document_ids": list(message.used_document_ids_json or []),
+            "run_id": message.run_id,
+            "created_at": isoformat_utc(message.created_at),
+        }
+        for message in data.get("messages") or []
+    ]
+
+
+def message_evidence_links_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": link.id,
+            "message_id": link.message_id,
+            "evidence_id": link.evidence_id,
+            "support_level": link.support_level,
+            "citation_state": link.citation_state,
+        }
+        for link in data.get("message_evidence_links") or []
+    ]
+
+
+def annotation_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
+    documents = {document.id: document for document in data.get("documents") or []}
+    all_evidence = data.get("all_evidence") or {}
+    entries: list[dict[str, Any]] = []
+    for annotation in data.get("annotations") or []:
+        locator = annotation.locator_json if isinstance(annotation.locator_json, dict) else {}
+        source = all_evidence.get(annotation.evidence_id) if annotation.evidence_id else None
+        if source is not None and source.document_id != annotation.document_id:
+            source = None
+        page_index = locator.get("page_index")
+        if type(page_index) is not int or page_index < 0:
+            page_index = getattr(source, "page_index", None)
+        document = documents.get(annotation.document_id)
+        entries.append(
+            {
+                "id": annotation.id,
+                "document_id": annotation.document_id,
+                "paper_no": getattr(document, "paper_no", ""),
+                "title": getattr(document, "title", ""),
+                "evidence_id": annotation.evidence_id,
+                "kind": annotation.kind,
+                "comment": annotation.comment,
+                "quote": annotation.quote or (getattr(source, "quote_raw", "") if source else ""),
+                "locator": locator,
+                "page_number": page_index + 1 if isinstance(page_index, int) and page_index >= 0 else None,
+                "created_at": isoformat_utc(annotation.created_at),
+            }
+        )
+    return entries
+
+
 def difference_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
     sides_by_group: dict[str, list[Any]] = {}
     for side in data["difference_sides"]:
@@ -357,7 +517,10 @@ def json_payload(
             "difference_groups": difference_entries(data),
         }
     return {
-        "schema_version": 1,
+        # v2 adds the complete user-authored project history:
+        # questions/question_links, conversations/messages/
+        # message_evidence_links, and annotations.
+        "schema_version": 2,
         "provider_mode": resolved_provider_mode,
         "project": {"id": data["project"].id, "name": data["project"].name, "research_direction": data["project"].research_direction},
         "documents": [
@@ -377,6 +540,12 @@ def json_payload(
         "materials": materials_entries(data),
         "reports": reports_entries(data, resolved_provider_mode or None),
         "notes": notes_entries(data),
+        "questions": questions_entries(data),
+        "question_links": question_links_entries(data),
+        "conversations": conversations_entries(data),
+        "messages": messages_entries(data),
+        "message_evidence_links": message_evidence_links_entries(data),
+        "annotations": annotation_entries(data),
         "evidence": evidence_entries(data),
         "checks": check,
     }
@@ -387,7 +556,13 @@ def csv_payload(data: dict[str, Any]) -> str:
     writer = csv.writer(buffer)
     writer.writerow(CSV_HEADER)
     paper_no_by_id = {document.id: document.paper_no for document in data["documents"]}
+    document_title_by_id = {document.id: document.title for document in data["documents"]}
     evidence_by_id = {entry["id"]: entry for entry in evidence_entries(data)}
+    question_by_id = {question["id"]: question for question in questions_entries(data)}
+    message_by_id = {message["id"]: message for message in messages_entries(data)}
+    message_links_by_message: dict[str, list[dict[str, Any]]] = {}
+    for link in message_evidence_links_entries(data):
+        message_links_by_message.setdefault(link["message_id"], []).append(link)
 
     def page_of(evidence_id: str) -> str:
         row = evidence_by_id.get(evidence_id)
@@ -396,46 +571,52 @@ def csv_payload(data: dict[str, Any]) -> str:
     for document in data["documents"]:
         for sentence in summary_sentences(data, document.id):
             writer.writerow(
-                [
-                    safe_cell("summary"),
-                    safe_cell(document.paper_no),
-                    safe_cell(document.id),
-                    safe_cell(sentence.get("slot", "")),
-                    safe_cell(sentence.get("text", "")),
-                    "",
-                    "",
-                    safe_cell(";".join(sentence.get("evidence_ids") or [])),
-                    "",
-                ]
+                _row(
+                    [
+                        "summary",
+                        document.paper_no,
+                        document.id,
+                        sentence.get("slot", ""),
+                        sentence.get("text", ""),
+                        "",
+                        "",
+                        ";".join(sentence.get("evidence_ids") or []),
+                        "",
+                    ]
+                )
             )
     for cell in data["cells"]:
         writer.writerow(
-            [
-                safe_cell("matrix_cell"),
-                safe_cell(paper_no_by_id.get(cell.document_id, "")),
-                safe_cell(cell.document_id),
-                safe_cell(cell.dimension_key),
-                safe_cell(cell.text),
-                "",
-                "",
-                safe_cell(";".join(data["cell_links"].get(cell.claim_id, []) if cell.claim_id else [])),
-                safe_cell(cell.stance),
-            ]
+            _row(
+                [
+                    "matrix_cell",
+                    paper_no_by_id.get(cell.document_id, ""),
+                    cell.document_id,
+                    cell.dimension_key,
+                    cell.text,
+                    "",
+                    "",
+                    ";".join(data["cell_links"].get(cell.claim_id, []) if cell.claim_id else []),
+                    cell.stance,
+                ]
+            )
         )
     for group in difference_entries(data):
         for side in group["sides"]:
             writer.writerow(
-                [
-                    safe_cell("difference_side"),
-                    safe_cell(paper_no_by_id.get(side["document_id"], "")),
-                    safe_cell(side["document_id"]),
-                    safe_cell(group["dimension_key"]),
-                    safe_cell(side["position"]),
-                    "",
-                    "",
-                    safe_cell(";".join(side["evidence_ids"])),
-                    safe_cell(group["relation"]),
-                ]
+                _row(
+                    [
+                        "difference_side",
+                        paper_no_by_id.get(side["document_id"], ""),
+                        side["document_id"],
+                        group["dimension_key"],
+                        side["position"],
+                        "",
+                        "",
+                        ";".join(side["evidence_ids"]),
+                        group["relation"],
+                    ]
+                )
             )
     for entry in materials_entries(data):
         for card in entry["content"].get("cards", []):
@@ -447,82 +628,222 @@ def csv_payload(data: dict[str, Any]) -> str:
                 # No item to expand: keep the card-level relevance row instead
                 # of inventing an empty "usable_content" item.
                 writer.writerow(
-                    [
-                        safe_cell("material"),
-                        _safe_card_paper(paper_no_by_id, card.get("document_id")),
-                        safe_cell(card.get("document_id", "")),
-                        safe_cell("relevance"),
-                        safe_cell(relevance),
-                        "",
-                        "",
-                        "",
-                        "",
-                    ]
+                    _row(
+                        [
+                            "material",
+                            paper_no_by_id.get(card.get("document_id", ""), ""),
+                            card.get("document_id", ""),
+                            "relevance",
+                            relevance,
+                            "",
+                            "",
+                            "",
+                            "",
+                        ]
+                    )
                 )
                 continue
             for item in items:
                 writer.writerow(
-                    [
-                        safe_cell("material"),
-                        _safe_card_paper(paper_no_by_id, card.get("document_id")),
-                        safe_cell(card.get("document_id", "")),
-                        safe_cell("usable_content"),
-                        safe_cell(item.get("text", "")),
-                        "",
-                        "",
-                        safe_cell(";".join(item.get("evidence_ids") or [])),
-                        safe_cell(relevance),
-                    ]
+                    _row(
+                        [
+                            "material",
+                            paper_no_by_id.get(card.get("document_id", ""), ""),
+                            card.get("document_id", ""),
+                            "usable_content",
+                            item.get("text", ""),
+                            "",
+                            "",
+                            ";".join(item.get("evidence_ids") or []),
+                            relevance,
+                        ]
+                    )
                 )
     for report_entry in reports_entries(data):
         for section in report_entry["content"].get("sections", []):
             for paragraph in section.get("paragraphs", []):
+                first_evidence = (paragraph.get("evidence_ids") or [""])[0]
                 writer.writerow(
-                    [
-                        safe_cell("report"),
-                        safe_cell(paper_no_by_id.get(report_entry["document_id"], "")),
-                        safe_cell(report_entry["document_id"]),
-                        safe_cell(section.get("key", "")),
-                        safe_cell(paragraph.get("text", "")),
-                        safe_cell(page_of(paragraph.get("evidence_ids", [""])[0]) if paragraph.get("evidence_ids") else ""),
-                        safe_cell((evidence_by_id.get(paragraph.get("evidence_ids", [""])[0]) or {}).get("quote", "")),
-                        safe_cell(";".join(paragraph.get("evidence_ids") or [])),
-                        safe_cell(report_entry.get("focus", "")),
-                    ]
+                    _row(
+                        [
+                            "report",
+                            paper_no_by_id.get(report_entry["document_id"], ""),
+                            report_entry["document_id"],
+                            section.get("key", ""),
+                            paragraph.get("text", ""),
+                            page_of(first_evidence) if first_evidence else "",
+                            (evidence_by_id.get(first_evidence) or {}).get("quote", ""),
+                            ";".join(paragraph.get("evidence_ids") or []),
+                            report_entry.get("focus", ""),
+                        ]
+                    )
                 )
     for note_entry in notes_entries(data):
         writer.writerow(
-            [
-                safe_cell("note"),
-                "",
-                "",
-                safe_cell(note_entry.get("title", "")),
-                safe_cell(note_entry.get("body", "")),
-                "",
-                "",
-                safe_cell(";".join(link["id"] for link in note_entry.get("links", []) if link.get("type") == "evidence")),
-                "",
-            ]
+            _row(
+                [
+                    "note",
+                    "",
+                    "",
+                    note_entry.get("title", ""),
+                    note_entry.get("body", ""),
+                    "",
+                    "",
+                    ";".join(link["id"] for link in note_entry.get("links", []) if link.get("type") == "evidence"),
+                    "",
+                ]
+            )
+        )
+    for question in questions_entries(data):
+        writer.writerow(
+            _row(
+                [
+                    "question",
+                    paper_no_by_id.get(question["document_id"] or "", ""),
+                    question["document_id"] or "",
+                    "question",
+                    question["body"],
+                    "",
+                    "",
+                    "",
+                    question["answer_note"],
+                ],
+                record_id=question["id"],
+                question_id=question["id"],
+                status=question["status"],
+                created_at=question["created_at"],
+                updated_at=question["updated_at"],
+            )
+        )
+    for link in question_links_entries(data):
+        question = question_by_id.get(link["question_id"], {})
+        writer.writerow(
+            _row(
+                [
+                    "question_link",
+                    paper_no_by_id.get(question.get("document_id") or "", ""),
+                    question.get("document_id") or "",
+                    link["target_type"],
+                    "",
+                    "",
+                    "",
+                    link["target_id"] if link["target_type"] == "evidence" else "",
+                    "",
+                ],
+                record_id=link["id"],
+                question_id=link["question_id"],
+                conversation_id=link["target_id"] if link["target_type"] == "conversation" else "",
+                message_id=link["target_id"] if link["target_type"] == "message" else "",
+                target_type=link["target_type"],
+                target_id=link["target_id"],
+                created_at=link["created_at"],
+            )
+        )
+    for conversation in conversations_entries(data):
+        writer.writerow(
+            _row(
+                [
+                    "conversation",
+                    "",
+                    "",
+                    "conversation",
+                    conversation["title"],
+                    "",
+                    "",
+                    "",
+                    "",
+                ],
+                record_id=conversation["id"],
+                parent_id=conversation["parent_id"],
+                fork_from_message_id=conversation["fork_from_message_id"],
+                created_at=conversation["created_at"],
+                updated_at=conversation["updated_at"],
+            )
+        )
+    for message in messages_entries(data):
+        evidence_ids = [
+            link["evidence_id"] for link in message_links_by_message.get(message["id"], [])
+        ]
+        writer.writerow(
+            _row(
+                [
+                    "message",
+                    "",
+                    "",
+                    f"seq {message['seq']}",
+                    message_text(message["content"]),
+                    "",
+                    "",
+                    ";".join(evidence_ids),
+                    "",
+                ],
+                record_id=message["id"],
+                conversation_id=message["conversation_id"],
+                message_id=message["id"],
+                seq=message["seq"],
+                role=message["role"],
+                status=message["status"],
+                document_ids=";".join(message["used_document_ids"]),
+                created_at=message["created_at"],
+            )
+        )
+    for link in message_evidence_links_entries(data):
+        message = message_by_id.get(link["message_id"], {})
+        writer.writerow(
+            _row(
+                [
+                    "message_evidence_link",
+                    "",
+                    "",
+                    link["support_level"],
+                    "",
+                    page_of(link["evidence_id"]),
+                    (evidence_by_id.get(link["evidence_id"]) or {}).get("quote", ""),
+                    link["evidence_id"],
+                    link["citation_state"],
+                ],
+                record_id=link["id"],
+                conversation_id=message.get("conversation_id", ""),
+                message_id=link["message_id"],
+                target_type="evidence",
+                target_id=link["evidence_id"],
+            )
+        )
+    for annotation in annotation_entries(data):
+        writer.writerow(
+            _row(
+                [
+                    "annotation",
+                    annotation["paper_no"],
+                    annotation["document_id"],
+                    annotation["kind"],
+                    annotation["comment"],
+                    annotation["page_number"] if annotation["page_number"] is not None else "",
+                    annotation["quote"],
+                    annotation["evidence_id"] or "",
+                    document_title_by_id.get(annotation["document_id"], ""),
+                ],
+                record_id=annotation["id"],
+                created_at=annotation["created_at"],
+            )
         )
     for entry in evidence_entries(data):
         writer.writerow(
-            [
-                safe_cell("evidence"),
-                safe_cell(paper_no_by_id.get(entry["document_id"], "")),
-                safe_cell(entry["document_id"]),
-                "",
-                safe_cell(entry["quote"]),
-                safe_cell(str(entry["page_number"]) if entry["page_number"] is not None else ""),
-                safe_cell(entry["quote"]),
-                safe_cell(entry["id"]),
-                "",
-            ]
+            _row(
+                [
+                    "evidence",
+                    paper_no_by_id.get(entry["document_id"], ""),
+                    entry["document_id"] or "",
+                    "",
+                    entry["quote"],
+                    entry["page_number"] if entry["page_number"] is not None else "",
+                    entry["quote"],
+                    entry["id"],
+                    "",
+                ]
+            )
         )
     return buffer.getvalue()
-
-
-def _safe_card_paper(paper_no_by_id: dict[str, str], document_id: str | None) -> str:
-    return safe_cell(paper_no_by_id.get(document_id or "", ""))
 
 
 def markdown_payload(data: dict[str, Any]) -> str:
@@ -654,6 +975,113 @@ def markdown_payload(data: dict[str, Any]) -> str:
                 lines.extend(citation(link["id"], paper=True))
         lines.append("")
 
+    document_by_id = {document.id: document for document in data["documents"]}
+    question_links_by_question: dict[str, list[dict[str, Any]]] = {}
+    for link in question_links_entries(data):
+        question_links_by_question.setdefault(link["question_id"], []).append(link)
+    conversation_by_id = {conversation["id"]: conversation for conversation in conversations_entries(data)}
+    message_by_id = {message["id"]: message for message in messages_entries(data)}
+
+    def identifier(value: str) -> str:
+        # IDs are machine keys: render them in code spans so underscores stay
+        # literal and the value can be copied into a restore tool unchanged.
+        return f"`{value}`"
+
+    def paper_label(document_id: str | None) -> str:
+        document = document_by_id.get(document_id or "")
+        if document is None:
+            return f"{identifier(document_id)}（未包含）" if document_id else "未关联论文"
+        return f"{escape_markdown_text(document.paper_no)} {escape_markdown_text(document.title)}"
+
+    lines += ["## 我的疑问", ""]
+    for question in questions_entries(data):
+        lines.append(f"### {escape_markdown_text(question['body'])}")
+        metadata = [f"状态：{escape_markdown_text(question['status'])}", f"论文：{paper_label(question['document_id'])}"]
+        if question["created_at"]:
+            metadata.append(f"创建：{escape_markdown_text(question['created_at'])}")
+        lines.append("- " + "；".join(metadata))
+        if question["answer_note"]:
+            lines.append(f"- 答注：{escape_markdown_text(question['answer_note'])}")
+        for link in question_links_by_question.get(question["id"], []):
+            if link["target_type"] == "evidence":
+                lines.extend(citation(link["target_id"], indent="  ", paper=True))
+            elif link["target_type"] == "conversation":
+                conversation = conversation_by_id.get(link["target_id"])
+                title = conversation["title"] if conversation else link["target_id"]
+                lines.append(
+                    f"- 关联对话：{escape_markdown_text(title)}"
+                    f"（{identifier(link['target_id'])}）"
+                )
+            elif link["target_type"] == "message":
+                message = message_by_id.get(link["target_id"])
+                label = f"#{message['seq']}" if message else ""
+                lines.append(
+                    f"- 关联消息：{escape_markdown_text(label)}"
+                    f"（{identifier(link['target_id'])}）"
+                )
+        lines.append("")
+
+    lines += ["## 项目对话", ""]
+    messages_by_conversation: dict[str, list[dict[str, Any]]] = {}
+    for message in messages_entries(data):
+        messages_by_conversation.setdefault(message["conversation_id"], []).append(message)
+    message_links_by_message: dict[str, list[dict[str, Any]]] = {}
+    for link in message_evidence_links_entries(data):
+        message_links_by_message.setdefault(link["message_id"], []).append(link)
+    for conversation in conversations_entries(data):
+        lines.append(f"### {escape_markdown_text(conversation['title'] or conversation['id'])}")
+        metadata = [f"会话：{identifier(conversation['id'])}"]
+        if conversation["created_at"]:
+            metadata.append(f"创建：{escape_markdown_text(conversation['created_at'])}")
+        if conversation["parent_id"]:
+            parent = conversation_by_id.get(conversation["parent_id"])
+            parent_title = parent["title"] if parent else conversation["parent_id"]
+            metadata.append(
+                f"分支自：{escape_markdown_text(parent_title)}"
+                f"（{identifier(conversation['parent_id'])}）"
+            )
+        if conversation["fork_from_message_id"]:
+            fork = message_by_id.get(conversation["fork_from_message_id"])
+            fork_label = f"#{fork['seq']}" if fork else ""
+            metadata.append(
+                f"分支点消息：{escape_markdown_text(fork_label)}"
+                f"（{identifier(conversation['fork_from_message_id'])}）"
+            )
+        lines.append("- " + "；".join(metadata))
+        for message in messages_by_conversation.get(conversation["id"], []):
+            role = {"user": "用户", "assistant": "助手"}.get(message["role"], message["role"])
+            lines.append(
+                f"- **{escape_markdown_text(role)} #{message['seq']}**"
+                f"（{escape_markdown_text(message['status'])}；"
+                f"{escape_markdown_text(message['created_at'])}；"
+                f"消息 ID：{identifier(message['id'])}）："
+                f"{escape_markdown_text(message_text(message['content']))}"
+            )
+            if message["used_document_ids"]:
+                papers = "；".join(paper_label(document_id) for document_id in message["used_document_ids"])
+                lines.append(f"  - 使用论文：{papers}")
+            for link in message_links_by_message.get(message["id"], []):
+                lines.extend(citation(link["evidence_id"], indent="  ", paper=True))
+        lines.append("")
+
+    lines += ["## 正文批注", ""]
+    for annotation in annotation_entries(data):
+        page = f"第 {annotation['page_number']} 页" if annotation["page_number"] is not None else "页码未记录"
+        lines.append(
+            f"### {escape_markdown_text(annotation['paper_no'])} · "
+            f"{escape_markdown_text(annotation['title'])} · {escape_markdown_text(page)}"
+        )
+        metadata = [f"类型：{escape_markdown_text(annotation['kind'])}"]
+        if annotation["created_at"]:
+            metadata.append(f"创建：{escape_markdown_text(annotation['created_at'])}")
+        lines.append("- " + "；".join(metadata))
+        if annotation["quote"]:
+            lines.append(f"原文：{escape_markdown_text(annotation['quote'])}")
+        lines.append(f"批注：{escape_markdown_text(annotation['comment'])}")
+        if annotation["evidence_id"]:
+            lines.extend(citation(annotation["evidence_id"], paper=True))
+        lines.append("")
+
     lines += ["## 精读报告", ""]
     for report_entry in reports_entries(data):
         paper = escape_markdown_text(paper_no_by_id.get(report_entry["document_id"], ""))
@@ -678,7 +1106,9 @@ def markdown_payload(data: dict[str, Any]) -> str:
 __all__ = [
     "CSV_HEADER",
     "FORMULA_PREFIXES",
+    "annotation_entries",
     "cell_for",
+    "conversations_entries",
     "csv_payload",
     "difference_entries",
     "evidence_entries",
@@ -686,7 +1116,12 @@ __all__ = [
     "links_for_document",
     "markdown_payload",
     "materials_entries",
+    "message_evidence_links_entries",
+    "message_text",
+    "messages_entries",
     "notes_entries",
+    "question_links_entries",
+    "questions_entries",
     "reports_entries",
     "safe_cell",
     "summary_sentences",

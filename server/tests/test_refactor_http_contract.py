@@ -42,6 +42,7 @@ EXPECTED_ROUTES: set[tuple[str, str]] = {
     ("GET", "/projects/{project_id}"),
     ("GET", "/projects/{project_id}/annotations"),
     ("GET", "/projects/{project_id}/documents"),
+    ("GET", "/projects/{project_id}/export-counts"),
     ("GET", "/projects/{project_id}/materials/current"),
     ("GET", "/projects/{project_id}/notes"),
     ("GET", "/projects/{project_id}/questions"),

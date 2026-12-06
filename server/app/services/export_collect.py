@@ -18,6 +18,13 @@ reported as non-blocking omissions in the export checks. A permission or
 transient read failure raises ``INTERNAL_ERROR`` through the shared artifact
 reader instead of pretending the artifact is missing. The remaining content
 and links of active documents stay exportable.
+
+User-authored history travels with the project: questions and their links,
+project conversations with ``parent_id``/``fork_from_message_id`` and ordered
+messages, message evidence links, and body annotations on active documents.
+Evidence citations of archived papers are dropped per link with an omission;
+the owning question/message text is kept. Selection never reads settings,
+provider credentials or another project's rows.
 """
 
 from __future__ import annotations
@@ -30,8 +37,10 @@ from sqlalchemy.orm import Session
 
 from ..errors import CoScienceError
 from ..models import (
+    Annotation,
     Artifact,
     Claim,
+    Conversation,
     DifferenceGroup,
     DifferenceSide,
     Document,
@@ -39,10 +48,14 @@ from ..models import (
     EvidenceLink,
     Matrix,
     MatrixCell,
+    Message,
+    MessageEvidenceLink,
     Note,
     NoteLink,
     PaperCard,
     Project,
+    Question,
+    QuestionLink,
     Report,
 )
 from .materials_reports.artifacts import artifact_content
@@ -535,6 +548,118 @@ def collect_export_data(session: Session, project_id: str) -> dict[str, Any]:
             continue
         kept_note_links.append(link)
     note_links = kept_note_links
+
+    questions = list(
+        session.execute(
+            select(Question)
+            .where(Question.project_id == project_id)
+            .order_by(Question.created_at, Question.id)
+        ).scalars()
+    )
+    question_links: list[QuestionLink] = []
+    if questions:
+        candidate_links = list(
+            session.execute(
+                select(QuestionLink)
+                .where(QuestionLink.question_id.in_([question.id for question in questions]))
+                .order_by(QuestionLink.created_at, QuestionLink.id)
+            ).scalars()
+        )
+        for link in candidate_links:
+            if link.target_type == "evidence":
+                row = all_evidence.get(link.target_id)
+                if row is not None and row.document_id not in document_ids:
+                    # A question keeps its text and answer note; only the
+                    # citation of an archived paper's evidence is history.
+                    omissions.append(
+                        _omission(
+                            "question",
+                            "documents_archived",
+                            item="evidence_link",
+                            question_id=link.question_id,
+                            evidence_id=link.target_id,
+                            document_id=row.document_id,
+                        )
+                    )
+                    continue
+            question_links.append(link)
+
+    conversations = list(
+        session.execute(
+            select(Conversation)
+            .where(Conversation.project_id == project_id)
+            .order_by(Conversation.created_at, Conversation.id)
+        ).scalars()
+    )
+    messages: list[Message] = []
+    if conversations:
+        conversation_messages = list(
+            session.execute(
+                select(Message)
+                .where(Message.conversation_id.in_([conversation.id for conversation in conversations]))
+                .order_by(Message.conversation_id, Message.seq)
+            ).scalars()
+        )
+        for message in conversation_messages:
+            if message.project_id not in (None, project_id):
+                # A corrupted/legacy conversation must not drag another
+                # project's message text into this archive.
+                omissions.append(
+                    _omission(
+                        "message",
+                        "cross_project",
+                        message_id=message.id,
+                        conversation_id=message.conversation_id,
+                    )
+                )
+                continue
+            messages.append(message)
+    message_evidence_links: list[MessageEvidenceLink] = []
+    if messages:
+        candidate_message_links = list(
+            session.execute(
+                select(MessageEvidenceLink)
+                .where(MessageEvidenceLink.message_id.in_([message.id for message in messages]))
+                .order_by(MessageEvidenceLink.message_id, MessageEvidenceLink.id)
+            ).scalars()
+        )
+        for link in candidate_message_links:
+            row = all_evidence.get(link.evidence_id)
+            if row is not None and row.document_id not in document_ids:
+                omissions.append(
+                    _omission(
+                        "message",
+                        "documents_archived",
+                        item="evidence_link",
+                        message_id=link.message_id,
+                        evidence_id=link.evidence_id,
+                        document_id=row.document_id,
+                    )
+                )
+                continue
+            message_evidence_links.append(link)
+
+    annotations: list[Annotation] = []
+    all_annotations = list(
+        session.execute(
+            select(Annotation)
+            .where(Annotation.project_id == project_id)
+            .order_by(Annotation.document_id, Annotation.created_at, Annotation.id)
+        ).scalars()
+    )
+    for annotation in all_annotations:
+        if annotation.document_id not in document_ids:
+            omissions.append(
+                _omission(
+                    "annotation",
+                    "documents_archived",
+                    annotation_id=annotation.id,
+                    document_id=annotation.document_id,
+                )
+            )
+            continue
+        annotations.append(annotation)
+
     return {
         "project": project,
         "documents": documents,
@@ -552,5 +677,11 @@ def collect_export_data(session: Session, project_id: str) -> dict[str, Any]:
         "reports": reports,
         "notes": notes,
         "note_links": note_links,
+        "questions": questions,
+        "question_links": question_links,
+        "conversations": conversations,
+        "messages": messages,
+        "message_evidence_links": message_evidence_links,
+        "annotations": annotations,
         "omissions": omissions,
     }

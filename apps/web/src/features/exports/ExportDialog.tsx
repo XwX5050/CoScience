@@ -20,6 +20,10 @@ interface ExportOmission {
   document_ids?: string[];
   document_id?: string;
   note_id?: string;
+  question_id?: string;
+  conversation_id?: string;
+  message_id?: string;
+  annotation_id?: string;
   evidence_id?: string;
   evidence_ids?: string[];
   artifact_id?: string;
@@ -28,6 +32,23 @@ interface ExportOmission {
   item?: string;
   index?: number;
   status?: string;
+}
+
+interface ExportCounts {
+  documents?: number;
+  claims?: number;
+  evidence?: number;
+  matrix_cells?: number;
+  difference_groups?: number;
+  materials?: number;
+  reports?: number;
+  notes?: number;
+  questions?: number;
+  question_links?: number;
+  conversations?: number;
+  messages?: number;
+  message_evidence_links?: number;
+  annotations?: number;
 }
 
 interface ExportResponse {
@@ -46,6 +67,12 @@ interface ExportResponse {
     materials?: number;
     reports?: number;
     notes?: number;
+    questions?: number;
+    question_links?: number;
+    conversations?: number;
+    messages?: number;
+    message_evidence_links?: number;
+    annotations?: number;
   };
 }
 
@@ -67,6 +94,9 @@ const OMISSION_PRODUCT_LABELS: Record<string, string> = {
   material: "材料卡",
   report: "报告",
   note: "笔记",
+  question: "我的疑问",
+  message: "项目对话消息",
+  annotation: "正文批注",
 };
 
 const OMISSION_REASON_LABELS: Record<string, string> = {
@@ -75,6 +105,7 @@ const OMISSION_REASON_LABELS: Record<string, string> = {
   artifact_unavailable: "生成文件缺失或已损坏",
   artifact_missing: "生成文件不存在",
   documents_archived: "关联论文已归档",
+  cross_project: "属于其他项目",
   draft: "仍在生成中（草稿未完成）",
   partial: "内容不完整（部分完成）",
 };
@@ -84,6 +115,7 @@ const OMISSION_ITEM_LABELS: Record<string, string> = {
   summary: "汇总",
   challenge: "挑战",
   paragraph: "段落",
+  evidence_link: "证据关联",
 };
 
 function omissionReference(omission: ExportOmission): string {
@@ -93,6 +125,10 @@ function omissionReference(omission: ExportOmission): string {
   };
   for (const documentId of omission.document_ids ?? []) add(documentId);
   add(omission.note_id);
+  add(omission.question_id);
+  add(omission.conversation_id);
+  add(omission.message_id);
+  add(omission.annotation_id);
   add(omission.evidence_id);
   for (const evidenceId of omission.evidence_ids ?? []) add(evidenceId);
   add(omission.document_id);
@@ -128,6 +164,7 @@ export function ExportDialog({ projectId, open, onClose }: { projectId: string; 
   const [lastExport, setLastExport] = useState<ExportResponse | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [createError, setCreateError] = useState<string | null>(null);
+  const [counts, setCounts] = useState<ExportCounts | null>(null);
 
   useEffect(() => {
     setIssues([]);
@@ -136,6 +173,24 @@ export function ExportDialog({ projectId, open, onClose }: { projectId: string; 
     setDownloadError(null);
     setCreateError(null);
     setAllowUnverified(false);
+    setCounts(null);
+  }, [projectId, open]);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const result = await api.get<ExportCounts>(`/api/v1/projects/${projectId}/export-counts`);
+        if (!cancelled && result) setCounts(result);
+      } catch {
+        // Counts are an explanatory preview; a failure must never block export.
+        if (!cancelled) setCounts(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [projectId, open]);
 
   const busy = phase !== "idle";
@@ -311,8 +366,19 @@ export function ExportDialog({ projectId, open, onClose }: { projectId: string; 
             </button>
           ) : null}
         </div>
+        {counts ? (
+          <p className="tiny muted" data-testid="export-counts" style={{ margin: 0 }}>
+            将包含：文献 {counts.documents ?? 0} 篇 · 笔记 {counts.notes ?? 0} 条 · 疑问 {counts.questions ?? 0} 条 · 对话{" "}
+            {counts.conversations ?? 0} 个（消息 {counts.messages ?? 0} 条） · 正文批注 {counts.annotations ?? 0} 条 · 证据{" "}
+            {counts.evidence ?? 0} 条 · 矩阵单元格 {counts.matrix_cells ?? 0} 个 · 材料 {counts.materials ?? 0} 份 · 报告{" "}
+            {counts.reports ?? 0} 份
+          </p>
+        ) : null}
         <p className="tiny muted" style={{ margin: 0 }}>
-          导出仅读取本地已有结果（摘要、矩阵、材料、报告、笔记与证据），不调用模型、不重新解析 PDF，也不自动生成缺失的报告或材料。
+          导出仅读取本地已有结果（摘要、观点矩阵、研究材料、精读报告、研究笔记、我的疑问、项目对话与分支、正文批注及证据），不调用模型、不重新解析 PDF，也不自动生成缺失的报告或材料。
+        </p>
+        <p className="tiny muted" style={{ margin: 0 }}>
+          项目内疑问、会话分支（parent/fork）、消息顺序与消息—证据关联随导出保留；已归档论文关联的缺失会列在导出警告中。导出不包含模型/服务设置或密钥，也不代表项目已在其他工作区恢复。
         </p>
       </div>
     </Dialog>
