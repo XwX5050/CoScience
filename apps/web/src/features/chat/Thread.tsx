@@ -180,9 +180,35 @@ export function MessageBlocks({ message, onBranch }: { message: ChatMessage; onB
   );
 }
 
-export function Thread({ messages, onBranch }: { messages: ChatMessage[]; onBranch?: (messageId: string) => void }) {
+export interface ThreadPagination {
+  hasMore: boolean;
+  loading: boolean;
+  onLoadOlder: () => void;
+}
+
+export function Thread({
+  messages,
+  onBranch,
+  pagination,
+}: {
+  messages: ChatMessage[];
+  onBranch?: (messageId: string) => void;
+  pagination?: ThreadPagination;
+}) {
   return (
     <div className="stack" style={{ gap: 20 }} aria-live="polite" aria-label="对话记录">
+      {pagination && (pagination.hasMore || pagination.loading) ? (
+        <div className="row" style={{ justifyContent: "center" }}>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            disabled={pagination.loading}
+            onClick={pagination.onLoadOlder}
+          >
+            {pagination.loading ? "正在加载更早消息…" : "加载更早消息"}
+          </button>
+        </div>
+      ) : null}
       {messages.map((message) => (
         <MessageBlocks key={message.id} message={message} onBranch={onBranch} />
       ))}

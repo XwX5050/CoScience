@@ -86,7 +86,7 @@ describe("证据的消息与笔记反链", () => {
     expect(screen.getByText(/1 条卡片\/矩阵引用/)).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "打开会话" }));
     await waitFor(() => expect(localStorage.getItem("coscience.conversationId")).toBe("cnv_original"));
-    expect(apiMock.get).toHaveBeenCalledWith("/api/v1/conversations/cnv_original/messages?limit=200");
+    expect(apiMock.get).toHaveBeenCalledWith("/api/v1/conversations/cnv_original/messages?limit=50");
     expect(apiMock.post).not.toHaveBeenCalled();
     const noteLink = screen.getByRole("link", { name: "证据笔记" });
     expect(noteLink).toHaveAttribute("href", "/p/prj_test/evidence?note=note_1");

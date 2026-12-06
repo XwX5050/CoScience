@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 from dataclasses import dataclass, field
+from typing import Any
 
 from ..errors import CoScienceError
 from ..llm.gateway import ModelGateway
@@ -20,6 +21,9 @@ class RewriteResult:
     raw_keywords: list[str] = field(default_factory=list)
 
 
+MAX_CONTEXT_CHARS = 8000
+
+
 async def rewrite_question(
     gateway: ModelGateway,
     *,
@@ -27,16 +31,23 @@ async def rewrite_question(
     project_id: str,
     research_direction: str,
     documents: list[dict[str, str]],
+    history: str = "",
     run_id: str | None = None,
     deadline_at: dt.datetime | None = None,
     cancel_event: asyncio.Event | None = None,
 ) -> RewriteResult:
     local = expand_local(question)
-    payload = {
+    payload: dict[str, Any] = {
         "question": question,
         "research_direction": research_direction,
         "documents": documents[:12],
     }
+    # An earlier convention ("call feedback scaffolding") often only appears in
+    # the bounded history, never in the latest question.  The history is
+    # already bounded by the caller; slice again so no caller can grow the
+    # rewrite prompt without limit.
+    if history:
+        payload["conversation_summary"] = history[:MAX_CONTEXT_CHARS]
     try:
         data = await gateway.complete_json(
             stage="query_rewrite",

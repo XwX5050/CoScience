@@ -127,26 +127,245 @@ def next_seq(session: Session, conversation_id: str) -> int:
     return current + 1
 
 
-def list_messages(session: Session, conversation_id: str, limit: int = 100) -> list[dict[str, Any]]:
-    rows = list(
+# Conversation context is bounded three ways: per message, per whole summary and
+# by the number of recent complete turns.  The first user message is kept
+# separately because it often defines a term the rest of the conversation
+# relies on, and it would otherwise fall outside any recent window.
+HISTORY_FIRST_USER_MAX_CHARS = 1200
+HISTORY_MESSAGE_MAX_CHARS = 1000
+HISTORY_TOTAL_MAX_CHARS = 8000
+HISTORY_RECENT_TURNS = 12
+HISTORY_SCAN_MESSAGES = 80
+
+# The HTTP route also caps `limit`; keep the service bounded when called
+# directly so no caller can turn a page request into "return everything".
+MESSAGE_PAGE_MAX_LIMIT = 300
+
+
+def _serialize_message(message: Message) -> dict[str, Any]:
+    return {
+        "id": message.id,
+        "seq": message.seq,
+        "role": message.role,
+        "status": message.status,
+        "content": message.content_json,
+        "used_document_ids": message.used_document_ids_json,
+        "run_id": message.run_id,
+        "created_at": isoformat_utc(message.created_at),
+    }
+
+
+def _message_window(
+    session: Session, conversation_id: str, limit: int, before_seq: int | None = None
+) -> list[Message]:
+    if limit <= 0:
+        return []
+    limit = min(limit, MESSAGE_PAGE_MAX_LIMIT)
+    stmt = select(Message).where(Message.conversation_id == conversation_id)
+    if before_seq is not None:
+        stmt = stmt.where(Message.seq < before_seq)
+    rows = list(session.execute(stmt.order_by(Message.seq.desc()).limit(limit)).scalars().all())
+    rows.reverse()
+    return rows
+
+
+def list_messages(
+    session: Session, conversation_id: str, limit: int = 100, before_seq: int | None = None
+) -> list[dict[str, Any]]:
+    """Return one ascending window of messages, newest first by default.
+
+    ``before_seq`` (exclusive) pages backwards without changing the legacy
+    ``list_messages(limit=...)`` contract.  Callers that need to know whether
+    older rows exist use :func:`list_message_page`.
+    """
+    return [_serialize_message(message) for message in _message_window(session, conversation_id, limit, before_seq)]
+
+
+def list_message_page(
+    session: Session,
+    conversation_id: str,
+    limit: int = 100,
+    before_seq: int | None = None,
+) -> dict[str, Any]:
+    """Return a bounded page plus an explicit older-messages cursor.
+
+    Each page stays ascending.  ``before_seq`` is exclusive, so consecutive
+    pages never overlap; ``has_more``/``next_before_seq`` are the only way to
+    learn whether seq 1 is reachable.  There is no "return everything" mode.
+    """
+    if limit <= 0:
+        return {"items": [], "has_more": False, "next_before_seq": None}
+    rows = _message_window(session, conversation_id, limit, before_seq)
+    if not rows:
+        return {"items": [], "has_more": False, "next_before_seq": None}
+    oldest_seq = rows[0].seq
+    has_more = (
         session.execute(
-            select(Message).where(Message.conversation_id == conversation_id).order_by(Message.seq.desc()).limit(limit)
+            select(Message.id)
+            .where(Message.conversation_id == conversation_id, Message.seq < oldest_seq)
+            .limit(1)
+        ).first()
+        is not None
+    )
+    return {
+        "items": [_serialize_message(message) for message in rows],
+        "has_more": has_more,
+        "next_before_seq": oldest_seq if has_more else None,
+    }
+
+
+def _history_text(message: Message) -> str:
+    content = message.content_json
+    if not isinstance(content, dict):
+        content = {}
+    text = content.get("text")
+    if not isinstance(text, str) or not text.strip():
+        text = "\n".join(
+            str(block.get("text", ""))
+            for block in content.get("blocks") or []
+            if isinstance(block, dict) and block.get("type") == "text" and block.get("text")
+        )
+    return str(text or "").strip()
+
+
+def _clip_history_text(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit].rstrip()}…"
+
+
+def _complete_turns(messages: list[Message]) -> list[tuple[Message, Message]]:
+    """Pair a user message with a finished assistant reply.
+
+    A streaming, failed or cancelled placeholder is not a turn: gluing it into
+    the context would teach the model an unfinished exchange that never
+    happened.
+    """
+    turns: list[tuple[Message, Message]] = []
+    pending_user: Message | None = None
+    for message in messages:
+        if message.role == "user":
+            pending_user = message
+            continue
+        if message.role != "assistant":
+            continue
+        if pending_user is not None and message.status == "complete":
+            turns.append((pending_user, message))
+        pending_user = None
+    return turns
+
+
+def build_conversation_context(
+    session: Session,
+    conversation_id: str,
+    *,
+    current_message_id: str | None = None,
+    current_run_id: str | None = None,
+) -> str:
+    """Build a bounded context: first user convention + recent complete turns.
+
+    The current turn is excluded by cutting at the running assistant message's
+    seq, so neither the just-typed question nor the streaming placeholder is
+    allowed to crowd out older history.  No model-generated rolling summary is
+    used; the first convention (and its complete answer when available) has a
+    reserved budget, then recent complete turns fill what remains.  The oldest
+    convention is always kept and never duplicated.
+    """
+    current = session.get(Message, current_message_id) if current_message_id else None
+    if current is None and current_run_id:
+        current = session.execute(
+            select(Message).where(
+                Message.conversation_id == conversation_id,
+                Message.run_id == current_run_id,
+                Message.role == "assistant",
+            )
+        ).scalars().first()
+    cutoff = current.seq if current is not None else None
+    if current is not None and current.role == "assistant":
+        # The just-typed user message immediately precedes its placeholder and
+        # belongs to the current turn, not to history.
+        current_user = session.execute(
+            select(Message)
+            .where(
+                Message.conversation_id == conversation_id,
+                Message.role == "user",
+                Message.seq < current.seq,
+            )
+            .order_by(Message.seq.desc())
+            .limit(1)
+        ).scalars().first()
+        if current_user is not None:
+            cutoff = current_user.seq
+
+    recent_stmt = select(Message).where(Message.conversation_id == conversation_id)
+    first_stmt = select(Message).where(Message.conversation_id == conversation_id, Message.role == "user")
+    if cutoff is not None:
+        recent_stmt = recent_stmt.where(Message.seq < cutoff)
+        first_stmt = first_stmt.where(Message.seq < cutoff)
+    recent = list(
+        session.execute(
+            recent_stmt.order_by(Message.seq.desc()).limit(HISTORY_SCAN_MESSAGES)
         ).scalars().all()
     )
-    rows.reverse()
-    return [
-        {
-            "id": m.id,
-            "seq": m.seq,
-            "role": m.role,
-            "status": m.status,
-            "content": m.content_json,
-            "used_document_ids": m.used_document_ids_json,
-            "run_id": m.run_id,
-            "created_at": isoformat_utc(m.created_at),
-        }
-        for m in rows
-    ]
+    recent.reverse()
+    first_user = session.execute(first_stmt.order_by(Message.seq.asc()).limit(1)).scalars().first()
+
+    recent_turns = _complete_turns(recent)[-HISTORY_RECENT_TURNS:]
+    first_turn_assistant = None
+    if first_user is not None:
+        first_turn_assistant = next(
+            (assistant for user, assistant in recent_turns if user.id == first_user.id),
+            None,
+        )
+
+    first_block = ""
+    skip_first_turn = False
+    if first_user is not None:
+        first_text = _clip_history_text(_history_text(first_user), HISTORY_FIRST_USER_MAX_CHARS)
+        if first_text:
+            first_lines = ["首轮约定（最早的用户消息）：", f"用户：{first_text}"]
+            if first_turn_assistant is not None:
+                # The first turn is inside the candidate window: carry its
+                # answer here and exclude the turn from the recent fill below,
+                # so the user convention occupies a reserved budget and is
+                # never duplicated.
+                skip_first_turn = True
+                assistant_text = _clip_history_text(
+                    _history_text(first_turn_assistant), HISTORY_MESSAGE_MAX_CHARS
+                )
+                if assistant_text:
+                    first_lines.append(f"助手：{assistant_text}")
+            first_block = "\n".join(first_lines)
+
+    remaining = HISTORY_TOTAL_MAX_CHARS - len(first_block)
+    if first_block:
+        remaining -= 2  # section separator
+    recent_header = "最近完整轮次：\n"
+    remaining -= len(recent_header)
+    recent_blocks: list[str] = []
+    for user, assistant in reversed(recent_turns):
+        if skip_first_turn and first_user is not None and user.id == first_user.id:
+            continue
+        user_text = _clip_history_text(_history_text(user), HISTORY_MESSAGE_MAX_CHARS)
+        assistant_text = _clip_history_text(_history_text(assistant), HISTORY_MESSAGE_MAX_CHARS)
+        if not user_text or not assistant_text:
+            continue
+        block = f"用户：{user_text}\n助手：{assistant_text}"
+        cost = len(block) + (2 if recent_blocks else 0)
+        if cost > remaining:
+            break
+        recent_blocks.append(block)
+        remaining -= cost
+
+    if not first_block and not recent_blocks:
+        return ""
+    parts: list[str] = []
+    if first_block:
+        parts.append(first_block)
+    if recent_blocks:
+        parts.append(recent_header + "\n\n".join(reversed(recent_blocks)))
+    summary = "\n\n".join(parts)
+    return summary[:HISTORY_TOTAL_MAX_CHARS]
 
 
 def _validate_scope_ids(scope: dict[str, Any]) -> None:
@@ -307,6 +526,9 @@ async def _run_turn(db: Database, gateway: ModelGateway, settings: Settings, tur
         if assistant is None:
             raise CoScienceError("NOT_FOUND", message="消息不存在。")
         assistant_id = assistant.id
+        history_context = build_conversation_context(
+            session, conversation_id, current_message_id=assistant_id
+        )
 
     fault = (scope or {}).get("fault")
     if kind == "question" and is_smalltalk_question(question, scope):
@@ -315,10 +537,10 @@ async def _run_turn(db: Database, gateway: ModelGateway, settings: Settings, tur
             gateway,
             turn_id=turn_id,
             assistant_id=assistant_id,
-            conversation_id=conversation_id,
             project_id=project_id,
             run_id=turn.run_id,
             question=question,
+            history_context=history_context,
             project_has_documents=project_has_documents,
             research_direction=research_direction,
             fault=fault,
@@ -336,6 +558,7 @@ async def _run_turn(db: Database, gateway: ModelGateway, settings: Settings, tur
                 project_id=project_id,
                 research_direction=research_direction,
                 documents=document_meta,
+                history=history_context,
                 run_id=turn.run_id,
                 cancel_event=cancel_event,
             )
@@ -430,16 +653,10 @@ async def _run_turn(db: Database, gateway: ModelGateway, settings: Settings, tur
             }
         )
 
-    with db.session() as session:
-        history = list_messages(session, conversation_id, limit=12)
-    conversation_summary = "\n".join(
-        m["content"].get("text", "")[:200] for m in history[-6:] if m["role"] in ("user", "assistant")
-    )[:1200]
-
     stage = "understanding" if kind == "understanding" else "chat"
     payload = {
         "question": question,
-        "conversation_summary": conversation_summary,
+        "conversation_summary": history_context,
         "evidence": evidence_payload,
     }
     if kind == "understanding":
@@ -760,10 +977,10 @@ async def _run_smalltalk_turn(
     *,
     turn_id: str,
     assistant_id: str,
-    conversation_id: str,
     project_id: str | None,
     run_id: str,
     question: str,
+    history_context: str,
     project_has_documents: bool,
     research_direction: str,
     fault: str | None,
@@ -775,15 +992,7 @@ async def _run_smalltalk_turn(
     casual reply must never invent a paper reference; the content carries empty
     citation lists so the UI cannot render evidence chips for it.
     """
-    with db.session() as session:
-        history = list_messages(session, conversation_id, limit=12)
-    prior = [item for item in history if not (item["role"] == "assistant" and item["run_id"] == run_id)]
-    if prior and prior[-1]["role"] == "user" and prior[-1]["content"].get("text") == question:
-        prior = prior[:-1]
-    conversation_summary = "\n".join(
-        item["content"].get("text", "")[:200] for item in prior[-6:] if item["role"] in ("user", "assistant")
-    )[:1200]
-    payload: dict[str, Any] = {"question": question, "conversation_summary": conversation_summary}
+    payload: dict[str, Any] = {"question": question, "conversation_summary": history_context}
     if project_id:
         payload["project"] = {
             "has_documents": project_has_documents,

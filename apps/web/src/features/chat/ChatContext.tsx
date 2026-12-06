@@ -18,22 +18,62 @@ interface AskOptions {
   questionId?: string;
 }
 
+interface MessagePage {
+  items: ChatMessage[];
+  has_more: boolean;
+  next_before_seq: number | null;
+}
+
+interface LoadedMessages {
+  conversationId: string | null;
+  /** Monotonic token for one explicit open; stale responses carry an older value. */
+  generation: number;
+  messages: ChatMessage[];
+  hasMore: boolean;
+  /** Whether the newest page has ever been merged for this conversation. */
+  initialized: boolean;
+}
+
 interface ChatContextValue {
   conversationId: string | null;
   messages: ChatMessage[];
   running: boolean;
   ready: boolean;
   error: string | null;
+  /** Older messages remain reachable before the newest page. */
+  hasMoreHistory: boolean;
+  loadingOlder: boolean;
   ask: (question: string, options?: AskOptions) => Promise<void>;
   stop: () => Promise<void>;
   newTask: () => Promise<void>;
   branch: (fromMessageId: string) => Promise<void>;
   /** Reopen an existing conversation by id (used by question follow-ups and evidence backlinks). */
   open: (conversationId: string) => Promise<void>;
+  /** Fetch the page before the oldest loaded message without dropping loaded pages. */
+  loadOlder: () => Promise<boolean>;
   refresh: () => void;
 }
 
 const ChatContext = createContext<ChatContextValue | null>(null);
+
+const MESSAGE_PAGE_SIZE = 50;
+
+/** Merge pages by message id, newest input winning, and restore seq order. */
+function mergeMessages(...pages: ChatMessage[][]): ChatMessage[] {
+  const byId = new Map<string, ChatMessage>();
+  for (const message of pages.flat()) byId.set(message.id, message);
+  return [...byId.values()].sort((left, right) => left.seq - right.seq || left.id.localeCompare(right.id));
+}
+
+function emptyMessages(conversationId: string | null, generation = 0): LoadedMessages {
+  return {
+    conversationId,
+    generation,
+    messages: [],
+    hasMore: Boolean(conversationId),
+    initialized: false,
+  };
+}
 
 export function ChatProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
@@ -44,6 +84,38 @@ export function ChatProvider({ children }: { children: ReactNode }) {
   const newTaskPending = useRef(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Every explicit open (including reopening the same conversation) starts a
+  // new generation. The generation is part of the message query key, so a
+  // latest-page refetch from before the open cannot land in the new window.
+  const generationRef = useRef(0);
+  const [generation, setGeneration] = useState(0);
+  const conversationIdRef = useRef(conversationId);
+  const loadedRef = useRef<LoadedMessages>(emptyMessages(null));
+  const [loaded, setLoaded] = useState<LoadedMessages>(loadedRef.current);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+
+  const commitLoaded = useCallback((next: LoadedMessages) => {
+    loadedRef.current = next;
+    setLoaded(next);
+  }, []);
+
+  const activateConversation = useCallback((targetConversationId: string | null) => {
+    conversationIdRef.current = targetConversationId;
+    setConversationId(targetConversationId);
+  }, []);
+
+  const beginOpen = useCallback(
+    (targetConversationId: string | null) => {
+      const nextGeneration = generationRef.current + 1;
+      generationRef.current = nextGeneration;
+      setGeneration(nextGeneration);
+      setLoadingOlder(false);
+      commitLoaded(emptyMessages(targetConversationId, nextGeneration));
+      return nextGeneration;
+    },
+    [commitLoaded],
+  );
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -53,13 +125,13 @@ export function ChatProvider({ children }: { children: ReactNode }) {
         const stored = localStorage.getItem("coscience.conversationId");
         const selected = conversations.items.find((item) => item.id === stored) ?? conversations.items[0];
         if (selected) {
-          setConversationId(selected.id);
+          activateConversation(selected.id);
           setConversationProject(selected.project_id);
           localStorage.setItem("coscience.conversationId", selected.id);
         } else {
           const created = await api.post<Conversation>("/api/v1/conversations", { title: "新任务" });
           if (cancelled) return;
-          setConversationId(created.id);
+          activateConversation(created.id);
           setConversationProject(created.project_id);
           localStorage.setItem("coscience.conversationId", created.id);
         }
@@ -71,20 +143,51 @@ export function ChatProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [activateConversation]);
 
   const messagesQuery = useQuery({
-    queryKey: ["messages", conversationId],
-    queryFn: () => api.get<{ items: ChatMessage[] }>(`/api/v1/conversations/${conversationId}/messages?limit=200`),
+    queryKey: ["messages", conversationId, generation],
+    queryFn: () =>
+      api.get<MessagePage>(`/api/v1/conversations/${conversationId}/messages?limit=${MESSAGE_PAGE_SIZE}`),
     enabled: Boolean(conversationId),
     refetchInterval: (query) => {
-      const data = query.state.data as { items: ChatMessage[] } | undefined;
+      const data = query.state.data as MessagePage | undefined;
       const streaming = data?.items.some((m) => m.status === "streaming");
       return streaming ? 700 : false;
     },
   });
 
-  const messages = messagesQuery.data?.items ?? [];
+  // Merge each newest-page snapshot into whatever older pages are already
+  // loaded. Polling must never replace (or clear) the loaded history. The
+  // generation check also drops an effect for a window that an open replaced
+  // after this render committed.
+  useEffect(() => {
+    const page = messagesQuery.data;
+    if (!page || !conversationId) return;
+    if (generationRef.current !== generation || conversationIdRef.current !== conversationId) return;
+    const current = loadedRef.current;
+    if (
+      current.conversationId !== conversationId ||
+      current.generation !== generation ||
+      !current.initialized
+    ) {
+      commitLoaded({
+        conversationId,
+        generation,
+        messages: mergeMessages(page.items),
+        hasMore: page.has_more,
+        initialized: true,
+      });
+      return;
+    }
+    commitLoaded({
+      ...current,
+      messages: mergeMessages(current.messages, page.items),
+    });
+  }, [commitLoaded, conversationId, generation, messagesQuery.data]);
+
+  const windowIsCurrent = loaded.conversationId === conversationId && loaded.generation === generation;
+  const messages = windowIsCurrent ? loaded.messages : [];
   const running = useMemo(() => Boolean(activeTurn), [activeTurn]);
 
   // After a reload, recover the server-side running turn so it can be stopped.
@@ -119,7 +222,8 @@ export function ChatProvider({ children }: { children: ReactNode }) {
           : { global: true, project_id: requestedProject });
         newTaskPending.current = false;
         targetConversation = conversation.id;
-        setConversationId(conversation.id);
+        beginOpen(conversation.id);
+        activateConversation(conversation.id);
         setConversationProject(conversation.project_id);
         localStorage.setItem("coscience.conversationId", conversation.id);
       }
@@ -134,7 +238,7 @@ export function ChatProvider({ children }: { children: ReactNode }) {
       await queryClient.invalidateQueries({ queryKey: ["messages", targetConversation] });
       await queryClient.invalidateQueries({ queryKey: ["conversations"] });
     },
-    [conversationId, conversationProject, queryClient],
+    [activateConversation, beginOpen, conversationId, conversationProject, queryClient],
   );
 
   const open = useCallback(
@@ -142,28 +246,40 @@ export function ChatProvider({ children }: { children: ReactNode }) {
       setError(null);
       setReady(false);
       newTaskPending.current = false;
+      // A same-id reopen must still invalidate any in-flight older page and
+      // force the newest window to be rendered again, so the generation is
+      // bumped before anything can await.
+      const openGeneration = beginOpen(targetConversationId);
+      activateConversation(targetConversationId);
+      setActiveTurn(null);
+      localStorage.setItem("coscience.conversationId", targetConversationId);
+      const isCurrentOpen = () =>
+        generationRef.current === openGeneration &&
+        conversationIdRef.current === targetConversationId;
       // resolve the conversation's project when possible; a missing detail
       // endpoint never blocks reopening (messages load through the query and
       // surface their own error state if the conversation is gone).
       try {
         const detail = await api.get<Conversation>(`/api/v1/conversations/${targetConversationId}`);
+        if (!isCurrentOpen()) return;
         setConversationProject(detail.project_id ?? null);
       } catch {
+        if (!isCurrentOpen()) return;
         try {
           const listed = await api.get<{ items: Conversation[] }>("/api/v1/conversations");
+          if (!isCurrentOpen()) return;
           const match = listed.items.find((item) => item.id === targetConversationId);
           if (match) setConversationProject(match.project_id ?? null);
         } catch {
           /* keep the current project binding */
         }
       }
-      setConversationId(targetConversationId);
-      setActiveTurn(null);
-      localStorage.setItem("coscience.conversationId", targetConversationId);
+      if (!isCurrentOpen()) return;
       await queryClient.invalidateQueries({ queryKey: ["messages", targetConversationId] });
+      if (!isCurrentOpen()) return;
       setReady(true);
     },
-    [queryClient],
+    [activateConversation, beginOpen, queryClient],
   );
 
   const stop = useCallback(async () => {
@@ -181,25 +297,79 @@ export function ChatProvider({ children }: { children: ReactNode }) {
         fork_from_message_id: fromMessageId,
         title: "分支会话",
       });
-      setConversationId(created.id);
+      beginOpen(created.id);
+      activateConversation(created.id);
       setConversationProject(created.project_id);
       localStorage.setItem("coscience.conversationId", created.id);
       setActiveTurn(null);
       await queryClient.invalidateQueries({ queryKey: ["messages", created.id] });
     },
-    [conversationId, queryClient],
+    [activateConversation, beginOpen, conversationId, queryClient],
   );
 
   const newTask = useCallback(async () => {
     setReady(false);
     const created = await api.post<Conversation>("/api/v1/conversations", { title: "新任务" });
-    setConversationId(created.id);
+    beginOpen(created.id);
+    activateConversation(created.id);
     setConversationProject(created.project_id ?? null);
     localStorage.setItem("coscience.conversationId", created.id);
     setActiveTurn(null);
     newTaskPending.current = true;
     setReady(true);
-  }, []);
+  }, [activateConversation, beginOpen]);
+
+  const loadOlder = useCallback(async () => {
+    const conversationAtStart = conversationId;
+    const generationAtStart = generation;
+    const current = loadedRef.current;
+    if (
+      !conversationAtStart ||
+      loadingOlder ||
+      !current.hasMore ||
+      !current.initialized ||
+      current.conversationId !== conversationAtStart ||
+      current.generation !== generationAtStart ||
+      generationRef.current !== generationAtStart ||
+      conversationIdRef.current !== conversationAtStart
+    ) {
+      return false;
+    }
+    const oldestSeq = current.messages[0]?.seq;
+    if (oldestSeq === undefined) return false;
+    setError(null);
+    setLoadingOlder(true);
+    try {
+      const page = await api.get<MessagePage>(
+        `/api/v1/conversations/${conversationAtStart}/messages?limit=${MESSAGE_PAGE_SIZE}&before_seq=${oldestSeq}`,
+      );
+      const latest = loadedRef.current;
+      if (
+        generationRef.current !== generationAtStart ||
+        conversationIdRef.current !== conversationAtStart ||
+        latest.conversationId !== conversationAtStart ||
+        latest.generation !== generationAtStart
+      ) {
+        return false;
+      }
+      commitLoaded({
+        ...latest,
+        messages: mergeMessages(page.items, latest.messages),
+        hasMore: page.has_more,
+        initialized: true,
+      });
+      return true;
+    } catch (cause) {
+      if (generationRef.current === generationAtStart && conversationIdRef.current === conversationAtStart) {
+        setError(cause instanceof Error ? cause.message : "无法加载更早消息");
+      }
+      return false;
+    } finally {
+      if (generationRef.current === generationAtStart && conversationIdRef.current === conversationAtStart) {
+        setLoadingOlder(false);
+      }
+    }
+  }, [commitLoaded, conversationId, generation, loadingOlder]);
 
   useEffect(() => {
     if (isActiveTurnFinished(messages, activeTurn)) setActiveTurn(null);
@@ -211,11 +381,14 @@ export function ChatProvider({ children }: { children: ReactNode }) {
     running,
     ready: ready && Boolean(conversationId),
     error: error ?? (messagesQuery.error instanceof Error ? messagesQuery.error.message : null),
+    hasMoreHistory: windowIsCurrent ? loaded.hasMore : false,
+    loadingOlder,
     ask,
     stop,
     newTask,
     branch,
     open,
+    loadOlder,
     refresh: () => {
       void queryClient.invalidateQueries({ queryKey: ["messages", conversationId] });
     },

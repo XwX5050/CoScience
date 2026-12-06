@@ -5,6 +5,7 @@ import { useUiStore } from "../../stores/ui";
 import { useHealthStore } from "../../stores/health";
 import { useChat } from "./ChatContext";
 import { Thread } from "./Thread";
+import { useThreadScrollAnchor } from "./useThreadScrollAnchor";
 
 export function AgentDrawer({ projectId }: { projectId: string }) {
   const open = useUiStore((state) => state.drawerOpen);
@@ -15,6 +16,7 @@ export function AgentDrawer({ projectId }: { projectId: string }) {
   const navigate = useNavigate();
   const degraded = useHealthStore((state) => state.degraded);
   const pushToast = useUiStore((state) => state.pushToast);
+  const threadAnchor = useThreadScrollAnchor<HTMLDivElement>(chat.messages);
 
   if (!open) return null;
 
@@ -38,9 +40,22 @@ export function AgentDrawer({ projectId }: { projectId: string }) {
           </button>
         </div>
       </div>
-      <div className="drawer-body aui-scroll-fade">
+      <div className="drawer-body aui-scroll-fade" ref={threadAnchor.scrollRef}>
         {chat.messages.length ? (
-          <Thread messages={chat.messages} onBranch={(messageId) => void chat.branch(messageId)} />
+          <Thread
+            messages={chat.messages}
+            onBranch={(messageId) => void chat.branch(messageId)}
+            pagination={{
+              hasMore: chat.hasMoreHistory,
+              loading: chat.loadingOlder,
+              onLoadOlder: () => {
+                threadAnchor.begin();
+                void chat.loadOlder().then((applied) => {
+                  if (!applied) threadAnchor.cancel();
+                });
+              },
+            }}
+          />
         ) : (
           <div className="empty-state" style={{ marginTop: 16 }}>
             对话与首页共用同一会话与消息序列，可直接针对当前项目文献提问。
