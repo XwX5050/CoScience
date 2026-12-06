@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { api } from "../../api/client";
+import { AiMatrixMark, Icon } from "../../components/Icon";
 
 interface TaskRow {
   id: string;
@@ -15,8 +16,6 @@ export function TaskStatusBar({ projectId }: { projectId: string }) {
   const tasks = useQuery({
     queryKey: ["tasks", projectId],
     queryFn: () => api.get<{ items: TaskRow[] }>(`/api/v1/tasks?project_id=${projectId}`),
-    // No polling: SSE task.* events invalidate this query. The initial fetch and
-    // reconnect reconciliation provide the snapshot.
     staleTime: 5_000,
   });
   const active = tasks.data?.items.find((task) => ["pending", "running"].includes(task.state));
@@ -35,17 +34,22 @@ export function TaskStatusBar({ projectId }: { projectId: string }) {
           : task.state;
 
   return (
-    <div className="card-quiet" style={{ padding: "8px 12px" }} role="status" aria-live="polite">
+    <div className="card-quiet" style={{ padding: "9px 14px" }} role="status" aria-live="polite">
       <div className="row-between small">
-        <span>
-          {label}
-          {task.error_code ? <span className="badge badge-danger" style={{ marginLeft: 8 }}>{task.error_code}</span> : null}
+        <span className="row" style={{ gap: 8 }}>
+          {task.state === "running" ? (
+            <AiMatrixMark size={15} thinking />
+          ) : (
+            <Icon name={task.state === "failed" ? "alert" : "clock"} size={14} />
+          )}
+          <span className={task.state === "running" ? "ai-shimmer" : undefined}>{label}</span>
+          {task.error_code ? <span className="badge badge-danger">{task.error_code}</span> : null}
         </span>
         <Link to={`/p/${projectId}/tasks`} className="small">
           任务中心
         </Link>
       </div>
-      <div className="progress" style={{ marginTop: 6 }} aria-hidden="true">
+      <div className="progress" style={{ marginTop: 7 }} aria-hidden="true">
         <span style={{ width: `${Math.max(percent, task.state === "running" ? 6 : 100)}%` }} />
       </div>
     </div>

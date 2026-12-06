@@ -5,6 +5,7 @@ import type { PDFDocumentProxy, RenderTask } from "pdfjs-dist";
 import { api, ApiError } from "../../api/client";
 import { apiUrl, authHeaders } from "../../api/runtime";
 import type { Annotation, DocumentDetail, PagePayload } from "../../api/types";
+import { Icon } from "../../components/Icon";
 import { useChat } from "../chat/ChatContext";
 import { useUiStore } from "../../stores/ui";
 import { buildPdfDocumentOptions, describePdfLoadError } from "./pdfDocument";
@@ -439,11 +440,12 @@ export function PdfPage() {
 
   const askAboutSelection = async (mode: "explain" | "followup" | "compare") => {
     if (!selection) return;
-    const question = mode === "explain"
-      ? `请解释这段原文：${selection.text}`
-      : mode === "compare"
-        ? `这段原文与其他论文的观点是否一致？请比较：${selection.text}`
-        : `基于这段原文，请回答：${selection.text}`;
+    const question =
+      mode === "explain"
+        ? `请解释这段原文：${selection.text}`
+        : mode === "compare"
+          ? `这段原文与其他论文的观点是否一致？请比较：${selection.text}`
+          : `基于这段原文，请回答：${selection.text}`;
     setDrawerOpen(true);
     await chat.ask(question, { projectId, scope: { evidence_ids: selection.evidenceIds, query: selection.text.slice(0, 40) } });
   };
@@ -454,42 +456,106 @@ export function PdfPage() {
         <header className="reader-toolbar">
           <div className="reader-paper-control">
             <label htmlFor="reader-paper-select">当前文章</label>
-            <select id="reader-paper-select" aria-label="切换当前阅读文章" value={paperId} onChange={(event) => navigate(`/p/${projectId}/pdf/${event.target.value}`)}>
-              {project.documents.map((item, index) => <option key={item.id} value={item.id}>{item.paper_no ?? `P${index + 1}`} · {item.title}</option>)}
+            <select
+              id="reader-paper-select"
+              className="select select-sm"
+              aria-label="切换当前阅读文章"
+              value={paperId}
+              onChange={(event) => navigate(`/p/${projectId}/pdf/${event.target.value}`)}
+            >
+              {project.documents.map((item, index) => (
+                <option key={item.id} value={item.id}>
+                  {item.paper_no ?? `P${index + 1}`} · {item.title}
+                </option>
+              ))}
             </select>
-            <button type="button" className="btn btn-ghost btn-sm" aria-label="阅读上一篇" disabled={currentPaperIndex === 0} onClick={() => openPaper(currentPaperIndex - 1)}>←</button>
-            <button type="button" className="btn btn-ghost btn-sm" aria-label="阅读下一篇" disabled={currentPaperIndex >= project.documents.length - 1} onClick={() => openPaper(currentPaperIndex + 1)}>→</button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon"
+              aria-label="阅读上一篇"
+              disabled={currentPaperIndex === 0}
+              onClick={() => openPaper(currentPaperIndex - 1)}
+            >
+              <Icon name="chevron-left" size={16} />
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon"
+              aria-label="阅读下一篇"
+              disabled={currentPaperIndex >= project.documents.length - 1}
+              onClick={() => openPaper(currentPaperIndex + 1)}
+            >
+              <Icon name="chevron-right" size={16} />
+            </button>
           </div>
           <div className="reader-page-controls">
-            <Link className="btn btn-ghost btn-sm" to={sessionStorage.getItem("coscience.pdf.return") ?? `/p/${projectId}/overview`} onClick={() => sessionStorage.removeItem("coscience.pdf.return")}>← 返回</Link>
+            <Link
+              className="btn btn-ghost btn-sm"
+              to={sessionStorage.getItem("coscience.pdf.return") ?? `/p/${projectId}/overview`}
+              onClick={() => sessionStorage.removeItem("coscience.pdf.return")}
+            >
+              <Icon name="arrow-left" size={14} />
+              <span>返回</span>
+            </Link>
             <span className="paper-no">第 {pageIndex + 1} 页</span>
             <label className="small row" style={{ gap: 6 }}>
               <span className="sr-only">缩放</span>
-              <input type="range" min={0.8} max={2.4} step={0.1} value={scale} onChange={(event) => setScale(Number(event.target.value))} aria-label="页面缩放" />
+              <input
+                type="range"
+                min={0.8}
+                max={2.4}
+                step={0.1}
+                value={scale}
+                onChange={(event) => setScale(Number(event.target.value))}
+                aria-label="页面缩放"
+              />
             </label>
           </div>
         </header>
 
-        {documentInfo.isError ? (
-          <div className="error-block" role="alert">
-            <strong>无法读取文档信息</strong>
-            <div className="row" style={{ marginTop: 8 }}><button type="button" className="btn btn-sm" onClick={() => void documentInfo.refetch()}>重试文档信息</button></div>
-          </div>
-        ) : null}
-        {pdfError ? <div className="error-block" role="alert">{pdfError}<div className="row" style={{ marginTop: 8 }}><button type="button" className="btn btn-sm" onClick={() => setRetryToken((value) => value + 1)}>重试渲染</button></div></div> : null}
-        {pageError?.code === "NOT_PARSED" ? (
-          <div className="card-quiet stack" role="status">
-            <strong>尚未解析</strong>
-            <p className="small" style={{ margin: 0 }}>当前只能阅读 PDF 原文；页内文本、选区证据与高亮需要先解析该文献。</p>
-            <div className="row"><button type="button" className="btn btn-primary btn-sm" onClick={() => startParse.mutate()} disabled={startParse.isPending}>{startParse.isPending ? "启动中…" : "解析该文献"}</button><Link className="btn btn-sm" to={`/p/${projectId}/tasks`}>查看任务</Link></div>
-          </div>
-        ) : null}
+        <div className="reader-alerts">
+          {documentInfo.isError ? (
+            <div className="error-block" role="alert">
+              <strong>无法读取文档信息</strong>
+              <button type="button" className="btn btn-sm" onClick={() => void documentInfo.refetch()}>
+                重试文档信息
+              </button>
+            </div>
+          ) : null}
+          {pdfError ? (
+            <div className="error-block" role="alert">
+              <span>{pdfError}</span>
+              <button type="button" className="btn btn-sm" onClick={() => setRetryToken((value) => value + 1)}>
+                重试渲染
+              </button>
+            </div>
+          ) : null}
+          {pageError?.code === "NOT_PARSED" ? (
+            <div className="card-quiet stack" role="status">
+              <strong>尚未解析</strong>
+              <p className="small" style={{ margin: 0 }}>
+                当前只能阅读 PDF 原文；页内文本、选区证据与高亮需要先解析该文献。
+              </p>
+              <div className="row">
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => startParse.mutate()} disabled={startParse.isPending}>
+                  {startParse.isPending ? "启动中…" : "解析该文献"}
+                </button>
+                <Link className="btn btn-sm" to={`/p/${projectId}/tasks`}>
+                  查看任务
+                </Link>
+              </div>
+            </div>
+          ) : null}
+        </div>
 
         <article className="reader-article">
           <div className="reader-article-core">
             <div className="reader-article-kicker">RESEARCH ARTICLE</div>
             <h1>{documentInfo.data?.title ?? "文献原文"}</h1>
-            <div className="reader-authors"><span>{(documentInfo.data?.authors ?? []).join(" · ") || "本地文献"}</span><span>第 {pageIndex + 1} 页</span></div>
+            <div className="reader-authors">
+              <span>{(documentInfo.data?.authors ?? []).join(" · ") || "本地文献"}</span>
+              <span className="mono">第 {pageIndex + 1} 页</span>
+            </div>
 
             {documentInfo.isLoading ? <p className="small muted">正在读取文档…</p> : null}
             {!documentInfo.isLoading && !documentInfo.isError && pageCount === 0 ? <p className="small muted">暂无页内文本。</p> : null}
@@ -506,13 +572,17 @@ export function PdfPage() {
                   key={index}
                   style={deferred ? { contentVisibility: "auto", containIntrinsicSize: "auto 900px" } : undefined}
                 >
-                  <div className="reader-page-label" aria-label={`第 ${index + 1} 页`}>第 {index + 1} 页</div>
+                  <div className="reader-page-label" aria-label={`第 ${index + 1} 页`}>
+                    <span>第 {index + 1} 页</span>
+                  </div>
                   {query.data ? (
                     <>
                       {query.isError || query.isRefetchError ? (
                         <div className="notice" role="status">
                           本页刷新失败，正在显示缓存内容。
-                          <button type="button" className="btn btn-sm" onClick={() => void query.refetch()}>重试本页</button>
+                          <button type="button" className="btn btn-sm" onClick={() => void query.refetch()}>
+                            重试本页
+                          </button>
                         </div>
                       ) : null}
                       {bodyPage && bodyPage.blocks.length ? (
@@ -525,12 +595,16 @@ export function PdfPage() {
                           evidenceByBlock={evidenceMaps.get(index) ?? new Map()}
                           onCreated={onAnnotationCreated}
                         />
-                      ) : <p className="small muted">暂无页内文本。</p>}
+                      ) : (
+                        <p className="small muted">暂无页内文本。</p>
+                      )}
                     </>
                   ) : query.isError ? (
                     <div className="error-block" role="alert">
                       {query.error instanceof Error ? query.error.message : "页面读取失败"}
-                      <div className="row" style={{ marginTop: 8 }}><button type="button" className="btn btn-sm" onClick={() => void query.refetch()}>重试本页</button></div>
+                      <button type="button" className="btn btn-sm" onClick={() => void query.refetch()}>
+                        重试本页
+                      </button>
                     </div>
                   ) : query.isFetching ? (
                     <p className="small muted">正在读取第 {index + 1} 页…</p>
@@ -570,12 +644,20 @@ export function PdfPage() {
 
       <aside className="reader-side" aria-label="阅读辅助">
         <div className="reader-tabs" role="tablist" aria-label="阅读辅助模式">
-          <button className="reader-tab" type="button" role="tab" aria-selected={readerMode === "pdf"} onClick={() => setReaderMode("pdf")}>PDF</button>
-          <button className="reader-tab" type="button" role="tab" aria-selected={readerMode === "chat"} onClick={() => setReaderMode("chat")}>AI</button>
+          <button className="reader-tab" type="button" role="tab" aria-selected={readerMode === "pdf"} onClick={() => setReaderMode("pdf")}>
+            PDF
+          </button>
+          <button className="reader-tab" type="button" role="tab" aria-selected={readerMode === "chat"} onClick={() => setReaderMode("chat")}>
+            AI
+          </button>
         </div>
         {readerMode === "pdf" ? (
           <section className="reader-pdf-view" aria-label="PDF 原文">
-            <div className="pdf-meta"><span>P{pageIndex + 1} / {pageCount || "…"}</span></div>
+            <div className="pdf-meta">
+              <span>
+                P{pageIndex + 1} / {pageCount || "…"}
+              </span>
+            </div>
             <div className="pdf-stage" onMouseUp={onMouseUp}>
               <div className="pdf-canvas-wrap">
                 <canvas ref={canvasRef} aria-label={`${page?.data?.text ? "PDF 页面" : "PDF 页面（无文本层）"}`} />
@@ -583,13 +665,40 @@ export function PdfPage() {
                   {page?.data?.blocks.map((block) => {
                     const [x0, y0, x1, y1] = block.bbox;
                     return (
-                      <div key={block.id} className="selectable-block" data-evidence-id={evidenceMaps.get(pageIndex)?.get(block.id) ?? ""} style={{ left: `${x0 * 100}%`, top: `${y0 * 100}%`, width: `${(x1 - x0) * 100}%`, height: `${(y1 - y0) * 100}%`, fontSize: `${Math.max(6, (y1 - y0) * 900)}px` }}>{block.text}</div>
+                      <div
+                        key={block.id}
+                        className="selectable-block"
+                        data-evidence-id={evidenceMaps.get(pageIndex)?.get(block.id) ?? ""}
+                        style={{
+                          left: `${x0 * 100}%`,
+                          top: `${y0 * 100}%`,
+                          width: `${(x1 - x0) * 100}%`,
+                          height: `${(y1 - y0) * 100}%`,
+                          fontSize: `${Math.max(6, (y1 - y0) * 900)}px`,
+                        }}
+                      >
+                        {block.text}
+                      </div>
                     );
                   })}
                   {page?.data?.evidence.map((evidence) => {
                     const [x0, y0, x1, y1] = evidence.bbox;
                     const active = evidence.id === focusEvidence;
-                    return <div key={`hl-${evidence.id}`} className="highlight" style={{ left: `${x0 * 100}%`, top: `${y0 * 100}%`, width: `${(x1 - x0) * 100}%`, height: `${(y1 - y0) * 100}%`, background: active ? "rgba(58,75,200,0.28)" : "rgba(58,75,200,0.08)" }} data-testid={active ? "evidence-highlight" : undefined} />;
+                    return (
+                      <div
+                        key={`hl-${evidence.id}`}
+                        className={`highlight${active ? " is-active" : ""}`}
+                        style={{
+                          left: `${x0 * 100}%`,
+                          top: `${y0 * 100}%`,
+                          width: `${(x1 - x0) * 100}%`,
+                          height: `${(y1 - y0) * 100}%`,
+                          background: active ? "rgba(37, 99, 235, 0.22)" : "rgba(37, 99, 235, 0.035)",
+                          outline: active ? "1.5px solid rgba(37, 99, 235, 0.72)" : "none",
+                        }}
+                        data-testid={active ? "evidence-highlight" : undefined}
+                      />
+                    );
                   })}
                 </div>
               </div>
@@ -598,12 +707,21 @@ export function PdfPage() {
           </section>
         ) : (
           <section className="reader-chat-view" aria-label="选中文字问答">
-            <div className="reader-quote"><strong>当前引用的正文</strong><blockquote>{selection?.text ?? "尚未选择正文。请先在中间文章中选中一句话。"}</blockquote></div>
+            <div className="reader-quote">
+              <strong>当前引用的正文</strong>
+              <blockquote>{selection?.text ?? "尚未选择正文。请先在中间文章中选中一句话。"}</blockquote>
+            </div>
             <div className="reader-chat-empty">回答只针对当前选中的句子和当前项目文献。</div>
             <div className="reader-chat-actions">
-              <button type="button" className="btn btn-primary btn-sm" disabled={!selection} onClick={() => void askAboutSelection("explain")}>解释</button>
-              <button type="button" className="btn btn-sm" disabled={!selection} onClick={() => void askAboutSelection("followup")}>追问</button>
-              <button type="button" className="btn btn-sm" disabled={!selection} onClick={() => void askAboutSelection("compare")}>比较</button>
+              <button type="button" className="btn btn-primary btn-sm" disabled={!selection} onClick={() => void askAboutSelection("explain")}>
+                解释
+              </button>
+              <button type="button" className="btn btn-sm" disabled={!selection} onClick={() => void askAboutSelection("followup")}>
+                追问
+              </button>
+              <button type="button" className="btn btn-sm" disabled={!selection} onClick={() => void askAboutSelection("compare")}>
+                比较
+              </button>
             </div>
           </section>
         )}

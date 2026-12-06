@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { api } from "../../api/client";
 import type { DocumentSummary } from "../../api/types";
+import { Icon } from "../../components/Icon";
 import { useUiStore } from "../../stores/ui";
 import { useWorkspace } from "../workspace/WorkspaceLayout";
 
@@ -68,30 +69,33 @@ export function ProjectSettingsPage() {
   const deleted = (archived.data?.items ?? []).filter((item) => item.deleted);
 
   return (
-    <div className="surface stack">
+    <div className="surface stack" style={{ gap: 18 }}>
       <div className="row-between">
-        <h2 style={{ fontSize: 18 }}>项目设置</h2>
-        <Link className="btn btn-sm" to={`/p/${project.id}/overview`}>返回概览</Link>
+        <h2 style={{ fontSize: 16 }}>项目设置</h2>
+        <Link className="btn btn-sm" to={`/p/${project.id}/overview`}>
+          <Icon name="arrow-left" size={13} />
+          <span>返回概览</span>
+        </Link>
       </div>
-      {message ? <div className="card-quiet" role="status">{message}</div> : null}
+      {message ? <div className="notice" role="status">{message}</div> : null}
       <section className="card stack" aria-label="项目信息">
-        <label className="stack" style={{ gap: 4 }}>
+        <label className="stack" style={{ gap: 5 }}>
           <span className="small">项目名称</span>
           <input className="input" aria-label="项目名称" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} />
         </label>
-        <label className="stack" style={{ gap: 4 }}>
+        <label className="stack" style={{ gap: 5 }}>
           <span className="small">研究方向</span>
           <input className="input" aria-label="研究方向" value={form.research_direction} onChange={(event) => setForm({ ...form, research_direction: event.target.value })} />
         </label>
-        <label className="stack" style={{ gap: 4 }}>
+        <label className="stack" style={{ gap: 5 }}>
           <span className="small">研究问题</span>
           <input className="input" aria-label="研究问题" value={form.research_question} onChange={(event) => setForm({ ...form, research_question: event.target.value })} />
         </label>
-        <label className="stack" style={{ gap: 4 }}>
+        <label className="stack" style={{ gap: 5 }}>
           <span className="small">用途</span>
           <textarea className="textarea" aria-label="用途" rows={2} value={form.purpose} onChange={(event) => setForm({ ...form, purpose: event.target.value })} />
         </label>
-        <div className="row">
+        <div className="row" style={{ flexWrap: "wrap" }}>
           <button type="button" className="btn btn-primary" onClick={() => save.mutate()} disabled={save.isPending || !form.name.trim()}>
             {save.isPending ? "保存中…" : "保存项目信息"}
           </button>
@@ -104,7 +108,10 @@ export function ProjectSettingsPage() {
         {deleted.length ? (
           deleted.map((document) => (
             <div key={document.id} className="row-between">
-              <span className="small">{document.paper_no} · {document.title}</span>
+              <span className="small">
+                <span className="paper-no" style={{ marginRight: 6 }}>{document.paper_no}</span>
+                {document.title}
+              </span>
               <button type="button" className="btn btn-sm" onClick={() => restore.mutate(document.id)}>恢复</button>
             </div>
           ))

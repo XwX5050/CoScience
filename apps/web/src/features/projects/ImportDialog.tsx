@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError } from "../../api/client";
 import { Dialog } from "../../components/Dialog";
+import { Icon } from "../../components/Icon";
 import type { ProjectSummary } from "../../api/types";
 import { useUiStore } from "../../stores/ui";
 import { useHealthStore } from "../../stores/health";
@@ -122,12 +123,13 @@ export function ImportDialog({ open, onClose, project, projects = [], onImported
         </>
       }
     >
-      <div className="stack">
-        <p className="muted small">
-          PDF 只在本机解析、建立索引；除当前任务所需的文本片段与证据别名外，不会上传整本文件。
-        </p>
+      <div className="stack" style={{ gap: 14 }}>
+        <div className="card-quiet row small" style={{ gap: 8 }}>
+          <Icon name="shield" size={15} />
+          <span>PDF 只在本机解析、建立索引；除当前任务所需的文本片段与证据别名外，不会上传整本文件。</span>
+        </div>
         {projects.length || project ? (
-          <label className="stack" style={{ gap: 4 }}>
+          <label className="stack" style={{ gap: 5 }}>
             <span className="small">导入到</span>
             <select className="select" value={targetId} onChange={(event) => setTargetId(event.target.value)} aria-label="导入到项目">
               {projects.map((item) => (
@@ -158,7 +160,7 @@ export function ImportDialog({ open, onClose, project, projects = [], onImported
             </label>
           </div>
         ) : (
-          <p className="small">将导入到所选项目。</p>
+          <p className="tiny muted" style={{ margin: 0 }}>将导入到所选项目。</p>
         )}
         {!desktop ? (
           <input
@@ -174,24 +176,33 @@ export function ImportDialog({ open, onClose, project, projects = [], onImported
             }}
           />
         ) : null}
-        <button type="button" className="btn" onClick={() => void pickFiles()}>
-          选择 PDF 文件
+        <button type="button" className="dropzone-btn" onClick={() => void pickFiles()}>
+          <Icon name="upload" size={20} />
+          <span>选择 PDF 文件</span>
+          <span className="tiny muted">支持一次多选</span>
         </button>
         {desktop && paths.length ? (
-          <ul className="small muted" style={{ margin: 0, paddingLeft: 18 }}>
+          <div className="card-quiet stack" style={{ gap: 6 }}>
             {paths.map((path) => (
-              <li key={path}>{path.split("/").pop()}</li>
+              <div key={path} className="row small" style={{ gap: 8 }}>
+                <Icon name="file-text" size={14} />
+                <span>{path.split("/").pop()}</span>
+              </div>
             ))}
-          </ul>
+          </div>
         ) : null}
         {!desktop && files.length ? (
-          <ul className="small muted" style={{ margin: 0, paddingLeft: 18 }}>
+          <div className="card-quiet stack" style={{ gap: 6 }}>
             {files.map((file) => (
-              <li key={file.name}>
-                {file.name} · {(file.size / 1024 / 1024).toFixed(2)} MB
-              </li>
+              <div key={file.name} className="row-between small">
+                <span className="row" style={{ gap: 6 }}>
+                  <Icon name="file-text" size={14} />
+                  <span>{file.name}</span>
+                </span>
+                <span className="mono tiny muted">{(file.size / 1024 / 1024).toFixed(2)} MB</span>
+              </div>
             ))}
-          </ul>
+          </div>
         ) : null}
         {results.length ? (
           <div className="card-quiet stack" style={{ gap: 6 }}>

@@ -4,6 +4,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../../api/client";
 import type { Annotation, EvidenceDetail, SearchResult } from "../../api/types";
 import { EvidenceChip } from "../../components/EvidenceChip";
+import { Icon } from "../../components/Icon";
 import { useUiStore } from "../../stores/ui";
 import { useChat } from "../chat/ChatContext";
 import { useWorkspace } from "../workspace/WorkspaceLayout";
@@ -46,13 +47,13 @@ export function EvidencePage() {
     target?.scrollIntoView({ block: "center" });
     target?.focus({ preventScroll: true });
   }, [selectedNoteId, notes.data]);
- 
+
   return (
-    <div className="stack">
-      <section className="stack">
-        <h2 style={{ fontSize: 18 }}>本地证据检索</h2>
+    <div className="stack" style={{ gap: 22 }}>
+      <section className="stack" style={{ gap: 10 }}>
+        <h2 style={{ fontSize: 15 }}>本地证据检索</h2>
         <form
-          className="row"
+          className="search-form"
           onSubmit={(event) => {
             event.preventDefault();
             void search.refetch();
@@ -61,9 +62,16 @@ export function EvidencePage() {
           <label className="sr-only" htmlFor="evidence-query">
             检索证据
           </label>
-          <input id="evidence-query" className="input" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="中文短语、英文缩写或数字，例如：反馈层级 / 128 / AI" />
+          <input
+            id="evidence-query"
+            className="input"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="中文短语、英文缩写或数字，例如：反馈层级 / 128 / AI"
+          />
           <button type="submit" className="btn btn-primary">
-            检索
+            <Icon name="search" size={13} />
+            <span>检索</span>
           </button>
         </form>
         {search.data?.original_query ? (
@@ -78,10 +86,12 @@ export function EvidencePage() {
             <span>
               向量增强：{search.data.vector_ready ? "已启用（本地缓存）" : `未启用${search.data.vector_reason ? `（${search.data.vector_reason}）` : ""}`}
             </span>
-            <span>所有候选均在本机生成，检索范围仅限当前项目与所选论文。</span>
+            <span className="muted">所有候选均在本机生成，检索范围仅限当前项目与所选论文。</span>
           </div>
         ) : (
-          <p className="tiny muted">策略：{search.data?.strategy ?? "浏览"} · 全量在本地 FTS5（trigram）与受限 LIKE 回退完成，不跨项目检索。</p>
+          <p className="tiny muted" style={{ margin: 0 }}>
+            策略：{search.data?.strategy ?? "浏览"} · 全量在本地 FTS5（trigram）与受限 LIKE 回退完成，不跨项目检索。
+          </p>
         )}
         <div className="stack" style={{ gap: 8 }}>
           {(search.data?.results ?? []).map((result) => (
@@ -106,36 +116,40 @@ export function EvidencePage() {
         </div>
       </section>
 
-      <section className="stack">
-        <h2 style={{ fontSize: 16 }}>我的批注与证据卡</h2>
+      <section className="stack" style={{ gap: 10 }}>
+        <h2 style={{ fontSize: 15 }}>我的批注与证据卡</h2>
         {annotations.data?.items.length ? (
-          <table className="table">
-            <thead>
-              <tr>
-                <th>类型</th>
-                <th>原文</th>
-                <th>批注</th>
-                <th>证据</th>
-              </tr>
-            </thead>
-            <tbody>
-              {annotations.data.items.map((annotation) => (
-                <tr key={annotation.id}>
-                  <td>{annotation.kind}</td>
-                  <td>{annotation.quote.slice(0, 60)}</td>
-                  <td>{annotation.comment}</td>
-                  <td>{annotation.evidence_id ? <EvidenceChip evidenceId={annotation.evidence_id} /> : "—"}</td>
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>类型</th>
+                  <th>原文</th>
+                  <th>批注</th>
+                  <th>证据</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {annotations.data.items.map((annotation) => (
+                  <tr key={annotation.id}>
+                    <td>
+                      <span className="badge">{annotation.kind}</span>
+                    </td>
+                    <td>{annotation.quote.slice(0, 60)}</td>
+                    <td>{annotation.comment}</td>
+                    <td>{annotation.evidence_id ? <EvidenceChip evidenceId={annotation.evidence_id} /> : "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         ) : (
           <div className="empty-state">还没有批注。请在阅读页选中正文后“加批注”。</div>
         )}
       </section>
 
-      <section className="stack">
-        <h2 style={{ fontSize: 16 }}>研究笔记</h2>
+      <section className="stack" style={{ gap: 10 }}>
+        <h2 style={{ fontSize: 15 }}>研究笔记</h2>
         {(notes.data?.items ?? []).map((item) => (
           <div
             key={item.id}
@@ -143,17 +157,19 @@ export function EvidencePage() {
             className="card-quiet"
             tabIndex={-1}
             aria-current={selectedNoteId === item.id ? "true" : undefined}
-            style={selectedNoteId === item.id ? { outline: "2px solid var(--accent)", outlineOffset: "2px" } : undefined}
+            style={selectedNoteId === item.id ? { boxShadow: "0 0 0 1.5px var(--accent), var(--shadow-md)" } : undefined}
           >
             <strong className="small">{item.title}</strong>
-            <p className="small" style={{ margin: "4px 0 0" }}>
+            <p className="small" style={{ margin: "4px 0 0", color: "var(--ink-secondary)" }}>
               {item.body}
             </p>
             {(item.links ?? []).filter((link) => link.type === "evidence").length ? (
               <div className="evidence-row" aria-label="笔记关联证据">
                 {(item.links ?? [])
                   .filter((link) => link.type === "evidence")
-                  .map((link) => <EvidenceChip key={`${item.id}-${link.id}`} evidenceId={link.id} />)}
+                  .map((link) => (
+                    <EvidenceChip key={`${item.id}-${link.id}`} evidenceId={link.id} />
+                  ))}
               </div>
             ) : null}
           </div>
@@ -162,7 +178,6 @@ export function EvidencePage() {
     </div>
   );
 }
-
 
 function EvidenceResultCard({
   projectId,
@@ -192,28 +207,30 @@ function EvidenceResultCard({
   const messageLinks = backlinks.filter((item) => item.type === "message");
   const noteLinks = backlinks.filter((item) => item.type === "note");
   const claimLinks = backlinks.filter((item) => item.type === "claim");
+
   return (
-    <div className="card" style={{ padding: 12 }}>
+    <div className="card" style={{ padding: "12px 14px" }}>
       <div className="row-between">
         <span className="paper-no">
           {result.paper_no} · 第 {result.page_number} 页
         </span>
         <div className="row" style={{ gap: 6 }}>
           <button type="button" className="btn btn-ghost btn-sm" aria-expanded={expanded} onClick={onToggle}>
-            {expanded ? "收起反链" : "查看反链"}
+            <Icon name={expanded ? "chevron-down" : "chevron-right"} size={13} />
+            <span>{expanded ? "收起反链" : "查看反链"}</span>
           </button>
           <EvidenceChip evidenceId={result.evidence_id} page={result.page_number} />
         </div>
       </div>
-      <p className="small" style={{ margin: "6px 0 0" }}>
+      <p className="small" style={{ margin: "6px 0 0", lineHeight: 1.62, color: "var(--ink-primary)" }}>
         {result.quote}
       </p>
       {expanded ? (
-        <div className="stack tiny" style={{ gap: 4, marginTop: 6 }}>
-          {detail.isFetching ? <span className="muted">正在读取反链…</span> : null}
-          {detail.isError ? <span className="muted">证据缺失或已失效，无法读取反链。</span> : null}
+        <div className="aui-tree" style={{ marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--border-hairline)" }}>
+          {detail.isFetching ? <div className="aui-tree-item muted ai-shimmer">正在读取反链…</div> : null}
+          {detail.isError ? <div className="aui-tree-item muted">证据缺失或已失效，无法读取反链。</div> : null}
           {messageLinks.map((link) => (
-            <div key={link.message_id} className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+            <div key={link.message_id} className="aui-tree-item row" style={{ gap: 6, flexWrap: "wrap" }}>
               <span className="badge badge-accent">会话引用</span>
               <span className="muted">{link.preview || "（无文本预览）"}</span>
               {link.question_id ? <span className="badge">来自我的疑问</span> : null}
@@ -223,7 +240,7 @@ function EvidenceResultCard({
             </div>
           ))}
           {noteLinks.map((link) => (
-            <div key={link.note_id} className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+            <div key={link.note_id} className="aui-tree-item row" style={{ gap: 6, flexWrap: "wrap" }}>
               <span className="badge">笔记</span>
               <span className="muted">{link.title}</span>
               <Link className="btn btn-sm" to={`/p/${projectId}/evidence?note=${encodeURIComponent(link.note_id)}`}>
@@ -231,9 +248,11 @@ function EvidenceResultCard({
               </Link>
             </div>
           ))}
-          {claimLinks.length ? <span className="muted">另有 {claimLinks.length} 条卡片/矩阵引用（见各卡片证据链）。</span> : null}
+          {claimLinks.length ? (
+            <div className="aui-tree-item muted">另有 {claimLinks.length} 条卡片/矩阵引用（见各卡片证据链）。</div>
+          ) : null}
           {!messageLinks.length && !noteLinks.length && !claimLinks.length && !detail.isLoading && !detail.isError ? (
-            <span className="muted">该证据暂无消息或笔记反链。</span>
+            <div className="aui-tree-item muted">该证据暂无消息或笔记反链。</div>
           ) : null}
         </div>
       ) : null}

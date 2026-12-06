@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import { getRuntimeStatus, reloadRuntime } from "../../api/runtime";
+import { Icon } from "../../components/Icon";
+import { useThemeStore, type ThemeMode } from "../../stores/theme";
 import { ProviderDetail } from "./ProviderDetail";
 import { SettingsDialog, type SettingsCategory } from "./SettingsDialog";
 import {
@@ -32,9 +34,17 @@ async function invokeTauri<T>(command: string, args?: Record<string, unknown>): 
   return invoke<T>(command, args);
 }
 
+const THEME_OPTIONS: Array<{ value: ThemeMode; label: string; icon: "sun" | "moon" | "monitor" }> = [
+  { value: "light", label: "浅色", icon: "sun" },
+  { value: "dark", label: "深色", icon: "moon" },
+  { value: "system", label: "跟随系统", icon: "monitor" },
+];
+
 export function SettingsPage({ onClose }: { onClose?: () => void }) {
   const runtime = getRuntimeStatus();
   const queryClient = useQueryClient();
+  const theme = useThemeStore((state) => state.theme);
+  const setTheme = useThemeStore((state) => state.setTheme);
   const settings = useQuery({ queryKey: ["settings"], queryFn: () => api.get<SettingsView>("/api/v1/settings") });
   const bootstrap = useQuery({
     queryKey: ["bootstrap"],
@@ -68,7 +78,9 @@ export function SettingsPage({ onClose }: { onClose?: () => void }) {
           setLoading(false);
         }
       });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+    };
   }, [runtime.desktop]);
 
   const saveProvider = async (provider: ProviderProfile, modelId: string, apiKey: string | null) => {
@@ -81,12 +93,17 @@ export function SettingsPage({ onClose }: { onClose?: () => void }) {
       });
       if (!status.ready) throw new Error(status.error ?? "模型配置应用失败");
       setActiveModelId(modelId);
-      setProviders((items) => items.map((item) => item.id === provider.id
-        ? { ...provider, key_configured: item.key_configured || Boolean(apiKey), active: true }
-        : { ...item, active: false }));
-      setMessage(status.warning ?? (status.hot_applied
-        ? "供应商已保存并激活，模型配置已热应用，无需重启。"
-        : "供应商已保存并激活，本地服务已重启。"));
+      setProviders((items) =>
+        items.map((item) =>
+          item.id === provider.id
+            ? { ...provider, key_configured: item.key_configured || Boolean(apiKey), active: true }
+            : { ...item, active: false },
+        ),
+      );
+      setMessage(
+        status.warning ??
+          (status.hot_applied ? "供应商已保存并激活，模型配置已热应用，无需重启。" : "供应商已保存并激活，本地服务已重启。"),
+      );
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["settings"] }),
         queryClient.invalidateQueries({ queryKey: ["bootstrap"] }),
@@ -117,11 +134,37 @@ export function SettingsPage({ onClose }: { onClose?: () => void }) {
   const generalPanel = (
     <div className="settings-section">
       <h2>通用</h2>
-      <p className="settings-intro">本地解析、推理并发与传输边界。</p>
+      <p className="settings-intro">外观主题、本地解析、推理并发与传输边界。</p>
       <div className="setting-card">
-        <div className="setting-row"><span>PDF 解析器</span><strong>{settings.data?.parser ?? "…"}</strong></div>
-        <div className="setting-row"><span>模型并发上限</span><strong>{settings.data?.max_concurrency ?? "…"}</strong></div>
-        <div className="setting-row"><span>传输范围</span><span>{settings.data?.transmission ?? "…"}</span></div>
+        <div className="setting-row">
+          <span>外观主题</span>
+          <div className="segmented-control" role="group" aria-label="外观主题">
+            {THEME_OPTIONS.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                className={`segmented-item${theme === option.value ? " active" : ""}`}
+                aria-pressed={theme === option.value}
+                onClick={() => setTheme(option.value)}
+              >
+                <Icon name={option.icon} size={13} />
+                <span>{option.label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="setting-row">
+          <span>PDF 解析器</span>
+          <strong>{settings.data?.parser ?? "…"}</strong>
+        </div>
+        <div className="setting-row">
+          <span>模型并发上限</span>
+          <strong className="mono">{settings.data?.max_concurrency ?? "…"}</strong>
+        </div>
+        <div className="setting-row">
+          <span>传输范围</span>
+          <span>{settings.data?.transmission ?? "…"}</span>
+        </div>
       </div>
     </div>
   );
@@ -131,9 +174,18 @@ export function SettingsPage({ onClose }: { onClose?: () => void }) {
       <h2>账户</h2>
       <p className="settings-intro">单用户本地工作区，无在线账户或 OAuth 登录。</p>
       <div className="setting-card">
-        <div className="setting-row"><span>本地用户</span><span className="badge badge-ok">本地账户</span></div>
-        <div className="setting-row"><span>数据目录</span><code>{settings.data?.data_dir ?? "…"}</code></div>
-        <div className="setting-row"><span>密钥保护</span><span>系统钥匙串，按供应商独立保存</span></div>
+        <div className="setting-row">
+          <span>本地用户</span>
+          <span className="badge badge-ok">本地账户</span>
+        </div>
+        <div className="setting-row">
+          <span>数据目录</span>
+          <code>{settings.data?.data_dir ?? "…"}</code>
+        </div>
+        <div className="setting-row">
+          <span>密钥保护</span>
+          <span>系统钥匙串，按供应商独立保存</span>
+        </div>
       </div>
     </div>
   );
@@ -142,11 +194,24 @@ export function SettingsPage({ onClose }: { onClose?: () => void }) {
     <div className="settings-section">
       <h2>快捷键</h2>
       <p className="settings-intro">常用输入与导航操作。</p>
-      <table className="table"><tbody>
-        <tr><td>发送当前问题</td><td><kbd>Enter</kbd></td></tr>
-        <tr><td>输入换行</td><td><kbd>Shift + Enter</kbd></td></tr>
-        <tr><td>关闭导航或对话框</td><td><kbd>Esc</kbd></td></tr>
-      </tbody></table>
+      <div className="table-wrap">
+        <table className="table">
+          <tbody>
+            <tr>
+              <td>发送当前问题</td>
+              <td><kbd>Enter</kbd></td>
+            </tr>
+            <tr>
+              <td>输入换行</td>
+              <td><kbd>Shift + Enter</kbd></td>
+            </tr>
+            <tr>
+              <td>关闭导航或对话框</td>
+              <td><kbd>Esc</kbd></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 
@@ -155,14 +220,29 @@ export function SettingsPage({ onClose }: { onClose?: () => void }) {
       <h2>关于</h2>
       <p className="settings-intro">本地优先的文献研究 Agent。</p>
       <div className="setting-card">
-        <div className="setting-row"><span>CoScience</span><span>设计预览 v0.2</span></div>
-        <div className="setting-row"><span>运行平台</span><span>React · FastAPI · Tauri</span></div>
+        <div className="setting-row">
+          <span>CoScience</span>
+          <span>桌面研究工作台</span>
+        </div>
+        <div className="setting-row">
+          <span>运行平台</span>
+          <span>React · FastAPI · Tauri</span>
+        </div>
       </div>
       <details className="card">
-        <summary className="small">错误码与恢复动作</summary>
-        <table className="table"><tbody>
-          {Object.entries(bootstrap.data?.errors ?? {}).map(([code, info]) => <tr key={code}><td className="mono">{code}</td><td>{info.message}</td></tr>)}
-        </tbody></table>
+        <summary className="small" style={{ cursor: "pointer", fontWeight: 550 }}>错误码与恢复动作</summary>
+        <div className="table-wrap" style={{ marginTop: 12 }}>
+          <table className="table">
+            <tbody>
+              {Object.entries(bootstrap.data?.errors ?? {}).map(([code, info]) => (
+                <tr key={code}>
+                  <td className="mono">{code}</td>
+                  <td>{info.message}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       </details>
     </div>
   );
@@ -181,16 +261,37 @@ corepack pnpm dev`}</pre>
         桌面安装包内可在本页直接保存到系统钥匙串。
       </div>
       <div className="setting-card">
-        <div className="setting-row"><span>运行模式</span><span className="badge badge-accent">{settings.data?.mode ?? "…"}</span></div>
-        <div className="setting-row"><span>模型</span><code>{settings.data?.llm_model ?? ""}</code></div>
-        <div className="setting-row"><span>端点</span><code>{settings.data?.llm_base_url ?? ""}</code></div>
-        <div className="setting-row"><span>传输范围</span><span>{settings.data?.transmission ?? ""}</span></div>
+        <div className="setting-row">
+          <span>运行模式</span>
+          <span className="badge badge-accent">{settings.data?.mode ?? "…"}</span>
+        </div>
+        <div className="setting-row">
+          <span>模型</span>
+          <code>{settings.data?.llm_model ?? ""}</code>
+        </div>
+        <div className="setting-row">
+          <span>端点</span>
+          <code>{settings.data?.llm_base_url ?? ""}</code>
+        </div>
+        <div className="setting-row">
+          <span>传输范围</span>
+          <span>{settings.data?.transmission ?? ""}</span>
+        </div>
       </div>
       <details className="card">
-        <summary className="small">错误码与恢复动作</summary>
-        <table className="table"><tbody>
-          {Object.entries(bootstrap.data?.errors ?? {}).map(([code, info]) => <tr key={code}><td className="mono">{code}</td><td>{info.message}</td></tr>)}
-        </tbody></table>
+        <summary className="small" style={{ cursor: "pointer", fontWeight: 550 }}>错误码与恢复动作</summary>
+        <div className="table-wrap" style={{ marginTop: 12 }}>
+          <table className="table">
+            <tbody>
+              {Object.entries(bootstrap.data?.errors ?? {}).map(([code, info]) => (
+                <tr key={code}>
+                  <td className="mono">{code}</td>
+                  <td>{info.message}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       </details>
     </div>
   );
@@ -209,7 +310,15 @@ corepack pnpm dev`}</pre>
     <div className="settings-section">
       <div className="provider-list-header">
         <h2>模型供应商</h2>
-        <button type="button" className="btn" aria-label="添加供应商" onClick={() => setSelected({ provider: providerFromPreset("deepseek"), isNew: true })}>＋ 添加供应商</button>
+        <button
+          type="button"
+          className="btn btn-sm"
+          aria-label="添加供应商"
+          onClick={() => setSelected({ provider: providerFromPreset("deepseek"), isNew: true })}
+        >
+          <Icon name="plus" size={14} />
+          <span>添加供应商</span>
+        </button>
       </div>
       {loading ? <p className="muted">正在读取本地供应商配置…</p> : null}
       {!loading ? (
@@ -222,13 +331,18 @@ corepack pnpm dev`}</pre>
               key={provider.id}
               onClick={() => setSelected({ provider, isNew: false })}
             >
-              <span className="provider-avatar" aria-hidden="true">{provider.name.slice(0, 1).toUpperCase()}</span>
+              <span className="provider-avatar" aria-hidden="true">
+                {provider.name.slice(0, 1).toUpperCase()}
+              </span>
               <span className="provider-card-main">
                 <span className="provider-card-name">{provider.name}</span>
                 <span className="badge">{protocolLabels[provider.protocol]}</span>
                 {provider.active ? <span className="badge badge-ok">当前使用</span> : null}
               </span>
-              <span className="provider-card-meta">{provider.models.length} 个模型 <span aria-hidden="true">›</span></span>
+              <span className="provider-card-meta">
+                <span>{provider.models.length} 个模型</span>
+                <Icon name="chevron-right" size={14} />
+              </span>
             </button>
           ))}
         </div>
@@ -236,22 +350,31 @@ corepack pnpm dev`}</pre>
     </div>
   );
 
-  const content = category === "general"
-    ? generalPanel
-    : category === "account"
-      ? accountPanel
-      : category === "shortcuts"
-        ? shortcutsPanel
-        : category === "about"
-          ? aboutPanel
-          : runtime.desktop
-            ? desktopModelPanel
-            : browserModelPanel;
+  const content =
+    category === "general"
+      ? generalPanel
+      : category === "account"
+        ? accountPanel
+        : category === "shortcuts"
+          ? shortcutsPanel
+          : category === "about"
+            ? aboutPanel
+            : runtime.desktop
+              ? desktopModelPanel
+              : browserModelPanel;
 
   return (
     <SettingsDialog category={category} onCategoryChange={setCategory} onClose={onClose ?? (() => window.location.assign("/home"))}>
-      {error ? <div className="error-block settings-error" role="alert">{error}</div> : null}
-      {message ? <div className="card-quiet settings-message" role="status">{message}</div> : null}
+      {error ? (
+        <div className="error-block settings-error" role="alert">
+          {error}
+        </div>
+      ) : null}
+      {message ? (
+        <div className="card-quiet settings-message" role="status">
+          {message}
+        </div>
+      ) : null}
       {content}
     </SettingsDialog>
   );

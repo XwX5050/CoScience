@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { api } from "../api/client";
 import type { EvidenceDetail } from "../api/types";
 import { formatPaperLabel } from "../lib/ime";
+import { Icon } from "./Icon";
 
 interface Props {
   evidenceId: string;
@@ -44,7 +45,8 @@ export function EvidenceChip({ evidenceId, label, page }: Props) {
         sessionStorage.setItem("coscience.pdf.return", window.location.pathname + window.location.search);
       }}
     >
-      {text}
+      <Icon name="file-text" size={11} />
+      <span>{text}</span>
     </Link>
   );
 }

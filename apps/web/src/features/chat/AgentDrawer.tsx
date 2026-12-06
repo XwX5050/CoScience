@@ -1,5 +1,6 @@
 import { useNavigate } from "react-router-dom";
 import { Composer } from "../../components/Composer";
+import { AiMatrixMark, Icon } from "../../components/Icon";
 import { useUiStore } from "../../stores/ui";
 import { useHealthStore } from "../../stores/health";
 import { useChat } from "./ChatContext";
@@ -20,18 +21,31 @@ export function AgentDrawer({ projectId }: { projectId: string }) {
   return (
     <aside className="drawer" aria-label="Agent 会话">
       <div className="drawer-head">
-        <strong>Agent</strong>
-        <div className="row">
+        <span className="drawer-title">
+          <AiMatrixMark size={17} thinking={chat.running} />
+          <span>Agent</span>
+          {chat.messages.length ? (
+            <span className="drawer-count">{chat.messages.length} 条记录</span>
+          ) : null}
+        </span>
+        <div className="row" style={{ gap: 4 }}>
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => navigate(`/p/${projectId}/tasks`)}>
-            任务
+            <Icon name="tasks" size={13} />
+            <span>任务</span>
           </button>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setOpen(false)} aria-label="收起 Agent">
-            收起
+          <button type="button" className="btn btn-ghost btn-icon" onClick={() => setOpen(false)} aria-label="收起 Agent" title="收起 Agent">
+            <Icon name="x" size={15} />
           </button>
         </div>
       </div>
-      <div className="drawer-body">
-        {chat.messages.length ? <Thread messages={chat.messages} onBranch={(messageId) => void chat.branch(messageId)} /> : <p className="muted small">对话与首页共用同一会话与消息序列。</p>}
+      <div className="drawer-body aui-scroll-fade">
+        {chat.messages.length ? (
+          <Thread messages={chat.messages} onBranch={(messageId) => void chat.branch(messageId)} />
+        ) : (
+          <div className="empty-state" style={{ marginTop: 16 }}>
+            对话与首页共用同一会话与消息序列，可直接针对当前项目文献提问。
+          </div>
+        )}
       </div>
       <div className="drawer-foot">
         <Composer
@@ -49,7 +63,8 @@ export function AgentDrawer({ projectId }: { projectId: string }) {
           onStop={chat.stop}
           running={chat.running}
           disabled={degraded}
-          hint="范围：当前项目 · Enter 发送"
+          sendIconOnly
+          hint="当前项目 · Enter 发送"
         />
       </div>
     </aside>

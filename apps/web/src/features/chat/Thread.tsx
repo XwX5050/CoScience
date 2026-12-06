@@ -1,11 +1,90 @@
+import { useState } from "react";
 import type { ChatMessage } from "../../api/types";
 import { EvidenceChip } from "../../components/EvidenceChip";
+import { AiMatrixMark, Icon } from "../../components/Icon";
 
 const SCOPE_LABELS: Record<string, string> = {
   used_document_ids: "实际使用",
   retrieved_not_used_document_ids: "检索但未使用",
   not_retrieved_document_ids: "未检索",
 };
+
+function AssistantTrace({ content }: { content: NonNullable<ChatMessage["content"]> }) {
+  const hasOmissions = Boolean(content.omissions?.length);
+  const hasUncertainties = Boolean(content.uncertainties?.length);
+  const hasScopeCaveat = Boolean(
+    content.scope &&
+      (content.scope.not_retrieved_document_ids.length || content.scope.retrieved_not_used_document_ids.length),
+  );
+  const hasTrace = hasOmissions || hasUncertainties || hasScopeCaveat;
+  const [open, setOpen] = useState(hasOmissions || hasUncertainties);
+
+  if (!hasTrace) return null;
+
+  const isWarning = hasOmissions || hasUncertainties;
+  const summaryLabel = isWarning ? "检索范围与补充提示" : "已核验本地检索范围";
+
+  return (
+    <div className="aui-trace">
+      <button
+        type="button"
+        className="aui-trace-trigger"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <span className={`aui-trace-icon${isWarning ? " is-warn" : " is-ok"}`} aria-hidden="true">
+          <Icon name={isWarning ? "info" : "check"} size={10} />
+        </span>
+        <span>{summaryLabel}</span>
+        <Icon name="chevron-down" size={13} className="aui-trace-chevron" />
+      </button>
+
+      <div className={`aui-trace-panel${open ? " is-open" : ""}`}>
+        <div className="aui-trace-panel-inner">
+          <div className="aui-tree">
+            {hasScopeCaveat && content.scope ? (
+              <div className="aui-tree-item">
+                <div className="msg-scope">
+                  {Object.entries(SCOPE_LABELS).map(([key, label]) => {
+                    const ids = (content.scope as unknown as Record<string, string[]>)[key] ?? [];
+                    return ids.length ? (
+                      <span key={key} className="badge">
+                        {label}：{ids.length} 篇
+                      </span>
+                    ) : null;
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            {(content.omissions ?? []).map((omission, index) => (
+              <div key={`omission-${index}`} className="aui-tree-item">
+                <div>
+                  <strong>可能存在遗漏：</strong>
+                  {omission.text}
+                </div>
+                {omission.evidence_ids.length ? (
+                  <div className="citation-row" style={{ marginTop: 4 }}>
+                    {omission.evidence_ids.map((evidenceId) => (
+                      <EvidenceChip key={evidenceId} evidenceId={evidenceId} />
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ))}
+
+            {hasUncertainties ? (
+              <div className="aui-tree-item">
+                <strong>不确定：</strong>
+                {content.uncertainties!.join("；")}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export function MessageBlocks({ message, onBranch }: { message: ChatMessage; onBranch?: (messageId: string) => void }) {
   const content = message.content ?? {};
@@ -15,17 +94,26 @@ export function MessageBlocks({ message, onBranch }: { message: ChatMessage; onB
     return (
       <div className="msg msg-user">
         <div className="msg-bubble">{content.text}</div>
-        <span className="msg-meta">你</span>
+        <span className="sr-only">你</span>
       </div>
     );
   }
 
+  const streaming = message.status === "streaming";
+
   return (
     <div className="msg msg-assistant">
+      <div className="msg-assistant-head">
+        <AiMatrixMark size={18} thinking={streaming} />
+        <span className="msg-assistant-name">CoScience</span>
+        <span className="msg-head-meta">
+          {content.provider_mode === "mock" ? "Mock 模式" : content.provider_mode ?? "本地"}
+          {content.answer_status ? ` · ${content.answer_status}` : ""}
+        </span>
+      </div>
       <div className="msg-bubble stack">
-        {message.status === "streaming" ? (
-          <span className="run-status" aria-live="polite">
-            <span className="spinner" aria-hidden="true" />
+        {streaming ? (
+          <span className="run-status ai-shimmer" aria-live="polite">
             正在检索本地证据并生成回答…
           </span>
         ) : null}
@@ -33,14 +121,15 @@ export function MessageBlocks({ message, onBranch }: { message: ChatMessage; onB
           if (block.type === "error") {
             return (
               <div key={index} className="error-block" role="alert">
-                {block.text}
-                {block.code ? <span className="tiny mono"> {block.code}</span> : null}
+                <Icon name="alert" size={14} />
+                <span>{block.text}</span>
+                {block.code ? <span className="tiny mono">{block.code}</span> : null}
               </div>
             );
           }
           if (block.type === "run_status") {
             return (
-              <span key={index} className="run-status">
+              <span key={index} className="run-status ai-shimmer">
                 {block.label ?? block.state}
               </span>
             );
@@ -50,7 +139,11 @@ export function MessageBlocks({ message, onBranch }: { message: ChatMessage; onB
               <div key={index} className="citation-block">
                 <span>
                   {block.text}
-                  {block.citation_state === "unverified" ? <span className="badge badge-danger" style={{ marginLeft: 6 }}>待核验</span> : null}
+                  {block.citation_state === "unverified" ? (
+                    <span className="badge badge-danger" style={{ marginLeft: 6 }}>
+                      待核验
+                    </span>
+                  ) : null}
                 </span>
                 <div className="citation-row">
                   {(block.evidence_ids ?? []).map((evidenceId) => (
@@ -63,50 +156,16 @@ export function MessageBlocks({ message, onBranch }: { message: ChatMessage; onB
           return <span key={index}>{block.text}</span>;
         })}
 
-        {content.omissions?.length ? (
-          <div className="notice">
-            <strong>可能存在遗漏：</strong>
-            {content.omissions.map((omission, index) => (
-              <div key={index}>
-                {omission.text}
-                <div className="citation-row" style={{ marginTop: 4 }}>
-                  {omission.evidence_ids.map((evidenceId) => (
-                    <EvidenceChip key={evidenceId} evidenceId={evidenceId} />
-                  ))}
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : null}
-
-        {content.uncertainties?.length ? (
-          <div className="notice">
-            <strong>不确定：</strong>
-            {content.uncertainties.join("；")}
-          </div>
-        ) : null}
-
-        {content.scope && (content.scope.not_retrieved_document_ids.length || content.scope.retrieved_not_used_document_ids.length) ? (
-          <div className="msg-scope tiny muted">
-            {Object.entries(SCOPE_LABELS).map(([key, label]) => {
-              const ids = (content.scope as unknown as Record<string, string[]>)[key] ?? [];
-              return ids.length ? (
-                <span key={key} style={{ marginRight: 12 }}>
-                  {label}：{ids.length} 篇
-                </span>
-              ) : null;
-            })}
-          </div>
-        ) : null}
+        <AssistantTrace content={content} />
       </div>
-      <div className="row" style={{ gap: 8 }}>
-        <span className="msg-meta">
-          CoScience · {content.provider_mode === "mock" ? "Mock 模式（非真实模型）" : content.provider_mode ?? "本地"}
-          {content.answer_status ? ` · ${content.answer_status}` : ""}
-        </span>
+      <div className="msg-footer">
+        {content.provider_mode === "mock" ? (
+          <span className="msg-meta">Mock 模式（非真实模型）</span>
+        ) : null}
         {onBranch && message.status === "complete" ? (
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => onBranch(message.id)}>
-            从此回答分支
+          <button type="button" className="msg-branch-btn" onClick={() => onBranch(message.id)}>
+            <Icon name="branch" size={12} />
+            <span>从此回答分支</span>
           </button>
         ) : null}
       </div>
@@ -116,7 +175,7 @@ export function MessageBlocks({ message, onBranch }: { message: ChatMessage; onB
 
 export function Thread({ messages, onBranch }: { messages: ChatMessage[]; onBranch?: (messageId: string) => void }) {
   return (
-    <div className="stack" aria-live="polite" aria-label="对话记录">
+    <div className="stack" style={{ gap: 20 }} aria-live="polite" aria-label="对话记录">
       {messages.map((message) => (
         <MessageBlocks key={message.id} message={message} onBranch={onBranch} />
       ))}

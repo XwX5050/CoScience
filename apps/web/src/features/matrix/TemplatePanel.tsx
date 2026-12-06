@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import type { TemplateField, TemplatePatchResult, TemplateSummary } from "../../api/types";
+import { Icon } from "../../components/Icon";
 import { useUiStore } from "../../stores/ui";
 import { useWorkspace } from "../workspace/WorkspaceLayout";
 
@@ -114,7 +115,8 @@ export function TemplatePanel({ matrixTemplateId }: { matrixTemplateId?: string 
   if (!open) {
     return (
       <button type="button" className="btn btn-sm" onClick={() => setOpen(true)}>
-        提取模板{selected ? `（${selected.name} v${selected.version}）` : ""}
+        <Icon name="sliders" size={13} />
+        <span>提取模板{selected ? `（${selected.name} v${selected.version}）` : ""}</span>
       </button>
     );
   }
@@ -150,7 +152,7 @@ export function TemplatePanel({ matrixTemplateId }: { matrixTemplateId?: string 
   };
 
   return (
-    <section className="stack" aria-label="提取模板编辑" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: 12 }}>
+    <section className="template-panel stack" aria-label="提取模板编辑">
       <div className="row-between">
         <div>
           <h3 style={{ fontSize: 15, margin: 0 }}>提取模板（驱动卡片字段与矩阵列）</h3>
@@ -164,9 +166,11 @@ export function TemplatePanel({ matrixTemplateId }: { matrixTemplateId?: string 
       </div>
 
       <div className="row" style={{ gap: 8 }}>
-        <label className="tiny" htmlFor="template-select">选择模板</label>
+        <label className="tiny muted" htmlFor="template-select">选择模板</label>
         <select
           id="template-select"
+          className="select select-sm"
+          style={{ width: "auto", minWidth: 200 }}
           aria-label="选择模板"
           value={selected?.id ?? ""}
           onChange={(event) => {
@@ -183,24 +187,32 @@ export function TemplatePanel({ matrixTemplateId }: { matrixTemplateId?: string 
         </select>
       </div>
 
-      <div className="stack" role="list" aria-label="模板字段">
+      <div className="stack" style={{ gap: 8 }} role="list" aria-label="模板字段">
         {fields.map((field, index) => (
-          <div key={`template-field-${index}`} className="row" role="listitem" style={{ gap: 6, flexWrap: "wrap" }}>
+          <div key={`template-field-${index}`} className="template-field-row" role="listitem">
             <input
+              className="input input-sm"
               aria-label={`字段 ${index + 1} key`}
               value={field.key}
               onChange={(event) => update(index, { key: event.target.value })}
-              style={{ width: 150 }}
+              style={{ width: 145 }}
               placeholder="key（如 intervention）"
             />
             <input
+              className="input input-sm"
               aria-label={`字段 ${index + 1} label`}
               value={field.label}
               onChange={(event) => update(index, { label: event.target.value })}
               style={{ width: 130 }}
               placeholder="显示名称"
             />
-            <select aria-label={`字段 ${index + 1} source`} value={field.source} onChange={(event) => update(index, { source: event.target.value })}>
+            <select
+              className="select select-sm"
+              style={{ width: 96 }}
+              aria-label={`字段 ${index + 1} source`}
+              value={field.source}
+              onChange={(event) => update(index, { source: event.target.value })}
+            >
               {SOURCES.map((source) => (
                 <option key={source.value} value={source.value}>
                   {source.label}
@@ -221,6 +233,7 @@ export function TemplatePanel({ matrixTemplateId }: { matrixTemplateId?: string 
             </button>
             <select
               multiple
+              className="select select-sm"
               aria-label={`字段 ${index + 1} depends_on`}
               value={field.depends_on}
               onChange={(event) => {
@@ -228,7 +241,7 @@ export function TemplatePanel({ matrixTemplateId }: { matrixTemplateId?: string 
                 update(index, { depends_on: chosen });
               }}
               size={Math.min(3, Math.max(2, fields.length))}
-              style={{ minWidth: 110, maxHeight: 72 }}
+              style={{ width: "auto", minWidth: 118, maxHeight: 72, backgroundImage: "none", paddingRight: 8 }}
               title="按住 Cmd/Ctrl 可多选依赖字段"
             >
               {fields
@@ -244,9 +257,10 @@ export function TemplatePanel({ matrixTemplateId }: { matrixTemplateId?: string 
         ))}
       </div>
 
-      <div className="row" style={{ gap: 8 }}>
+      <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
         <button type="button" className="btn btn-sm" onClick={add}>
-          添加字段
+          <Icon name="plus" size={13} />
+          <span>添加字段</span>
         </button>
         <button type="button" className="btn btn-sm" onClick={onSave} disabled={!selected || save.isPending}>
           {save.isPending ? "保存中…" : "保存模板（不消耗模型额度）"}
@@ -255,7 +269,7 @@ export function TemplatePanel({ matrixTemplateId }: { matrixTemplateId?: string 
           {rerun.isPending ? "启动中…" : "重跑受影响部分"}
         </button>
       </div>
-      {error ? <p className="tiny" style={{ color: "var(--danger, #b00020)", margin: 0 }}>{"保存被拒绝：" + error}</p> : null}
+      {error ? <div className="error-block" role="alert">{"保存被拒绝：" + error}</div> : null}
       <p className="tiny muted" style={{ margin: 0 }}>
         保存模板不会自动调用模型，也不会重新解析 PDF；只有点击“重跑受影响部分”才重新提取受影响字段并重建矩阵列。
       </p>

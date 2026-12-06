@@ -1,8 +1,66 @@
-.model-selector-wrap { position: relative; display: inline-flex; }
-.model-selector { display: inline-flex; align-items: center; gap: 5px; max-width: 210px; min-height: 34px; padding: 5px 9px; overflow: hidden; border: 0; border-radius: 8px; color: #777a81; background: transparent; cursor: pointer; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
-.model-selector:hover { color: #202124; background: #f7f7f8; }
-.model-menu { position: absolute; right: 0; bottom: 44px; z-index: 45; display: grid; gap: 10px; width: min(310px, calc(100vw - 28px)); padding: 12px; border: 1px solid #d7d8dd; border-radius: 14px; background: #fff; box-shadow: 0 18px 50px rgba(25, 27, 38, 0.15); }
-.model-menu > strong { color: #4b4d52; font-size: 12px; }
-.model-menu > label { display: grid; gap: 5px; color: #777a81; font-size: 11px; }
-.model-menu .select { min-height: 36px; font-size: 12px; }
-.model-menu .btn { justify-self: end; }
+.model-selector-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.model-selector {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 220px;
+  min-height: 28px;
+  padding: 3px 9px;
+  overflow: hidden;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: var(--ink-muted);
+  background: transparent;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+
+.model-selector span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.model-selector:hover {
+  color: var(--ink-primary);
+  background: var(--bg-hover);
+}
+
+.model-menu {
+  position: absolute;
+  right: 0;
+  bottom: 34px;
+  z-index: 45;
+  display: grid;
+  gap: 10px;
+  width: min(300px, calc(100vw - 28px));
+  padding: 14px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-md);
+}
+
+.model-menu > strong {
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.model-menu > label {
+  display: grid;
+  gap: 4px;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.model-menu .btn {
+  justify-self: end;
+}

@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import type { MatrixDetail, MatrixCell } from "../../api/types";
 import { EvidenceChip } from "../../components/EvidenceChip";
+import { Icon } from "../../components/Icon";
 import { useUiStore } from "../../stores/ui";
 import { filterDimensions } from "../../lib/matrix";
 import { useWorkspace } from "../workspace/WorkspaceLayout";
@@ -15,6 +16,12 @@ const RELATION_LABELS: Record<string, string> = {
   consistent: "一致",
   incomparable: "不可比",
   insufficient_evidence: "证据不足",
+};
+
+const REVIEW_STATE_LABELS: Record<string, string> = {
+  verified: "已核验",
+  unverified: "待核验",
+  needs_review: "待核验",
 };
 
 export function MatrixPage() {
@@ -78,9 +85,10 @@ export function MatrixPage() {
       <div className="stack">
         <TemplatePanel matrixTemplateId={null} />
         <div className="empty-state stack" style={{ alignItems: "center" }}>
-          <p>尚未生成观点矩阵。矩阵只汇总已完成的论文卡片。</p>
+          <p style={{ margin: 0 }}>尚未生成观点矩阵。矩阵只汇总已完成的论文卡片。</p>
           <button type="button" className="btn btn-primary" onClick={() => build.mutate()} disabled={build.isPending}>
-            {build.isPending ? "启动中…" : "生成观点矩阵"}
+            <Icon name="grid" size={14} />
+            <span>{build.isPending ? "启动中…" : "生成观点矩阵"}</span>
           </button>
         </div>
       </div>
@@ -95,21 +103,22 @@ export function MatrixPage() {
   const inspectorDocument = matrix.documents.find((document) => document.id === inspectorCell?.document_id);
 
   return (
-    <div className="stack">
-      <div className="row-between">
-        <div>
-          <h2 style={{ fontSize: 18 }}>跨文献观点矩阵</h2>
+    <div className="stack" style={{ gap: 16 }}>
+      <div className="row-between" style={{ flexWrap: "wrap" }}>
+        <div className="stack" style={{ gap: 3 }}>
+          <h2 style={{ fontSize: 16 }}>跨文献观点矩阵</h2>
           <p className="tiny muted" style={{ margin: 0 }}>
             {matrix.documents.length} 篇 × {matrix.dimensions.length} 维度 · 状态：
             {matrix.status === "complete" ? "完整" : "部分（未通过完整验收）"} · 产物版本 v{matrix.artifact_version}
             {matrix.template_name ? ` · 模板：${matrix.template_name} v${matrix.template_version}` : ""}
           </p>
         </div>
-        <div className="row">
+        <div className="row" style={{ flexWrap: "wrap" }}>
           <TemplatePanel matrixTemplateId={matrix.template_id} />
           <span className="badge badge-accent">{matrix.provider_mode === "mock" ? "Mock 产物" : matrix.provider_mode}</span>
           <button type="button" className="btn btn-sm" onClick={() => build.mutate()}>
-            重新生成
+            <Icon name="refresh" size={12} />
+            <span>重新生成</span>
           </button>
         </div>
       </div>
@@ -131,7 +140,7 @@ export function MatrixPage() {
             清除筛选
           </button>
         ) : null}
-        <span className="tiny muted" aria-live="polite">
+        <span className="tiny muted" aria-live="polite" style={{ marginLeft: 4 }}>
           当前显示 {visibleDimensions.length}/{dimensions.length} 个维度
         </span>
       </div>
@@ -144,7 +153,7 @@ export function MatrixPage() {
               <th scope="col">比较维度</th>
               {matrix.documents.map((document) => (
                 <th key={document.id} scope="col" title={document.title}>
-                  {document.paper_no}
+                  <span className="paper-no">{document.paper_no}</span>
                 </th>
               ))}
             </tr>
@@ -156,10 +165,12 @@ export function MatrixPage() {
                 {matrix.documents.map((document) => {
                   const cell = cellMap.get(`${document.id}:${dimension.key}`);
                   const empty = !cell || cell.stance !== "reported";
+                  const selected = Boolean(cell && inspectorCellId === cell.id);
+                  const verified = cell?.review_state === "verified";
                   return (
                     <td
                       key={document.id}
-                      className={`matrix-cell${empty ? " empty" : ""}`}
+                      className={`matrix-cell${empty ? " empty" : ""}${selected ? " is-selected" : ""}`}
                       tabIndex={0}
                       role="button"
                       aria-label={`${document.paper_no} ${dimension.label}：${cell?.text ? cell.text.slice(0, 30) : "未报告"}`}
@@ -179,7 +190,19 @@ export function MatrixPage() {
                     >
                       {cell?.text ? cell.text : cell?.stance === "not_reported" ? "未报告" : "证据不足"}
                       <span className="cell-stance">
-                        {cell ? `${cell.stance} · ${cell.evidence_count} 条证据 · ${cell.review_state}` : "无单元格"}
+                        {cell ? (
+                          <>
+                            <span className={`status-dot ${verified ? "is-ok" : ""}`} aria-hidden="true" />
+                            <span>
+                              {cell.evidence_count} 条证据 · {REVIEW_STATE_LABELS[cell.review_state] ?? cell.review_state}
+                            </span>
+                            <span className="sr-only">
+                              {cell.stance} {cell.review_state}
+                            </span>
+                          </>
+                        ) : (
+                          "无单元格"
+                        )}
                       </span>
                     </td>
                   );
@@ -190,25 +213,70 @@ export function MatrixPage() {
         </table>
       </div>
 
+      {inspectorCell ? (
+        <section className="inspector" aria-label="单元格证据检查器">
+          <div className="inspector-inner stack">
+            <div className="row-between" style={{ flexWrap: "wrap" }}>
+              <h3 style={{ fontSize: 14 }}>
+                {inspectorDocument?.paper_no} ·{" "}
+                {matrix.dimensions.find((dimension) => dimension.key === inspectorCell.dimension_key)?.label}
+              </h3>
+              <div className="row">
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => verify.mutate(inspectorCell.id)}>
+                  <Icon name="check" size={13} />
+                  <span>人工核验</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => {
+                    closeInspector();
+                    lastFocus.current?.focus();
+                  }}
+                >
+                  关闭（Esc）
+                </button>
+              </div>
+            </div>
+            <p style={{ margin: 0 }}>{inspectorCell.text || "该维度未报告；已记录否定检索范围。"}</p>
+            <div className="evidence-row" style={{ marginTop: 2 }}>
+              {inspectorCell.evidence_ids.map((evidenceId) => (
+                <EvidenceChip key={evidenceId} evidenceId={evidenceId} />
+              ))}
+              <span className="badge">{inspectorCell.stance}</span>
+              <span className={`badge ${inspectorCell.review_state === "verified" ? "badge-ok" : ""}`}>
+                {REVIEW_STATE_LABELS[inspectorCell.review_state] ?? inspectorCell.review_state}
+              </span>
+            </div>
+          </div>
+        </section>
+      ) : null}
+
       <section aria-label="观点差异组" className="stack">
-        <div className="row-between">
-          <h3 style={{ fontSize: 16 }}>观点差异组（{matrix.difference_groups.length} 组）</h3>
+        <div className="row-between" style={{ flexWrap: "wrap" }}>
+          <h3 style={{ fontSize: 15 }}>观点差异组（{matrix.difference_groups.length} 组）</h3>
           {matrix.difference_groups.filter((group) => ["genuine_difference", "conflict"].includes(group.relation)).length < 2 ? (
             <span className="badge badge-warn" title="示例文献包的验收要求；不会为了凑数而伪造冲突">
               示例包差异验收未满足（需要至少 2 组真实差异）
             </span>
           ) : (
-            <span className="badge badge-ok">示例包差异验收已满足</span>
+            <span className="badge badge-ok">
+              <Icon name="check-circle" size={12} />
+              <span>示例包差异验收已满足</span>
+            </span>
           )}
         </div>
         {matrix.difference_groups.length ? (
           <div className="diff-list">
             {matrix.difference_groups.map((group) => (
-              <article key={group.id} className="diff-card">
-                <div className="row-between">
-                  <strong>
-                    {(matrix.dimensions.find((dimension) => dimension.key === group.dimension_key)?.label ?? group.dimension_key)} ·{" "}
-                    {RELATION_LABELS[group.relation] ?? group.relation}
+              <article key={group.id} className="diff-card" data-relation={group.relation}>
+                <div className="row-between" style={{ flexWrap: "wrap" }}>
+                  <strong className="row" style={{ gap: 6 }}>
+                    <Icon name="compare" size={13} />
+                    <span>
+                      {(matrix.dimensions.find((dimension) => dimension.key === group.dimension_key)?.label ?? group.dimension_key)} ·{" "}
+                      {RELATION_LABELS[group.relation] ?? group.relation}
+                    </span>
                   </strong>
                   <span className="badge badge-warn">{group.comparability}</span>
                 </div>
@@ -222,7 +290,7 @@ export function MatrixPage() {
                       <div key={`${group.id}-${side.side}`} className="diff-side">
                         <div className="paper-no">{document?.paper_no}</div>
                         <p style={{ margin: "4px 0" }}>{side.position}</p>
-                        <div className="evidence-row">
+                        <div className="evidence-row" style={{ marginTop: 4 }}>
                           {side.evidence_ids.map((evidenceId) => (
                             <EvidenceChip key={evidenceId} evidenceId={evidenceId} />
                           ))}
@@ -238,42 +306,6 @@ export function MatrixPage() {
           <div className="empty-state">当前没有通过双边证据校验的差异组。不可比或单边证据会被自动降级。</div>
         )}
       </section>
-
-      {inspectorCell ? (
-        <section className="inspector" aria-label="单元格证据检查器">
-          <div className="inspector-inner stack">
-            <div className="row-between">
-              <h3 style={{ fontSize: 15 }}>
-                {inspectorDocument?.paper_no} ·{" "}
-                {matrix.dimensions.find((dimension) => dimension.key === inspectorCell.dimension_key)?.label}
-              </h3>
-              <div className="row">
-                <button type="button" className="btn btn-sm" onClick={() => verify.mutate(inspectorCell.id)}>
-                  人工核验
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => {
-                    closeInspector();
-                    lastFocus.current?.focus();
-                  }}
-                >
-                  关闭（Esc）
-                </button>
-              </div>
-            </div>
-            <p style={{ margin: 0 }}>{inspectorCell.text || "该维度未报告；已记录否定检索范围。"}</p>
-            <div className="evidence-row">
-              {inspectorCell.evidence_ids.map((evidenceId) => (
-                <EvidenceChip key={evidenceId} evidenceId={evidenceId} />
-              ))}
-              <span className="badge">{inspectorCell.stance}</span>
-              <span className="badge">{inspectorCell.review_state}</span>
-            </div>
-          </div>
-        </section>
-      ) : null}
     </div>
   );
 }
