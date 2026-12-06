@@ -247,8 +247,9 @@ def _is_casual_tokens(text: str) -> bool:
 def is_smalltalk_question(text: str, scope: dict[str, Any] | None = None) -> bool:
     """Return True only for an unambiguous short casual message.
 
-    ``scope`` is the turn's explicit scope.  Selecting documents/evidence means
-    the user is asking about literature even if the typed text is "你好".
+    ``scope`` is the turn's explicit scope.  Supplying any scope field --
+    even an empty list or empty query -- means the user intended the evidence
+    pipeline, so the message stays research.
     """
     if not isinstance(text, str):
         return False
@@ -256,7 +257,9 @@ def is_smalltalk_question(text: str, scope: dict[str, Any] | None = None) -> boo
     if not stripped or len(stripped) > 40:
         return False
     if scope:
-        if any(scope.get(field) for field in _SCOPE_FIELDS):
+        # Presence, not truthiness: document_ids: [], evidence_ids: [] and
+        # query: "" are still explicit scopes and must keep research semantics.
+        if any(field in scope for field in _SCOPE_FIELDS):
             return False
     if _PAPER_REF.search(stripped):
         return False

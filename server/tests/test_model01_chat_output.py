@@ -243,6 +243,21 @@ def test_smalltalk_classifier_treats_explicit_scope_as_research() -> None:
     assert is_smalltalk_question("你好", scope={}) is True
 
 
+@pytest.mark.parametrize(
+    "scope",
+    [
+        {"document_ids": []},
+        {"evidence_ids": []},
+        {"query": ""},
+        {"document_ids": [], "evidence_ids": [], "query": ""},
+    ],
+)
+def test_smalltalk_classifier_treats_present_empty_scope_fields_as_research(scope: dict[str, Any]) -> None:
+    # Presence, not truthiness: an explicit empty scope is still a real scope.
+    assert is_smalltalk_question("你好", scope=scope) is False
+    assert is_smalltalk_question("测试", scope=scope) is False
+
+
 # ---------------------------------------------------------------------------
 # casual conversation reaches the real text model without documents
 # ---------------------------------------------------------------------------
@@ -335,6 +350,61 @@ async def test_greeting_with_documents_skips_retrieval_and_evidence_json(db: Dat
     assert result["content"]["cited_evidence_ids"] == []
     assert result["content"]["used_document_ids"] == []
     assert all(block["type"] == "text" for block in result["content"]["blocks"])
+
+
+async def test_explicit_empty_document_scope_keeps_empty_scope_termination(db: Database) -> None:
+    with db.session() as session:
+        _add_project(session, "prj_empty_scope")
+        document, block, page = _add_document(session, "prj_empty_scope", "P1")
+        _add_evidence(session, "prj_empty_scope", document, block, page, "本研究共有 96 名参与者。")
+        _add_conversation(session, "prj_empty_scope", "cnv_empty_scope")
+
+    turn = chat_service.create_turn(
+        db,
+        conversation_id="cnv_empty_scope",
+        question="你好",
+        project_id="prj_empty_scope",
+        scope={"document_ids": []},
+    )
+    gateway = _TextGateway()
+    result = await _execute(db, gateway, turn["turn_id"])
+
+    assert result["status"] == "complete", result
+    assert result["content"]["answer_status"] == "out_of_scope"
+    assert "指定的文献范围为空" in result["content"]["text"]
+    assert gateway.text_calls == []
+    assert gateway.json_calls == []
+    with db.session() as session:
+        turn_row = session.get(Turn, turn["turn_id"])
+    assert turn_row is not None and turn_row.router == "retrieve_answer_validate"
+
+
+@pytest.mark.parametrize("scope", [{"evidence_ids": []}, {"query": ""}])
+async def test_present_empty_evidence_or_query_scope_does_not_call_text_model(
+    db: Database, scope: dict[str, Any]
+) -> None:
+    with db.session() as session:
+        _add_project(session, "prj_empty_evidence")
+        _add_conversation(session, "prj_empty_evidence", "cnv_empty_evidence")
+
+    turn = chat_service.create_turn(
+        db,
+        conversation_id="cnv_empty_evidence",
+        question="测试",
+        project_id="prj_empty_evidence",
+        scope=scope,
+    )
+    gateway = _TextGateway()
+    result = await _execute(db, gateway, turn["turn_id"])
+
+    assert result["status"] == "complete", result
+    assert result["content"]["answer_status"] == "out_of_scope"
+    assert "当前还没有可检索的文献" in result["content"]["text"]
+    assert gateway.text_calls == []
+    assert gateway.json_calls == []
+    with db.session() as session:
+        turn_row = session.get(Turn, turn["turn_id"])
+    assert turn_row is not None and turn_row.router == "retrieve_answer_validate"
 
 
 # ---------------------------------------------------------------------------

@@ -61,11 +61,10 @@ def _recovery_settings(settings: Settings) -> Settings | None:
 
 
 def _plain_text(content: str) -> str:
-    """Unwrap a plain-text answer.
+    """Unwrap the local Mock/Replay text envelope.
 
-    Live providers return raw text.  The local Mock stub always serialises its
-    builder result as JSON, so a ``{"text": "..."}`` envelope is accepted as
-    well; a JSON answer to a real question is never re-interpreted.
+    Only Mock/Replay use a JSON envelope (their builders return a dict and the
+    stub serialises it).  Live answers are passed through without JSON parsing.
     """
     stripped = content.strip()
     if not stripped:
@@ -552,7 +551,11 @@ class ModelGateway:
                         raise _terminal_missing_output(exc, attempts, text_mode=True) from exc
                     raise
                 record_usage(response)
-                text = _plain_text(response.content)
+                text = (
+                    _plain_text(response.content)
+                    if mode in {"mock", "replay"}
+                    else response.content.strip()
+                )
                 if text and not response.meta.get("truncated"):
                     break
                 if attempts == 1:

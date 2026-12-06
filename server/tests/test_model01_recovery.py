@@ -396,8 +396,8 @@ async def test_plain_text_mode_does_not_request_a_json_response_format(
 # ---------------------------------------------------------------------------
 
 
-def _gateway(tmp_path, monkeypatch) -> ModelGateway:
-    gateway = ModelGateway(_settings(tmp_path), object(), "token")
+def _gateway(tmp_path, monkeypatch, **overrides: Any) -> ModelGateway:
+    gateway = ModelGateway(_settings(tmp_path, **overrides), object(), "token")
     monkeypatch.setattr(gateway, "_write_call", lambda *args, **kwargs: None)
     monkeypatch.setattr(gateway, "_finish_call", lambda *args, **kwargs: None)
     return gateway
@@ -588,7 +588,7 @@ async def test_text_second_reasoning_only_stop_is_terminal(monkeypatch, tmp_path
 
 @pytest.mark.asyncio
 async def test_text_unwraps_a_mock_json_text_envelope(monkeypatch, tmp_path) -> None:
-    gateway = _gateway(tmp_path, monkeypatch)
+    gateway = _gateway(tmp_path, monkeypatch, mode="mock")
 
     async def fake_call(messages, **kwargs):
         return _text_response(json.dumps({"text": "你好！"}, ensure_ascii=False))
@@ -597,6 +597,26 @@ async def test_text_unwraps_a_mock_json_text_envelope(monkeypatch, tmp_path) -> 
 
     data = await gateway.complete_text(stage="chat_text", payload={"question": "你好"}, project_id="prj")
     assert data["text"] == "你好！"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"text": "供应商原文"}',
+        '"供应商原文"',
+    ],
+)
+async def test_live_text_is_returned_verbatim_without_envelope_unwrapping(monkeypatch, tmp_path, raw: str) -> None:
+    gateway = _gateway(tmp_path, monkeypatch)
+
+    async def fake_call(messages, **kwargs):
+        return _text_response(raw)
+
+    monkeypatch.setattr(gateway, "_call_with_cancel", fake_call)
+
+    data = await gateway.complete_text(stage="chat_text", payload={"question": "你好"}, project_id="prj")
+    assert data["text"] == raw
 
 
 # ---------------------------------------------------------------------------
