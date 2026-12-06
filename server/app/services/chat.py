@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import re
 from typing import Any
 
 from sqlalchemy import func, select
@@ -30,7 +31,7 @@ from .chat_scope import MAX_EVIDENCE_PER_TURN, merge_evidence_results
 from .chat_scope import resolve_document_scope as _resolve_document_scope
 from .datetimes import isoformat_utc
 from .events import emit
-from .evidence import AliasMap, clean_and_validate
+from .evidence import AliasMap, citation_direction_warning, clean_and_validate
 from .numeric import rationale, verify_numbers
 from .query_rewrite import rewrite_question
 from .retrieval import search_rrf
@@ -587,6 +588,25 @@ def _fail_turn_unexpected(db: Database, turn_id: str) -> None:
         emit(session, turn.project_id, "message.failed", {"turn_id": turn_id, "message_id": assistant.id if assistant else None, "error": {"code": "INTERNAL_ERROR"}})
 
 
+def _citation_block(text, evidence_ids, evidence_rows, verification_note=None):
+    quotes = [evidence_rows[item].quote_raw for item in evidence_ids]
+    # A numbered list and its leading paper label describe the layout of an
+    # answer; check the claim itself for numbers and direction.
+    claim = re.sub(r"^ {0,3}\d{1,9}[.)][ \t]+", "", text, flags=re.M)
+    claim = re.sub(r"^(?:\*\*P\d+\*\*|P\d+)[ \t]*[:：][ \t]*", "", claim, flags=re.I | re.M)
+    numbers = verify_numbers(claim, quotes)
+    direction_warning = citation_direction_warning(claim, quotes)
+    notes = [verification_note, direction_warning, None if numbers.ok else rationale(numbers)]
+    note = "；".join(dict.fromkeys(str(value) for value in notes if value)) or None
+    return {
+        "type": "citation",
+        "text": text,
+        "evidence_ids": evidence_ids,
+        "citation_state": "unverified" if note else "verified",
+        "verification_note": note,
+    }
+
+
 def _build_answer_content(cleaned, evidence_rows, paper_map, report, retrieved, document_ids) -> dict[str, Any]:
     statements = cleaned.get("statements") or []
     blocks: list[dict[str, Any]] = []
@@ -604,13 +624,11 @@ def _build_answer_content(cleaned, evidence_rows, paper_map, report, retrieved, 
         if not evidence_ids:
             blocks.append({"type": "text", "text": f"（待核验）{text}", "citation_state": "unverified"})
             continue
-        evidence_quotes = [evidence_rows[evidence_id].quote_raw for evidence_id in evidence_ids]
-        report_numbers = verify_numbers(text, evidence_quotes)
-        note = statement.get("verification_note") or (None if report_numbers.ok else rationale(report_numbers))
-        citation_state = "verified"
+        block = _citation_block(text, evidence_ids, evidence_rows, statement.get("verification_note"))
+        note = block["verification_note"]
         if note:
-            citation_state = "unverified"
             verification_notes.append(note)
+            block["text"] = f"（待核验：{note}）{text}"
             for evidence_id in evidence_ids:
                 if evidence_id not in unverified:
                     unverified.append(evidence_id)
@@ -618,14 +636,7 @@ def _build_answer_content(cleaned, evidence_rows, paper_map, report, retrieved, 
             if evidence_id not in cited:
                 cited.append(evidence_id)
             used_docs.add(evidence_rows[evidence_id].document_id)
-        blocks.append(
-            {
-                "type": "citation",
-                "text": f"（待核验：{note}）{text}" if note else text,
-                "evidence_ids": evidence_ids,
-                "citation_state": citation_state,
-            }
-        )
+        blocks.append(block)
     answer_status = cleaned.get("answer_status", "answered")
     if answer_status in ("not_reported", "insufficient_evidence") and retrieved.get("results"):
         answer_status = "insufficient_verification"
