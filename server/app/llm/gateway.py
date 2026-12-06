@@ -313,8 +313,34 @@ class ModelGateway:
                     raise
                 record_usage(response)
                 if response.meta.get("truncated"):
-                    # A non-empty truncated JSON payload cannot be repaired by
-                    # repeating the same full prompt; terminate before repair.
+                    # A non-empty truncated JSON payload still has no visible
+                    # answer when the extractor only saw JSON syntax. In live
+                    # streaming, spend the same single bounded recovery that
+                    # the adapter-raised path uses; once statement text was
+                    # visible, retrying would duplicate it. Non-streaming
+                    # callers keep the existing "do not repeat a truncated
+                    # JSON prompt" contract.
+                    recovery = (
+                        _recovery_settings(attempt_settings)
+                        if stream_callback is not None
+                        and not streamed
+                        and attempts == 1
+                        and not (cancel_event is not None and cancel_event.is_set())
+                        else None
+                    )
+                    if recovery is not None:
+                        if on_text_reset is not None:
+                            on_text_reset()
+                        streamed = False
+                        attempt_settings = recovery
+                        log(
+                            "model.truncation_recovery",
+                            stage=stage,
+                            call_id=call_id,
+                            attempt=attempts,
+                            had_visible_text=False,
+                        )
+                        continue
                     raise CoScienceError(
                         "MODEL_OUTPUT_TRUNCATED",
                         detail={

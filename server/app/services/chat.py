@@ -546,6 +546,7 @@ class _ProvisionalAnswer:
         self._last_emitted_len = 0
         self._last_emitted_text = ""
         self._emitted_events = 0
+        self._reset_pending = False
         self._closed = False
         self._extractor = StatementTextStream(self._append) if json_mode else None
 
@@ -579,12 +580,17 @@ class _ProvisionalAnswer:
         self._last_emitted_text = ""
         if self._extractor is not None:
             self._extractor.reset()
+        self._reset_pending = False
         if persisted:
-            # Keep both the revision and the event budget monotonic: a reset
-            # must reach the client as a newer snapshot that clears the old
-            # text (including whitespace), and the total number of durable
-            # delta rows must stay bounded.
-            self._persist()
+            if self._emitted_events < STREAM_DELTA_MAX_EVENTS - 1:
+                # There is room for both this clear snapshot and the reserved
+                # post-reset answer snapshot. Keep the last slot free so the
+                # retried answer can replace the blank text on screen.
+                self._persist()
+            # When the normal budget is already exhausted, merge the reset
+            # with the next visible answer snapshot instead of writing event
+            # 241: the next snapshot replaces the whitespace atomically.
+            self._reset_pending = True
         # Show the first fragment of the repaired/retried answer immediately
         # instead of waiting for a coalescing window that belonged to old text.
         self._last_emitted_at = 0.0
@@ -603,7 +609,12 @@ class _ProvisionalAnswer:
             return
         if not self.text or self.text == self._last_emitted_text:
             return
-        if self._emitted_events >= STREAM_DELTA_MAX_EVENTS:
+        if self._reset_pending and not self.has_visible_text:
+            # The reserved reset slot must be spent on real answer text, not on
+            # more blank fragments from the retried attempt.
+            return
+        budget = STREAM_DELTA_MAX_EVENTS if self._reset_pending else STREAM_DELTA_MAX_EVENTS - 1
+        if self._emitted_events >= budget:
             return
         if len(self.text) > STREAM_DELTA_MAX_CHARS:
             # A supplier that streams an enormous answer must not turn every
@@ -614,17 +625,23 @@ class _ProvisionalAnswer:
         grew = len(self.text) - self._last_emitted_len
         if grew < STREAM_DELTA_MIN_CHARS and now - self._last_emitted_at < STREAM_DELTA_MIN_INTERVAL:
             return
-        self._persist(now=now)
+        if self._persist(now=now) and self._reset_pending:
+            self._reset_pending = False
 
-    def _persist(self, *, now: float | None = None) -> None:
+    def _persist(self, *, now: float | None = None) -> bool:
         now = now if now is not None else time.monotonic()
+        if self._emitted_events >= STREAM_DELTA_MAX_EVENTS:
+            # A hard guard shared by every persistence entry point (normal
+            # coalescing, reset and future callers): one turn never writes more
+            # than the configured number of durable delta rows.
+            return False
         with self.db.session() as session:
             turn = session.get(Turn, self.turn_id)
             if turn is None or turn.status != "running":
-                return
+                return False
             assistant = session.get(Message, self.message_id)
             if assistant is None or assistant.status != "streaming":
-                return
+                return False
             self.revision += 1
             content = dict(assistant.content_json or {})
             blocks: list[dict[str, Any]] = []
@@ -666,6 +683,7 @@ class _ProvisionalAnswer:
         self._last_emitted_len = len(self.text)
         self._last_emitted_text = self.text
         self._emitted_events += 1
+        return True
 
 
 async def _run_turn(db: Database, gateway: ModelGateway, settings: Settings, turn_id: str) -> dict[str, Any]:

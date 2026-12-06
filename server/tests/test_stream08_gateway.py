@@ -14,7 +14,10 @@ from app.db import Database
 from app.errors import CoScienceError
 from app.llm.gateway import ModelGateway
 from app.llm.streaming import StatementTextStream
-from app.models import ModelCall
+from app.models import Conversation, Message, ModelCall, Project
+from app.services import chat as chat_service
+from app.services.cancellation import cancellations
+from app.services.events import list_events
 from tests.test_stream08_helpers import (
     FakeStreamProvider,
     ProviderReply,
@@ -345,6 +348,51 @@ async def test_blank_stream_then_reasoning_truncation_still_recovers_for_json(ru
 
 
 @pytest.mark.asyncio
+async def test_json_syntax_only_truncation_recovers_in_live_streaming(runtime, provider) -> None:
+    gateway, _database = runtime
+    replies = [
+        ProviderReply(
+            frames=[
+                (None, _chat_delta({"content": '{"statements":['})),
+                (None, _chat_delta({}, "length", {"prompt_tokens": 20, "completion_tokens": 4000})),
+                (None, "[DONE]"),
+            ]
+        ),
+        ProviderReply(frames=stream_json_answer(chunks=split_json(answer_payload(), 40))),
+    ]
+
+    def respond(_record):
+        return replies.pop(0) if len(replies) > 1 else replies[0]
+
+    provider.server.responder = respond
+    stream = StatementTextStream()
+    resets: list[bool] = []
+    after_reset: list[str] = []
+
+    def reset() -> None:
+        stream.reset()
+        resets.append(True)
+        after_reset.append(stream.text)
+
+    data = await gateway.complete_json(
+        stage="chat",
+        payload={"question": "q"},
+        alias_map={"E1": "EV-STREAM08"},
+        project_id="prj_stream",
+        on_text_delta=lambda fragment: (stream.feed(fragment), bool(stream.text.strip()))[1],
+        on_text_reset=reset,
+    )
+
+    assert data["statements"]
+    assert data["_meta"]["attempts"] == 2
+    assert len(provider.requests) == 2
+    assert resets == [True]
+    assert after_reset == [""]
+    assert "第一段" in stream.text
+    assert "statements" not in stream.text
+
+
+@pytest.mark.asyncio
 async def test_visible_statement_text_then_truncation_does_not_retry(runtime, provider) -> None:
     gateway, _database = runtime
     provider.state["reply"] = ProviderReply(
@@ -374,3 +422,88 @@ async def test_visible_statement_text_then_truncation_does_not_retry(runtime, pr
     assert stream.text == "第一段"
     assert len(provider.requests) == 1
     assert resets == []
+
+
+@pytest.mark.asyncio
+async def test_reset_respects_the_delta_budget_after_240_whitespace_fragments(runtime, provider) -> None:
+    gateway, database = runtime
+    with database.session() as session:
+        session.add(Project(id="prj_budget", name="budget"))
+        session.flush()
+        session.add(
+            Conversation(
+                id="cnv_budget",
+                project_id="prj_budget",
+                title="budget",
+                scope_json={"project_id": "prj_budget"},
+            )
+        )
+    turn = chat_service.create_turn(
+        database,
+        conversation_id="cnv_budget",
+        question="你好",
+        project_id="prj_budget",
+    )
+    event = cancellations.get(turn["turn_id"])
+    assert event is not None
+    provisional = chat_service._ProvisionalAnswer(
+        database,
+        turn_id=turn["turn_id"],
+        message_id=turn["message_id"],
+        project_id="prj_budget",
+        conversation_id="cnv_budget",
+        seq=2,
+        run_id=turn["run_id"],
+        cancel_event=event,
+        json_mode=False,
+        label="正在生成回答",
+    )
+
+    frames: list[tuple[str | None, dict[str, Any] | str]] = [
+        (None, _chat_delta({"content": " " * 24})) for _ in range(240)
+    ]
+    frames.append((None, _chat_delta({}, "length", {"prompt_tokens": 10, "completion_tokens": 4000})))
+    frames.append((None, "[DONE]"))
+    replies = [
+        ProviderReply(frames=frames),
+        ProviderReply(frames=stream_json_answer(chunks=["完整回答"])),
+    ]
+
+    def respond(_record):
+        return replies.pop(0) if len(replies) > 1 else replies[0]
+
+    provider.server.responder = respond
+    resets: list[bool] = []
+
+    def reset() -> None:
+        resets.append(True)
+        provisional.reset()
+
+    try:
+        data = await gateway.complete_text(
+            stage="chat_text",
+            payload={"question": "你好"},
+            project_id="prj_budget",
+            on_text_delta=provisional.feed,
+            on_text_reset=reset,
+        )
+    finally:
+        provisional.close()
+        cancellations.remove(turn["turn_id"])
+
+    assert data["text"] == "完整回答"
+    assert data["attempts"] == 2
+    assert len(provider.requests) == 2
+    assert resets == [True]
+
+    with database.session() as session:
+        message = session.get(Message, turn["message_id"])
+        events = list_events(session, "prj_budget", 0, 4000)
+    assert message is not None
+    assert message.content_json["text"] == "完整回答"
+    deltas = [event for event in events if event.type == "message.delta"]
+    assert len(deltas) == 240
+    revisions = [event.payload_json["stream_revision"] for event in deltas]
+    assert revisions == list(range(1, 241))
+    assert deltas[-1].payload_json["text"] == "完整回答"
+    assert all(event.payload_json["text"].strip() == "" for event in deltas[:-1])
