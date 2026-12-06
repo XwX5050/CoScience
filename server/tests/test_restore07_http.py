@@ -51,12 +51,11 @@ def test_http_restore_populates_empty_workspace_and_duplicate_is_idempotent(clie
     assert question["answer_message_id"] == "msg_restore_answer"
     assert question["evidence_ids"] == ["EV-RESTORE-1"]
 
-    conversations = client.get("/api/v1/conversations").json()["items"]
-    branch = next(item for item in conversations if item["id"] == "cnv_restore_branch")
-    assert branch["parent_id"] == "cnv_restore_parent"
     branch_detail = client.get("/api/v1/conversations/cnv_restore_branch")
     assert branch_detail.status_code == 200, branch_detail.text
-    assert branch_detail.json()["fork_from_message_id"] == "msg_restore_user"
+    branch = branch_detail.json()
+    assert branch["parent_id"] == "cnv_restore_parent"
+    assert branch["fork_from_message_id"] == "msg_restore_user"
     branch_messages = client.get("/api/v1/conversations/cnv_restore_branch/messages?limit=200")
     assert branch_messages.status_code == 200, branch_messages.text
     assert [item["seq"] for item in branch_messages.json()["items"]] == [1, 2]
