@@ -24,8 +24,10 @@ FORBIDDEN_MODEL_FIELDS = {"quote", "page", "page_index", "url", "link", "pdf_pag
 
 # Qualitative direction checks are deterministic alerts, not claim approval.
 # They understand a deliberately narrow grammar: one subject, one explicit
-# up/down change and one outcome, optionally preceded by a comparison phrase.
-# Ambiguous, mixed or hedged passages abstain instead of guessing.
+# change and one outcome, optionally with a comparison baseline. Numeric
+# up/down words are distinguished from metric-aware "improve" valence; a
+# comparison keeps both sides so swapped sides invert the relation while
+# mismatched baselines abstain. Ambiguous, mixed or hedged passages abstain.
 _OUTCOMES = {
     "accuracy": ("准确率", "正确率", "准确度", "accuracy", "accuracies"),
     "error_rate": ("错误率", "差错率", "error rate", "error rates"),
@@ -37,10 +39,13 @@ _METRIC = re.compile(
     re.I,
 )
 
-_UP_CN = r"提高|提升|增加|升高|上升|增高|增强|改善"
+_UP_CN = r"提高|提升|增加|升高|上升|增高|增强"
 _DOWN_CN = r"降低|减少|下降|减低|减弱|削弱"
-_EN_UP = r"(?<![a-z])(?:increase[ds]?|improve[ds]?|raise[ds]?|higher|greater|enhance[ds]?)\b"
+_IMPROVE_CN = r"改善|改进"
+_EN_UP = r"(?<![a-z])(?:increase[ds]?|raise[ds]?|higher|greater|enhance[ds]?)\b"
 _EN_DOWN = r"(?<![a-z])(?:decrease[ds]?|reduce[ds]?|lower(?:ed|s)?|declin(?:e[ds]?|ing)|drop(?:s|ped)?|weaker)\b"
+_IMPROVE_EN = r"(?<![a-z])improve[ds]?\b"
+_IMPROVE_DIRECTIONS = {"accuracy": "up", "error_rate": "down", "response_time": "down"}
 _NEG_CN = r"(?:并未能|并没有|并未|并不能|未能|不曾|不能|无法|不会|未见|未发现|没有|未|没|不|无)"
 _ADV_CN = r"(?:显著地|显著|明显|统计学上|统计上)"
 _NEG_EN = r"(?:did\s+not|does\s+not|do\s+not|didn't|doesn't|don't|was\s+not|were\s+not|is\s+not|are\s+not|no\s+longer|never|not)"
@@ -48,8 +53,10 @@ _ADV_EN = r"(?:significantly|substantially|markedly)"
 _CHANGE = re.compile(
     rf"(?:(?P<neg_cn>{_NEG_CN})\s*)?(?:(?P<adv_cn>{_ADV_CN})\s*)?(?P<up_cn>{_UP_CN})"
     rf"|(?:(?P<neg_cn_down>{_NEG_CN})\s*)?(?:(?P<adv_cn_down>{_ADV_CN})\s*)?(?P<down_cn>{_DOWN_CN})"
+    rf"|(?:(?P<neg_cn_improve>{_NEG_CN})\s*)?(?:(?P<adv_cn_improve>{_ADV_CN})\s*)?(?P<improve_cn>{_IMPROVE_CN})"
     rf"|(?:(?P<neg_en>{_NEG_EN})\s+)?(?:(?P<adv_en>{_ADV_EN})\s+)?(?P<up_en>{_EN_UP})"
-    rf"|(?:(?P<neg_en_down>{_NEG_EN})\s+)?(?:(?P<adv_en_down>{_ADV_EN})\s+)?(?P<down_en>{_EN_DOWN})",
+    rf"|(?:(?P<neg_en_down>{_NEG_EN})\s+)?(?:(?P<adv_en_down>{_ADV_EN})\s+)?(?P<down_en>{_EN_DOWN})"
+    rf"|(?:(?P<neg_en_improve>{_NEG_EN})\s+)?(?:(?P<adv_en_improve>{_ADV_EN})\s+)?(?P<improve_en>{_IMPROVE_EN})",
     re.I,
 )
 _NO_DIFFERENCE = re.compile(
@@ -84,8 +91,11 @@ _SUBJECT_ALIASES = {
     "延迟的反馈": "delayed feedback",
     "即时反馈": "immediate feedback",
     "立即反馈": "immediate feedback",
+    "无反馈": "no feedback",
+    "没有反馈": "no feedback",
     "delayed feedback": "delayed feedback",
     "immediate feedback": "immediate feedback",
+    "no feedback": "no feedback",
 }
 _COMPATIBLE_EFFECTS = {
     "up": {"up", "not_down"},
@@ -114,11 +124,11 @@ class DirectionConflict:
 @dataclass(frozen=True)
 class _DirectionalStatement:
     subject: str | None  # canonical subject; None for a no-difference statement
-    metric: str  # accuracy | error_rate | response_time
+    metric: str  # accuracy | error_rate | response_time | * for a two-group no-difference
     effect: str  # up | down | not_up | not_down | none
-    sentence: str  # display excerpt (layout labels removed)
-    text_norm: str  # full normalized sentence, used for subject containment
-    subject_terms: frozenset[str] = frozenset()
+    sentence: str  # display excerpt (full sentence, layout labels removed)
+    subject_terms: frozenset[str] = frozenset()  # no-difference entities, canonical
+    comparator: str | None = None  # canonical comparison baseline for directional claims
 
 
 def _strip_layout(text: str) -> str:
@@ -128,26 +138,52 @@ def _strip_layout(text: str) -> str:
     return value.strip()
 
 
-def _strip_comparison(text: str) -> str:
+def _split_comparison(text: str) -> tuple[str, str | None, bool]:
+    """Return (main clause, canonical comparator, ambiguous).
+
+    The comparison pair is kept because "A > B" and "B > A" are the same
+    relation only after the sides are swapped and the direction is inverted.
+    A comparison phrase with several baselines is ambiguous and must abstain.
+    """
     value = text.strip()
-    value = re.sub(
-        r"^(?:相比|相较于|相比于|相对于|对比|与|和|跟)\s*[^，,；;:：]{1,40}?\s*(?:相比|相较|比较)?\s*[，,：:]\s*",
-        "",
+    comparator_raw: str | None = None
+    rest = value
+    match = re.match(
+        r"^(?:相比|相较于|相比于|相对于|对比|与|和|跟)\s*"
+        r"(?P<comp>[^，,；;:：]{1,40}?)\s*(?:相比|相较|比较)?\s*[，,：:]\s*(?P<rest>.+)$",
         value,
     )
-    value = re.sub(
-        r"^(?:compared\s+(?:with|to)|in\s+comparison\s+(?:with|to)|versus|vs\.?)\s+[^,]{1,60}?,\s*",
-        "",
-        value,
-        flags=re.I,
-    )
-    value = re.sub(
-        r"\s*,?\s*(?:compared\s+(?:with|to)|versus|vs\.?)\s+[^,]{1,60}$",
-        "",
-        value,
-        flags=re.I,
-    )
-    return value.strip()
+    if match:
+        comparator_raw = match.group("comp")
+        rest = match.group("rest")
+    else:
+        match = re.match(
+            r"^(?:compared\s+(?:with|to)|in\s+comparison\s+(?:with|to)|versus|vs\.?)\s+"
+            r"(?P<comp>[^,]{1,60}?),\s*(?P<rest>.+)$",
+            value,
+            flags=re.I,
+        )
+        if match:
+            comparator_raw = match.group("comp")
+            rest = match.group("rest")
+        else:
+            match = re.match(
+                r"^(?P<rest>.+?)\s*,?\s*(?:compared\s+(?:with|to)|versus|vs\.?)\s+"
+                r"(?P<comp>[^,]{1,60})$",
+                value,
+                flags=re.I,
+            )
+            if match:
+                comparator_raw = match.group("comp")
+                rest = match.group("rest")
+    if comparator_raw is None:
+        return value, None, False
+    if re.search(r"(?:与|和|跟|\band\b)", comparator_raw, re.I):
+        return rest.strip(), None, True
+    cleaned = _clean_subject_candidate(comparator_raw)
+    if cleaned is None:
+        return rest.strip(), None, True
+    return rest.strip(), _canonical_subject(cleaned), False
 
 
 def _split_sentences(text: str) -> list[str]:
@@ -179,6 +215,13 @@ def _clean_subject_candidate(value: str) -> str | None:
         flags=re.I,
     )
     candidate = candidate.strip()
+    if re.search(
+        r"(?:差异|区别|不同|相同|相似|一致|相当|显著|影响|作用|变化|改变|"
+        r"difference|different|differ(?:s|ed|ing)?|significant|effect|change|similar|comparable|same)",
+        candidate,
+        re.I,
+    ):
+        return None
     if re.fullmatch(r"[\u4e00-\u9fff]{2,18}", candidate):
         return candidate
     if re.fullmatch(r"[A-Za-z]+(?:[ -][A-Za-z]+){0,5}", candidate):
@@ -212,13 +255,21 @@ def _no_difference_subject_terms(sentence: str) -> frozenset[str]:
     return frozenset(terms)
 
 
-def _no_difference_statements(sentence: str, display: str, text_norm: str) -> list[_DirectionalStatement]:
+def _no_difference_statements(sentence: str, display: str, comparator: str | None) -> list[_DirectionalStatement]:
     metrics: list[str] = []
     for match in _METRIC.finditer(sentence):
         key = _OUTCOME_NAMES[match.group(0).casefold()]
         if key not in metrics:
             metrics.append(key)
-    terms = _no_difference_subject_terms(display)
+    terms = set(_no_difference_subject_terms(sentence))
+    if comparator:
+        terms.add(comparator)
+        if len(terms) < 2:
+            # "Compared with X, there was no significant difference" names
+            # only the baseline; the other side is absent, so the scope is
+            # not knowable (and the baseline's absolute direction is not
+            # what the sentence reported).
+            return []
     if not metrics:
         # A comparison such as "延迟反馈与即时反馈没有显著差异" names the
         # groups but not the outcome. Only an explicit two-group comparison
@@ -232,14 +283,15 @@ def _no_difference_statements(sentence: str, display: str, text_norm: str) -> li
             metric=metric,
             effect="none",
             sentence=display,
-            text_norm=text_norm,
-            subject_terms=terms,
+            subject_terms=frozenset(terms),
         )
         for metric in metrics
     ]
 
 
-def _directional_statement(clause: str, display: str, text_norm: str) -> _DirectionalStatement | None:
+def _directional_statement(
+    clause: str, display: str, comparator: str | None
+) -> _DirectionalStatement | None:
     metric_matches = list(_METRIC.finditer(clause))
     if len(metric_matches) != 1:
         return None
@@ -266,23 +318,36 @@ def _directional_statement(clause: str, display: str, text_norm: str) -> _Direct
     else:
         return None
 
+    metric = _OUTCOME_NAMES[metric_match.group(0).casefold()]
     is_up = bool(change.group("up_cn") or change.group("up_en"))
-    if not is_up and not (change.group("down_cn") or change.group("down_en")):
+    is_down = bool(change.group("down_cn") or change.group("down_en"))
+    is_improve = bool(change.group("improve_cn") or change.group("improve_en"))
+    if sum((is_up, is_down, is_improve)) != 1:
         return None
+    if is_improve:
+        improved = _IMPROVE_DIRECTIONS.get(metric)
+        if improved is None:
+            return None
+        is_up = improved == "up"
     negated = any(
         change.group(name)
-        for name in ("neg_cn", "neg_cn_down", "neg_en", "neg_en_down")
+        for name in (
+            "neg_cn",
+            "neg_cn_down",
+            "neg_cn_improve",
+            "neg_en",
+            "neg_en_down",
+            "neg_en_improve",
+        )
     )
     effect = ("not_" if negated else "") + ("up" if is_up else "down")
     canonical = _canonical_subject(subject)
-    terms = frozenset({subject.casefold(), canonical})
     return _DirectionalStatement(
         subject=canonical,
-        metric=_OUTCOME_NAMES[metric_match.group(0).casefold()],
+        metric=metric,
         effect=effect,
         sentence=display,
-        text_norm=text_norm,
-        subject_terms=terms,
+        comparator=comparator,
     )
 
 
@@ -290,21 +355,28 @@ def _parse_statements(text: str) -> list[_DirectionalStatement]:
     statements: list[_DirectionalStatement] = []
     for sentence in _split_sentences(text):
         layout = _strip_layout(sentence)
-        stripped = _strip_comparison(layout)
-        if not stripped:
+        main, sentence_comparator, ambiguous = _split_comparison(layout)
+        if ambiguous or not main:
             continue
-        text_norm = layout.casefold()
-        if _SENTENCE_HEDGE.search(stripped):
+        if _SENTENCE_HEDGE.search(main):
             continue
-        for clause in _split_clauses(stripped):
-            if _NO_DIFFERENCE.search(clause):
-                statements.extend(_no_difference_statements(clause, layout, text_norm))
+        for clause in _split_clauses(main):
+            clause_text, clause_comparator, clause_ambiguous = _split_comparison(clause)
+            if clause_ambiguous or not clause_text:
                 continue
-            if not _METRIC.search(clause):
+            if sentence_comparator and clause_comparator and sentence_comparator != clause_comparator:
                 continue
-            if _CLAUSE_HEDGE.search(clause):
+            comparator = clause_comparator or sentence_comparator
+            if _NO_DIFFERENCE.search(clause_text):
+                if _CHANGE.search(clause_text):
+                    continue
+                statements.extend(_no_difference_statements(clause_text, layout, comparator))
                 continue
-            statement = _directional_statement(clause, layout, text_norm)
+            if not _METRIC.search(clause_text):
+                continue
+            if _CLAUSE_HEDGE.search(clause_text):
+                continue
+            statement = _directional_statement(clause_text, layout, comparator)
             if statement is not None:
                 statements.append(statement)
     return statements
@@ -314,22 +386,37 @@ def _same_scope(claim: _DirectionalStatement, statement: _DirectionalStatement) 
     if claim.metric != "*" and statement.metric != "*" and claim.metric != statement.metric:
         return False
     if claim.subject and statement.subject:
+        if claim.comparator and statement.comparator:
+            claim_pair = (claim.subject, claim.comparator)
+            statement_pair = (statement.subject, statement.comparator)
+            return claim_pair == statement_pair or claim_pair == (statement_pair[1], statement_pair[0])
+        if claim.comparator or statement.comparator:
+            # A comparison and an absolute claim do not share a baseline.
+            return False
         return claim.subject == statement.subject
-    claim_terms = set(claim.subject_terms)
-    if claim.subject:
-        claim_terms.add(claim.subject)
-    statement_terms = set(statement.subject_terms)
-    if statement.subject:
-        statement_terms.add(statement.subject)
-    if claim_terms & statement_terms:
+    if claim.subject is None and statement.subject is None:
         return True
-    for term in claim_terms:
-        if term and term in statement.text_norm:
-            return True
-    for term in statement_terms:
-        if term and term in claim.text_norm:
-            return True
-    return False
+    directional, no_difference = (claim, statement) if claim.subject else (statement, claim)
+    entities = set(no_difference.subject_terms)
+    if directional.comparator:
+        return entities == {directional.subject, directional.comparator}
+    return directional.subject in entities
+
+
+_EFFECT_FLIP = {"up": "down", "down": "up", "not_up": "not_down", "not_down": "not_up", "none": "none"}
+
+
+def _aligned_effect(claim: _DirectionalStatement, statement: _DirectionalStatement) -> str:
+    if claim.subject and statement.subject and claim.comparator and statement.comparator:
+        if (claim.subject, claim.comparator) == (statement.comparator, statement.subject):
+            return _EFFECT_FLIP[statement.effect]
+    return statement.effect
+
+
+def _directional_scope(statement: _DirectionalStatement) -> tuple[str, object]:
+    if statement.comparator:
+        return ("pair", frozenset((statement.subject, statement.comparator)))
+    return ("subject", statement.subject)
 
 
 def _effects_conflict(claim_effect: str, quote_effect: str) -> bool:
@@ -365,10 +452,16 @@ def direction_conflict(text: str, quotes: list[str]) -> DirectionConflict | None
     relevant: list[_DirectionalStatement] = []
     for quote in quotes or []:
         statements = _parse_statements(str(quote or ""))
-        # A quote covering several subjects is likely a summary of multiple
-        # sentences; without a more precise scope, abstain for the whole quote.
-        subjects = {statement.subject for statement in statements if statement.subject and statement.effect != "none"}
-        if len(subjects) > 1:
+        # A quote covering several directional scopes is likely a summary of
+        # multiple sentences; without a more precise scope, abstain for the
+        # whole quote. A no-difference clause is itself symmetric and remains
+        # usable, but its own subjects are extracted only from that clause.
+        scopes = {
+            _directional_scope(statement)
+            for statement in statements
+            if statement.subject and statement.effect != "none"
+        }
+        if len(scopes) > 1:
             continue
         for statement in statements:
             if _same_scope(claim, statement):
@@ -376,11 +469,15 @@ def direction_conflict(text: str, quotes: list[str]) -> DirectionConflict | None
 
     if not relevant:
         return None
-    if any(not _effects_conflict(claim.effect, statement.effect) for statement in relevant):
+    if any(
+        not _effects_conflict(claim.effect, _aligned_effect(claim, statement))
+        for statement in relevant
+    ):
         return None
 
     first = relevant[0]
-    kind = _conflict_kind(claim.effect, first.effect)
+    aligned_effect = _aligned_effect(claim, first)
+    kind = _conflict_kind(claim.effect, aligned_effect)
     note = (
         f"{_CONFLICT_LABELS[kind]}："
         f"引文「{_excerpt(first.sentence)}」，回答「{_excerpt(claim.sentence)}」。"
@@ -391,7 +488,6 @@ def direction_conflict(text: str, quotes: list[str]) -> DirectionConflict | None
 def citation_direction_warning(text: str, quotes: list[str]) -> str | None:
     conflict = direction_conflict(text, quotes)
     return conflict.note if conflict else None
-
 
 
 def build_evidence_id(project_id: str, document_id: str, page_index: int, block_no: int, text: str, parser_major: int = 1) -> str:

@@ -1,10 +1,11 @@
 """CITATION03 regressions: comparison, negation and no-difference claims.
 
 The handoff build only detected a bare ``subject + 提高/降低 + outcome`` claim.
-Comparative clauses ("相比即时反馈，…"), negated evidence ("未提高") and
-"没有显著差异" evidence all fell back to "结论待核对" without saying why, or
-were not flagged at all.  These tests pin the conflict note, faithful
-paraphrases, the numeric check and the evidence whitelist together.
+Comparative clauses ("相比即时反馈，…"), negated evidence ("未提高"),
+"没有显著差异" evidence and metric-dependent "改善/improve" wording all fell
+back to "结论待核对" without saying why, or were not flagged at all. These
+tests pin comparison sides, faithful paraphrases, the numeric check and the
+evidence whitelist together.
 """
 
 from __future__ import annotations
@@ -60,17 +61,52 @@ def _build(claim: str, quote: str, *, evidence_ids: list[str] | None = None):
         ("延迟反馈提高准确率", "延迟反馈降低准确率", "方向相反"),
         ("相比即时反馈，延迟反馈提高准确率", "相比即时反馈，延迟反馈降低准确率", "方向相反"),
         ("与即时反馈相比，延迟反馈提高准确率", "相比即时反馈，延迟反馈降低准确率", "方向相反"),
+        ("相比即时反馈，延迟反馈提高准确率", "相比延迟反馈，即时反馈提高准确率", "方向相反"),
+        ("相比即时反馈，延迟反馈降低准确率", "相比延迟反馈，即时反馈降低准确率", "方向相反"),
+        ("相比即时反馈，延迟反馈提高准确率", "相比延迟反馈，即时反馈改善准确率", "方向相反"),
+        ("相比即时反馈，延迟反馈降低反应时间", "相比延迟反馈，即时反馈改善反应时间", "方向相反"),
+        ("相比即时反馈，延迟反馈降低错误率", "相比延迟反馈，即时反馈改善错误率", "方向相反"),
         ("Compared with immediate feedback, delayed feedback improved accuracy.", "Compared with immediate feedback, delayed feedback reduced accuracy.", "方向相反"),
+        ("Compared with immediate feedback, delayed feedback improved accuracy.", "Compared with delayed feedback, immediate feedback improved accuracy.", "方向相反"),
+        ("Compared with immediate feedback, delayed feedback reduced response time.", "Compared with delayed feedback, immediate feedback improved response time.", "方向相反"),
+        ("Compared with immediate feedback, delayed feedback reduced error rate.", "Compared with delayed feedback, immediate feedback improved error rate.", "方向相反"),
+        ("延迟反馈降低准确率", "延迟反馈改善准确率", "方向相反"),
+        ("延迟反馈提高反应时间", "延迟反馈改善反应时间", "方向相反"),
+        ("延迟反馈提高错误率", "延迟反馈改善错误率", "方向相反"),
+        ("Delayed feedback reduced accuracy.", "Delayed feedback improved accuracy.", "方向相反"),
+        ("Delayed feedback increased response time.", "Delayed feedback improved response time.", "方向相反"),
+        ("Delayed feedback increased error rate.", "Delayed feedback improved error rate.", "方向相反"),
         ("延迟反馈显著提高准确率", "延迟反馈未提高准确率", "否定"),
         ("延迟反馈提高了准确率", "延迟反馈并未提高准确率", "否定"),
         ("延迟反馈降低了准确率", "延迟反馈未降低准确率", "否定"),
+        ("延迟反馈降低了反应时间", "延迟反馈未改善反应时间", "否定"),
+        ("延迟反馈提高了准确率", "延迟反馈未改善准确率", "否定"),
         ("Delayed feedback significantly improved accuracy.", "Delayed feedback did not improve accuracy.", "否定"),
+        ("Delayed feedback reduced response time.", "Delayed feedback did not improve response time.", "否定"),
         ("延迟反馈显著提高准确率", "延迟反馈与即时反馈的准确率没有显著差异", "无显著差异"),
         ("延迟反馈显著提高准确率", "延迟反馈与即时反馈没有显著差异", "无显著差异"),
         ("提供线索显著提高正确率", "提供线索与即时反馈没有显著差异", "无显著差异"),
         ("延迟反馈降低了准确率", "延迟反馈和即时反馈在准确率上无显著差异", "无显著差异"),
         ("延迟反馈与即时反馈没有显著差异", "延迟反馈显著提高准确率", "无显著差异"),
         ("延迟反馈与即时反馈的准确率没有显著差异", "延迟反馈显著提高准确率", "无显著差异"),
+        ("相比即时反馈，延迟反馈显著提高准确率", "延迟反馈与即时反馈的准确率没有显著差异", "无显著差异"),
+        ("延迟反馈与即时反馈的准确率没有显著差异", "相比即时反馈，延迟反馈显著提高准确率", "无显著差异"),
+        (
+            "Compared with immediate feedback, delayed feedback significantly improved accuracy.",
+            "There was no significant difference in accuracy between delayed feedback and immediate feedback.",
+            "无显著差异",
+        ),
+        (
+            "Compared with immediate feedback, delayed feedback significantly improved accuracy.",
+            "Delayed feedback and immediate feedback did not differ in accuracy.",
+            "无显著差异",
+        ),
+        (
+            "There was no significant difference in accuracy between delayed feedback and immediate feedback.",
+            "Compared with immediate feedback, delayed feedback significantly improved accuracy.",
+            "无显著差异",
+        ),
+        ("延迟反馈提高准确率", "即时反馈降低反应时间，延迟反馈与即时反馈没有显著差异", "无显著差异"),
         (
             "Delayed feedback significantly improved accuracy.",
             "There was no significant difference in accuracy between delayed feedback and immediate feedback.",
@@ -92,8 +128,12 @@ def test_wrong_paraphrase_returns_a_specific_conflict_note(claim: str, quote: st
     ("claim", "quote", "keyword"),
     [
         ("相比即时反馈，延迟反馈提高准确率", "相比即时反馈，延迟反馈降低准确率", "方向相反"),
+        ("相比即时反馈，延迟反馈提高准确率", "相比延迟反馈，即时反馈提高准确率", "方向相反"),
         ("延迟反馈显著提高准确率", "延迟反馈未提高准确率", "否定"),
         ("延迟反馈显著提高准确率", "延迟反馈与即时反馈的准确率没有显著差异", "无显著差异"),
+        ("延迟反馈提高反应时间", "延迟反馈改善反应时间", "方向相反"),
+        ("延迟反馈提高错误率", "延迟反馈改善错误率", "方向相反"),
+        ("延迟反馈提高准确率", "即时反馈降低反应时间，延迟反馈与即时反馈没有显著差异", "无显著差异"),
     ],
 )
 def test_conflicting_answer_block_keeps_evidence_and_explains_the_conflict(
@@ -124,9 +164,26 @@ def test_conflicting_answer_block_keeps_evidence_and_explains_the_conflict(
         ("延迟反馈降低准确率", ["延迟反馈降低准确率"]),
         ("相比即时反馈，延迟反馈降低准确率", ["相比即时反馈，延迟反馈降低准确率"]),
         ("与即时反馈相比，延迟反馈提高准确率", ["相比即时反馈，延迟反馈提高了准确率"]),
+        ("相比即时反馈，延迟反馈降低准确率", ["相比延迟反馈，即时反馈提高准确率"]),
+        ("相比即时反馈，延迟反馈降低准确率", ["相比延迟反馈，即时反馈改善准确率"]),
+        ("相比即时反馈，延迟反馈提高反应时间", ["相比延迟反馈，即时反馈改善反应时间"]),
+        ("相比即时反馈，延迟反馈提高错误率", ["相比延迟反馈，即时反馈改善错误率"]),
+        ("Compared with immediate feedback, delayed feedback reduced accuracy.", ["Compared with delayed feedback, immediate feedback improved accuracy."]),
+        ("Compared with immediate feedback, delayed feedback increased response time.", ["Compared with delayed feedback, immediate feedback improved response time."]),
+        ("Compared with immediate feedback, delayed feedback increased error rate.", ["Compared with delayed feedback, immediate feedback improved error rate."]),
+        ("Compared with immediate feedback, delayed feedback reduced accuracy.", ["Compared with delayed feedback, immediate feedback improved accuracy."]),
+        ("延迟反馈提高准确率", ["延迟反馈改善准确率"]),
+        ("延迟反馈降低反应时间", ["延迟反馈改善反应时间"]),
+        ("延迟反馈降低错误率", ["延迟反馈改善错误率"]),
+        ("Delayed feedback increased accuracy.", ["Delayed feedback improved accuracy."]),
+        ("Delayed feedback reduced response time.", ["Delayed feedback improved response time."]),
+        ("Delayed feedback reduced error rate.", ["Delayed feedback improved error rate."]),
         ("延迟反馈未提高准确率", ["延迟反馈未提高准确率"]),
         ("延迟反馈并未提高准确率", ["延迟反馈降低了准确率"]),
         ("延迟反馈未降低准确率", ["延迟反馈未降低准确率"]),
+        ("延迟反馈未降低反应时间", ["延迟反馈未改善反应时间"]),
+        ("延迟反馈未提高准确率", ["延迟反馈未改善准确率"]),
+        ("Delayed feedback did not reduce response time.", ["Delayed feedback did not improve response time."]),
         ("延迟反馈与即时反馈的准确率没有显著差异", ["延迟反馈和即时反馈的准确率差异不显著"]),
         ("延迟反馈与即时反馈的准确率没有显著差异", ["延迟反馈与即时反馈的准确率没有显著差异"]),
         ("延迟反馈与即时反馈没有显著差异", ["延迟反馈和即时反馈之间没有显著差异"]),
@@ -142,8 +199,19 @@ def test_faithful_paraphrase_is_not_flagged(claim: str, quotes: list[str]) -> No
     assert citation_direction_warning(claim, quotes) is None
 
 
-def test_faithful_answer_block_stays_verified() -> None:
-    content = _build("相比即时反馈，延迟反馈降低准确率", "相比即时反馈，延迟反馈降低准确率")
+@pytest.mark.parametrize(
+    ("claim", "quote"),
+    [
+        ("相比即时反馈，延迟反馈降低准确率", "相比即时反馈，延迟反馈降低准确率"),
+        ("相比即时反馈，延迟反馈降低准确率", "相比延迟反馈，即时反馈提高准确率"),
+        ("延迟反馈提高准确率", "相比无反馈，延迟反馈降低准确率"),
+        ("延迟反馈降低反应时间", "延迟反馈改善反应时间"),
+        ("延迟反馈降低错误率", "延迟反馈改善错误率"),
+        ("延迟反馈提高准确率", "即时反馈降低反应时间，即时反馈与无反馈的准确率没有显著差异"),
+    ],
+)
+def test_faithful_answer_block_stays_verified(claim: str, quote: str) -> None:
+    content = _build(claim, quote)
     block, = content["blocks"]
 
     assert block["citation_state"] == "verified"
@@ -166,6 +234,18 @@ def test_faithful_answer_block_stays_verified() -> None:
         ("延迟反馈提高准确率", ["延迟反馈降低了准确率。即时反馈提高了准确率"]),
         ("延迟反馈提高准确率", ["Delayed feedback may reduce accuracy."]),
         ("延迟反馈提高准确率", []),
+        ("相比即时反馈，延迟反馈提高准确率", ["相比无反馈，延迟反馈降低准确率"]),
+        ("相比即时反馈，延迟反馈提高准确率", ["相比无反馈，延迟反馈提高准确率"]),
+        ("相比无反馈，延迟反馈提高准确率", ["相比无反馈，即时反馈降低准确率"]),
+        ("Compared with immediate feedback, delayed feedback improved accuracy.", ["Compared with no feedback, delayed feedback reduced accuracy."]),
+        ("延迟反馈提高准确率", ["延迟反馈降低反应时间，即时反馈与无反馈的准确率没有显著差异"]),
+        ("延迟反馈提高准确率", ["延迟反馈降低反应时间，即时反馈与无反馈没有显著差异"]),
+        ("延迟反馈提高了准确率", ["延迟反馈改善了准确率和反应时间"]),
+        ("即时反馈提高准确率", ["与即时反馈相比，准确率没有显著差异"]),
+        (
+            "Immediate feedback improved accuracy.",
+            ["Compared with immediate feedback, there was no significant difference in accuracy."],
+        ),
     ],
 )
 def test_uncertain_or_mixed_evidence_is_not_flagged(claim: str, quotes: list[str]) -> None:
