@@ -31,7 +31,8 @@ from ..models import ModelCall
 from ..observability import log
 from .adapters import AdapterResponse, AnthropicAdapter, OpenAICompatAdapter, OpenAIResponsesAdapter, ReplayAdapter
 from .cancellation import acquire_with_cancel, run_with_cancel
-from .validation import validate_request_params
+from .smalltalk import SMALLTALK_SYSTEM_PROMPT
+from .validation import normalized_reasoning_effort, validate_request_params
 
 SYSTEM_PROMPT = """你是 CoScience 的文献分析引擎。你必须只依据提供的证据目录作答。
 硬性规则：
@@ -40,6 +41,85 @@ SYSTEM_PROMPT = """你是 CoScience 的文献分析引擎。你必须只依据�
 3. 输出必须是单个 JSON 对象，不要 Markdown 代码块，不要解释性前后缀。
 4. 证据不足时使用 statement_type=not_reported 或 answer_status=insufficient_evidence，不得编造。
 """
+
+# One bounded recovery attempt: lower the reasoning effort and raise the output
+# budget, capped so a provider cannot be asked for an unbounded response.
+_TRUNCATION_RECOVERY_MAX_TOKENS = 16000
+_EFFORT_LADDER = {"max": "high", "high": "low", "low": ""}
+
+
+def _recovery_settings(settings: Settings) -> Settings | None:
+    """Return a one-step recovery configuration, or None when nothing changes."""
+    effort = normalized_reasoning_effort(settings)
+    lowered = _EFFORT_LADDER.get(effort, effort)
+    current = settings.llm_max_output_tokens
+    target = max(current * 2, current + 2000, 8000)
+    raised = min(target, max(current, _TRUNCATION_RECOVERY_MAX_TOKENS))
+    if lowered == effort and raised == current:
+        return None
+    return settings.model_copy(update={"llm_reasoning_effort": lowered, "llm_max_output_tokens": raised})
+
+
+def _plain_text(content: str) -> str:
+    """Unwrap the local Mock/Replay text envelope.
+
+    Only Mock/Replay use a JSON envelope (their builders return a dict and the
+    stub serialises it).  Live answers are passed through without JSON parsing.
+    """
+    stripped = content.strip()
+    if not stripped:
+        return ""
+    if stripped.startswith("{"):
+        try:
+            value = json.loads(stripped)
+        except ValueError:
+            return stripped
+        if isinstance(value, dict) and set(value).issubset({"text"}) and isinstance(value.get("text"), str):
+            return value["text"].strip()
+    if stripped.startswith('"') and stripped.endswith('"'):
+        try:
+            value = json.loads(stripped)
+        except ValueError:
+            return stripped
+        if isinstance(value, str):
+            return value.strip()
+    return stripped
+
+
+def _has_missing_output(exc: CoScienceError) -> bool:
+    """Truncation, or a reasoning-only response that never produced an answer."""
+    if exc.code == "MODEL_OUTPUT_TRUNCATED":
+        return True
+    return exc.code == "MODEL_SCHEMA_VIOLATION" and bool(exc.detail.get("has_reasoning_content"))
+
+
+def _terminal_missing_output(exc: CoScienceError, attempts: int, *, text_mode: bool = False) -> CoScienceError:
+    """Build the explicit terminal error after the bounded recovery."""
+    if exc.code == "MODEL_SCHEMA_VIOLATION":
+        message = "模型只返回了思考过程，没有返回最终回答。"
+        message += "已自动降低思考强度重试一次，仍未完成。" if attempts > 1 else "请重试或降低思考强度。"
+        return CoScienceError(
+            exc.code,
+            message=message,
+            retryable=True,
+            scope=exc.scope,
+            detail={**exc.detail, "attempts": attempts, "recovery_attempted": attempts > 1},
+        )
+    if exc.code == "MODEL_OUTPUT_TRUNCATED":
+        if attempts > 1:
+            message = "模型在输出最终回答前耗尽了输出预算。已自动降低思考强度并增大输出预算重试一次，仍未完成。"
+        elif text_mode:
+            message = "模型在输出最终回答前耗尽了输出预算。请降低思考强度或增大输出预算后重试。"
+        else:
+            return exc
+        return CoScienceError(
+            exc.code,
+            message=message,
+            retryable=True,
+            scope=exc.scope,
+            detail={**exc.detail, "attempts": attempts, "recovery_attempted": attempts > 1},
+        )
+    return exc
 
 
 def _as_aware(value: dt.datetime) -> dt.datetime:
@@ -148,6 +228,11 @@ class ModelGateway:
             tokens_out += max(0, int(response.tokens_out or 0))
 
         acquired = False
+        attempt_settings = settings
+        attempts = 0
+        error_tokens_counted = False
+        response: AdapterResponse | None = None
+        data: dict[str, Any] | None = None
         try:
             if cancel_event is not None and cancel_event.is_set():
                 raise CoScienceError("CANCELLED")
@@ -160,29 +245,59 @@ class ModelGateway:
             if cancel_event is not None and cancel_event.is_set():
                 raise CoScienceError("CANCELLED")
             self._enforce_deadline(stage, project_id, deadline_at)
-            timeout, deadline_limited = self._timeout_plan(deadline_at, settings=settings)
-            request_attempted = True
-            response = await self._call_with_cancel(
-                messages,
-                mode=mode,
-                base_url=base_url,
-                stage=stage,
-                fault=fault,
-                timeout=timeout,
-                deadline_limited=deadline_limited,
-                cancel_event=cancel_event,
-                settings=settings,
-            )
-            record_usage(response)
-            if response.meta.get("truncated"):
-                # Retrying the same oversized prompt cannot produce a complete
-                # answer; the truncation must reach the caller before any JSON
-                # repair, so a bounded caller-side strategy can decide.
-                raise CoScienceError(
-                    "MODEL_OUTPUT_TRUNCATED",
-                    detail={"stage": stage, "finish_reason": response.meta.get("finish_reason")},
-                )
-            data = _parse_json(response.content)
+
+            while True:
+                attempts += 1
+                self._enforce_deadline(stage, project_id, deadline_at)
+                timeout, deadline_limited = self._timeout_plan(deadline_at, settings=attempt_settings)
+                request_attempted = True
+                error_tokens_counted = False
+                try:
+                    response = await self._call_with_cancel(
+                        messages,
+                        mode=mode,
+                        base_url=base_url,
+                        stage=stage,
+                        fault=fault,
+                        timeout=timeout,
+                        deadline_limited=deadline_limited,
+                        cancel_event=cancel_event,
+                        settings=attempt_settings,
+                    )
+                except CoScienceError as exc:
+                    # Adapter-raised truncation can still be billed; count those
+                    # tokens before deciding whether one recovery is possible.
+                    tokens_in += _detail_token_count(exc.detail, "tokens_in")
+                    tokens_out += _detail_token_count(exc.detail, "tokens_out")
+                    error_tokens_counted = True
+                    recovery = (
+                        _recovery_settings(attempt_settings)
+                        if _has_missing_output(exc)
+                        and attempts == 1
+                        and not (cancel_event is not None and cancel_event.is_set())
+                        else None
+                    )
+                    if recovery is not None:
+                        attempt_settings = recovery
+                        log("model.truncation_recovery", stage=stage, call_id=call_id, attempt=attempts)
+                        continue
+                    if _has_missing_output(exc):
+                        raise _terminal_missing_output(exc, attempts) from exc
+                    raise
+                record_usage(response)
+                if response.meta.get("truncated"):
+                    # A non-empty truncated JSON payload cannot be repaired by
+                    # repeating the same full prompt; terminate before repair.
+                    raise CoScienceError(
+                        "MODEL_OUTPUT_TRUNCATED",
+                        detail={
+                            "stage": stage,
+                            "finish_reason": response.meta.get("finish_reason"),
+                            "attempts": attempts,
+                        },
+                    )
+                data = _parse_json(response.content)
+                break
             if data is None:
                 repair_messages = messages + [
                     {"role": "assistant", "content": response.content[:2000]},
@@ -196,18 +311,25 @@ class ModelGateway:
                     raise CoScienceError("CANCELLED")
                 self._enforce_deadline(stage, project_id, deadline_at)
                 request_attempted = True
-                repair_timeout, repair_deadline_limited = self._timeout_plan(deadline_at, settings=settings)
-                response = await self._call_with_cancel(
-                    repair_messages,
-                    mode=mode,
-                    base_url=base_url,
-                    stage=stage,
-                    fault=fault,
-                    timeout=repair_timeout,
-                    deadline_limited=repair_deadline_limited,
-                    cancel_event=cancel_event,
-                    settings=settings,
-                )
+                error_tokens_counted = False
+                repair_timeout, repair_deadline_limited = self._timeout_plan(deadline_at, settings=attempt_settings)
+                try:
+                    response = await self._call_with_cancel(
+                        repair_messages,
+                        mode=mode,
+                        base_url=base_url,
+                        stage=stage,
+                        fault=fault,
+                        timeout=repair_timeout,
+                        deadline_limited=repair_deadline_limited,
+                        cancel_event=cancel_event,
+                        settings=attempt_settings,
+                    )
+                except CoScienceError as exc:
+                    tokens_in += _detail_token_count(exc.detail, "tokens_in")
+                    tokens_out += _detail_token_count(exc.detail, "tokens_out")
+                    error_tokens_counted = True
+                    raise
                 record_usage(response)
                 if response.meta.get("truncated"):
                     raise CoScienceError(
@@ -222,8 +344,9 @@ class ModelGateway:
         except CoScienceError as exc:
             # A returned, non-empty response was already counted by
             # record_usage(); only adapter-raised errors carry detail tokens.
-            tokens_in += _detail_token_count(exc.detail, "tokens_in")
-            tokens_out += _detail_token_count(exc.detail, "tokens_out")
+            if not error_tokens_counted:
+                tokens_in += _detail_token_count(exc.detail, "tokens_in")
+                tokens_out += _detail_token_count(exc.detail, "tokens_out")
             self._finish_call(
                 call_id,
                 state=_failure_state(exc.code, request_attempted),
@@ -298,8 +421,265 @@ class ModelGateway:
             "tokens_in": tokens_in,
             "tokens_out": tokens_out,
             "latency_ms": latency_ms,
+            "attempts": attempts,
         }
         return data
+
+    async def complete_text(
+        self,
+        *,
+        stage: str,
+        payload: dict[str, Any],
+        project_id: str,
+        run_id: str | None = None,
+        task_step_id: str | None = None,
+        fault: str | None = None,
+        deadline_at: dt.datetime | None = None,
+        cancel_event: asyncio.Event | None = None,
+        extra_system: str = "",
+    ) -> dict[str, Any]:
+        """Return a natural-language answer with at most one recovery attempt.
+
+        The answer is never JSON-parsed: ordinary conversation must reach the
+        user as the model wrote it.  A truncated reasoning-only response is
+        retried once with a lower effort and a larger budget; a second
+        truncation is terminal (partial text, when present, is returned with
+        ``truncated=True`` so the caller can show an explicit notice).
+        """
+        settings = self.settings.model_copy(deep=True)
+        validate_request_params(settings, settings.llm_max_output_tokens)
+        mode, base_url = self.resolve_target(settings)
+        if mode == "live":
+            # A real provider gets the natural sentence, not a JSON envelope:
+            # the point of this path is ordinary conversation.
+            question = str(payload.get("question") or "").strip()
+            summary = str(payload.get("conversation_summary") or "").strip()
+            if question:
+                user_content = question
+                if summary:
+                    user_content = f"最近对话：\n{summary}\n\n用户刚刚说：{question}"
+            else:
+                user_content = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        else:
+            # The local Mock/Replay stubs locate their task from this envelope.
+            user_content = json.dumps({"task": stage, "payload": payload}, ensure_ascii=False, sort_keys=True)
+        system = SMALLTALK_SYSTEM_PROMPT + (("\n" + extra_system) if extra_system else "")
+        prompt_hash = hashlib.sha256((system + user_content).encode()).hexdigest()
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user_content},
+        ]
+        request_hash = hashlib.sha256(json.dumps(messages, sort_keys=True).encode()).hexdigest()
+
+        call_id = new_id("mc")
+        self._write_call(
+            call_id,
+            settings=settings,
+            project_id=project_id,
+            task_step_id=task_step_id,
+            run_id=run_id,
+            stage=stage,
+            request_hash=request_hash,
+            prompt_hash=prompt_hash,
+            alias_map_json={},
+            provider="local-mock" if mode == "mock" else ("replay" if mode == "replay" else settings.llm_provider or ("openai-compatible" if settings.llm_protocol == "openai-chat" else settings.llm_protocol)),
+            provider_mode=mode,
+        )
+
+        started = time.monotonic()
+        tokens_in = 0
+        tokens_out = 0
+        request_attempted = False
+
+        def record_usage(response: AdapterResponse) -> None:
+            nonlocal tokens_in, tokens_out
+            tokens_in += max(0, int(response.tokens_in or 0))
+            tokens_out += max(0, int(response.tokens_out or 0))
+
+        acquired = False
+        attempt_settings = settings
+        attempts = 0
+        error_tokens_counted = False
+        response: AdapterResponse | None = None
+        text = ""
+        try:
+            if cancel_event is not None and cancel_event.is_set():
+                raise CoScienceError("CANCELLED")
+            self._enforce_deadline(stage, project_id, deadline_at)
+
+            await acquire_with_cancel(self.semaphore, cancel_event)
+            acquired = True
+            if cancel_event is not None and cancel_event.is_set():
+                raise CoScienceError("CANCELLED")
+            self._enforce_deadline(stage, project_id, deadline_at)
+
+            while True:
+                attempts += 1
+                self._enforce_deadline(stage, project_id, deadline_at)
+                timeout, deadline_limited = self._timeout_plan(deadline_at, settings=attempt_settings)
+                request_attempted = True
+                error_tokens_counted = False
+                try:
+                    response = await self._call_with_cancel(
+                        messages,
+                        mode=mode,
+                        base_url=base_url,
+                        stage=stage,
+                        fault=fault,
+                        timeout=timeout,
+                        deadline_limited=deadline_limited,
+                        cancel_event=cancel_event,
+                        settings=attempt_settings,
+                        plain_text=True,
+                    )
+                except CoScienceError as exc:
+                    tokens_in += _detail_token_count(exc.detail, "tokens_in")
+                    tokens_out += _detail_token_count(exc.detail, "tokens_out")
+                    error_tokens_counted = True
+                    recovery = (
+                        _recovery_settings(attempt_settings)
+                        if _has_missing_output(exc)
+                        and attempts == 1
+                        and not (cancel_event is not None and cancel_event.is_set())
+                        else None
+                    )
+                    if recovery is not None:
+                        attempt_settings = recovery
+                        log("model.text_truncation_recovery", stage=stage, call_id=call_id, attempt=attempts)
+                        continue
+                    if _has_missing_output(exc):
+                        raise _terminal_missing_output(exc, attempts, text_mode=True) from exc
+                    raise
+                record_usage(response)
+                text = (
+                    _plain_text(response.content)
+                    if mode in {"mock", "replay"}
+                    else response.content.strip()
+                )
+                if text and not response.meta.get("truncated"):
+                    break
+                if attempts == 1:
+                    recovery = _recovery_settings(attempt_settings)
+                    if recovery is not None and not (
+                        cancel_event is not None and cancel_event.is_set()
+                    ):
+                        attempt_settings = recovery
+                        log(
+                            "model.text_truncation_recovery",
+                            stage=stage,
+                            call_id=call_id,
+                            attempt=attempts,
+                            had_partial_text=bool(text),
+                        )
+                        continue
+                if text:
+                    # The second attempt was still truncated: return the
+                    # partial answer with an explicit truncation flag.
+                    break
+                if response.meta.get("truncated"):
+                    raise CoScienceError(
+                        "MODEL_OUTPUT_TRUNCATED",
+                        message="模型在输出最终回答前耗尽了输出预算。已自动降低思考强度并增大输出预算重试一次，仍未完成。",
+                        retryable=True,
+                        detail={
+                            "stage": stage,
+                            "finish_reason": response.meta.get("finish_reason"),
+                            "attempts": attempts,
+                        },
+                    )
+                raise CoScienceError(
+                    "MODEL_SCHEMA_VIOLATION",
+                    message="模型没有返回可显示的正文。",
+                    retryable=True,
+                    detail={"stage": stage, "attempts": attempts},
+                )
+            if cancel_event is not None and cancel_event.is_set():
+                raise CoScienceError("CANCELLED")
+        except CoScienceError as exc:
+            if not error_tokens_counted:
+                tokens_in += _detail_token_count(exc.detail, "tokens_in")
+                tokens_out += _detail_token_count(exc.detail, "tokens_out")
+            self._finish_call(
+                call_id,
+                state=_failure_state(exc.code, request_attempted),
+                error_code=exc.code,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+            )
+            log("model.call_failed", level="warning", stage=stage, call_id=call_id, error_code=exc.code, provider_mode=mode)
+            raise
+        except asyncio.CancelledError:
+            self._finish_call(
+                call_id,
+                state="unknown" if request_attempted else "cancelled",
+                error_code="CANCELLED",
+                latency_ms=int((time.monotonic() - started) * 1000),
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+            )
+            raise
+        except Exception as exc:  # pragma: no cover - defensive
+            self._finish_call(
+                call_id,
+                state="unknown" if request_attempted else "failed",
+                error_code="INTERNAL_ERROR",
+                latency_ms=int((time.monotonic() - started) * 1000),
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+            )
+            log(
+                "model.unexpected_error",
+                level="error",
+                stage=stage,
+                call_id=call_id,
+                error=f"{type(exc).__name__}: {exc}"[:500],
+                stack="".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-4000:],
+            )
+            raise CoScienceError("INTERNAL_ERROR", detail={"stage": stage}) from exc
+        finally:
+            if acquired:
+                self.semaphore.release()
+
+        latency_ms = int((time.monotonic() - started) * 1000)
+        self._finish_call(
+            call_id,
+            state="succeeded",
+            latency_ms=latency_ms,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            provider_request_id=response.provider_request_id,
+            model_id=response.model_id,
+        )
+        log(
+            "model.call_succeeded",
+            stage=stage,
+            call_id=call_id,
+            provider_mode=mode,
+            model=response.model_id,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            latency_ms=latency_ms,
+            attempts=attempts,
+            prompt_hash=prompt_hash,
+        )
+        return {
+            "text": text,
+            "truncated": bool(response.meta.get("truncated")),
+            "attempts": attempts,
+            "_meta": {
+                "model_call_id": call_id,
+                "model_id": response.model_id,
+                "provider_mode": mode,
+                "endpoint_mock": bool(response.meta.get("mock_mode")),
+                "prompt_hash": prompt_hash,
+                "request_hash": request_hash,
+                "tokens_in": tokens_in,
+                "tokens_out": tokens_out,
+                "latency_ms": latency_ms,
+                "attempts": attempts,
+            },
+        }
 
     # -- internals -------------------------------------------------------
     def _enforce_deadline(self, stage: str, project_id: str, deadline_at: dt.datetime | None) -> None:
@@ -339,6 +719,7 @@ class ModelGateway:
         deadline_limited: bool = False,
         cancel_event: asyncio.Event | None,
         settings: Settings | None = None,
+        plain_text: bool = False,
     ) -> AdapterResponse:
         return await run_with_cancel(
             self._request(
@@ -350,6 +731,7 @@ class ModelGateway:
                 timeout=timeout,
                 deadline_limited=deadline_limited,
                 settings=settings,
+                plain_text=plain_text,
             ),
             cancel_event=cancel_event,
         )
@@ -365,6 +747,7 @@ class ModelGateway:
         timeout: float,
         deadline_limited: bool = False,
         settings: Settings | None = None,
+        plain_text: bool = False,
     ):
         settings = settings or self.settings
         if mode == "replay":
@@ -377,6 +760,7 @@ class ModelGateway:
                 fault=fault,
                 mock_context={"stage": stage, "mode": mode},
                 deadline_limited=deadline_limited,
+                plain_text=plain_text,
             )
         settings = settings.model_copy(update={"llm_reasoning_effort": "low"}) if stage in {"paper_card", "matrix"} else settings
         if mode == "live" and settings.llm_protocol == "openai-responses":
@@ -394,6 +778,7 @@ class ModelGateway:
             fault=fault,
             mock_context={"stage": stage, "mode": mode},
             deadline_limited=deadline_limited,
+            plain_text=plain_text,
         )
 
     # -- ledger -----------------------------------------------------------

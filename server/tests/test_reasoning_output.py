@@ -483,13 +483,15 @@ async def test_empty_truncation_tokens_are_written_to_the_ledger(monkeypatch, le
     assert caught.value.code == "MODEL_OUTPUT_TRUNCATED"
     assert caught.value.detail["tokens_in"] == 5000
     assert caught.value.detail["tokens_out"] == 4000
+    assert caught.value.detail["attempts"] == 2
     with db.session() as session:
         rows = list(
             session.execute(select(ModelCall).where(ModelCall.project_id == "prj-ledger")).scalars()
         )
     assert len(rows) == 1
     assert (rows[0].state, rows[0].error_code) == ("failed", "MODEL_OUTPUT_TRUNCATED")
-    assert (rows[0].tokens_in, rows[0].tokens_out) == (5000, 4000)
+    # One bounded recovery was billed too: both attempts are in the ledger.
+    assert (rows[0].tokens_in, rows[0].tokens_out) == (10000, 8000)
 
 
 @pytest.mark.asyncio

@@ -14,6 +14,7 @@ from ..db import Database
 from ..errors import CoScienceError
 from ..ids import new_id
 from ..llm.gateway import ModelGateway
+from ..llm.smalltalk import is_smalltalk_question
 from ..models import (
     Conversation,
     Document,
@@ -208,6 +209,7 @@ def create_turn(
             link_question_target(session, linked_question_id, "conversation", conversation_id)
 
         seq = next_seq(session, conversation_id)
+        conversational = kind == "question" and is_smalltalk_question(question, scope)
         user_message = Message(
             id=new_id("msg"),
             conversation_id=conversation_id,
@@ -226,7 +228,16 @@ def create_turn(
             seq=seq + 1,
             role="assistant",
             status="streaming",
-            content_json={"blocks": [{"type": "run_status", "state": "running", "label": "正在检索本地证据"}], "text": ""},
+            content_json={
+                "blocks": [
+                    {
+                        "type": "run_status",
+                        "state": "running",
+                        "label": "正在生成回答" if conversational else "正在检索本地证据",
+                    }
+                ],
+                "text": "",
+            },
         )
         session.add(assistant)
 
@@ -237,7 +248,11 @@ def create_turn(
             project_id=project,
             run_id=run_id,
             kind=kind,
-            router="retrieve_answer_validate" if kind == "question" else "understanding_diagnosis",
+            router=(
+                "conversational"
+                if conversational
+                else "retrieve_answer_validate" if kind == "question" else "understanding_diagnosis"
+            ),
             status="running",
             input_json={"question": question, "scope": scope or {}, "question_id": linked_question_id},
         )
@@ -293,6 +308,22 @@ async def _run_turn(db: Database, gateway: ModelGateway, settings: Settings, tur
         assistant_id = assistant.id
 
     fault = (scope or {}).get("fault")
+    if kind == "question" and is_smalltalk_question(question, scope):
+        return await _run_smalltalk_turn(
+            db,
+            gateway,
+            turn_id=turn_id,
+            assistant_id=assistant_id,
+            conversation_id=conversation_id,
+            project_id=project_id,
+            run_id=turn.run_id,
+            question=question,
+            project_has_documents=project_has_documents,
+            research_direction=research_direction,
+            fault=fault,
+            cancel_event=cancel_event,
+        )
+
     retrieval_query = (scope or {}).get("query") or question
     retrieved = {"results": [], "strategy": "none"}
     rewrite_info = {"keywords": [], "source": "none", "degraded_reason": None}
@@ -709,6 +740,131 @@ def _finish_without_model(
         turn.output_json = content
         turn.finished_at = dt.datetime.now(dt.UTC)
         emit(session, project_id, "message.completed", {"message_id": assistant_id, "turn_id": turn_id, "content": content})
+        return {"turn_id": turn_id, "status": "complete", "message_id": assistant_id, "content": content}
+
+
+async def _run_smalltalk_turn(
+    db: Database,
+    gateway: ModelGateway,
+    *,
+    turn_id: str,
+    assistant_id: str,
+    conversation_id: str,
+    project_id: str | None,
+    run_id: str,
+    question: str,
+    project_has_documents: bool,
+    research_direction: str,
+    fault: str | None,
+    cancel_event: asyncio.Event,
+) -> dict[str, Any]:
+    """Answer ordinary conversation with the real model's natural text.
+
+    No retrieval, no evidence aliases and no citation validation run here.  A
+    casual reply must never invent a paper reference; the content carries empty
+    citation lists so the UI cannot render evidence chips for it.
+    """
+    with db.session() as session:
+        history = list_messages(session, conversation_id, limit=12)
+    prior = [item for item in history if not (item["role"] == "assistant" and item["run_id"] == run_id)]
+    if prior and prior[-1]["role"] == "user" and prior[-1]["content"].get("text") == question:
+        prior = prior[:-1]
+    conversation_summary = "\n".join(
+        item["content"].get("text", "")[:200] for item in prior[-6:] if item["role"] in ("user", "assistant")
+    )[:1200]
+    payload: dict[str, Any] = {"question": question, "conversation_summary": conversation_summary}
+    if project_id:
+        payload["project"] = {
+            "has_documents": project_has_documents,
+            "research_direction": research_direction,
+        }
+
+    if cancel_event.is_set():
+        return {"turn_id": turn_id, "status": "cancelled"}
+    try:
+        raw = await gateway.complete_text(
+            stage="chat_text",
+            payload=payload,
+            project_id=project_id or "",
+            run_id=run_id,
+            fault=fault,
+            cancel_event=cancel_event,
+        )
+    except CoScienceError as exc:
+        if exc.code == "CANCELLED":
+            return {"turn_id": turn_id, "status": "cancelled"}
+        if not _fail_turn(db, turn_id, assistant_id, project_id, exc):
+            return {"turn_id": turn_id, "status": "cancelled"}
+        return {"turn_id": turn_id, "status": "failed", "error": exc.to_problem()}
+
+    text = str(raw.get("text") or "").strip()
+    if not text:
+        exc = CoScienceError(
+            "MODEL_SCHEMA_VIOLATION",
+            message="模型没有返回可显示的正文。",
+            detail={"stage": "chat_text"},
+        )
+        if not _fail_turn(db, turn_id, assistant_id, project_id, exc):
+            return {"turn_id": turn_id, "status": "cancelled"}
+        return {"turn_id": turn_id, "status": "failed", "error": exc.to_problem()}
+
+    truncated = bool(raw.get("truncated"))
+    if truncated:
+        text = f"{text}\n\n（回答达到长度上限，已截断；可以降低思考强度或增大输出预算后重试。）"
+    meta = raw.get("_meta") or {}
+    content: dict[str, Any] = {
+        "kind": "answer",
+        "text": text,
+        "blocks": [{"type": "text", "text": text}],
+        "answer_status": "partial" if truncated else "answered",
+        "reply_mode": "smalltalk",
+        "truncated": truncated,
+        "uncertainties": [],
+        "used_document_ids": [],
+        "used_paper_nos": [],
+        "cited_evidence_ids": [],
+        "unverified_evidence_ids": [],
+        "violations": [],
+        "scope": {
+            "used_document_ids": [],
+            "retrieved_not_used_document_ids": [],
+            "not_retrieved_document_ids": [],
+        },
+        "provider_mode": meta.get("provider_mode"),
+        "model_call_id": meta.get("model_call_id"),
+        "model_attempts": raw.get("attempts"),
+    }
+    with db.session() as session:
+        turn = session.get(Turn, turn_id)
+        if turn is None or turn.status == "cancelled" or cancel_event.is_set():
+            return {"turn_id": turn_id, "status": "cancelled"}
+        assistant = session.get(Message, assistant_id)
+        if assistant is None:
+            raise CoScienceError("NOT_FOUND", message="消息不存在。")
+        emit(session, project_id, "message.delta", {"message_id": assistant_id, "text": text})
+        assistant.content_json = content
+        assistant.status = "complete"
+        assistant.used_document_ids_json = []
+        turn.status = "complete"
+        turn.output_json = content
+        turn.finished_at = dt.datetime.now(dt.UTC)
+        emit(
+            session,
+            project_id,
+            "message.completed",
+            {"message_id": assistant_id, "turn_id": turn_id, "run_id": run_id, "content": content},
+        )
+        log(
+            "turn.completed",
+            turn_id=turn_id,
+            run_id=run_id,
+            project_id=project_id,
+            provider_mode=meta.get("provider_mode"),
+            evidence_count=0,
+            violations=0,
+            reply_mode="smalltalk",
+            truncated=truncated,
+        )
         return {"turn_id": turn_id, "status": "complete", "message_id": assistant_id, "content": content}
 
 

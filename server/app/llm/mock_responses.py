@@ -374,6 +374,32 @@ def chat(payload: dict[str, Any], fault: str | None = None) -> dict[str, Any]:
     return _with_fault(result, fault)
 
 
+def chat_text(payload: dict[str, Any], fault: str | None = None) -> dict[str, Any]:
+    """Natural-language Mock answer for ordinary conversation (no evidence)."""
+    question = str(payload.get("question") or "").strip()
+    lowered = question.lower()
+    project = payload.get("project") or {}
+    has_documents = bool(project.get("has_documents")) if isinstance(project, dict) else False
+    if any(token in lowered for token in ("谢谢", "感谢", "thanks", "thank you")):
+        text = "不客气！需要阅读或比较本地文献时，随时在文献项目里提问。"
+    elif any(token in lowered for token in ("你是谁", "你叫什么", "什么模型", "who are you", "what are you")):
+        text = "我是 CoScience，一个本地优先的文献研究助手。我只会基于你本地的论文证据回答研究问题。"
+    elif any(token in lowered for token in ("你能做什么", "你会什么", "能帮我做什么", "what can you do")):
+        text = "我可以帮你阅读本地 PDF、总结单篇论文、比较多篇文献的观点，并在引用原文时标明证据。"
+    elif any(token in lowered for token in ("测试", "test")) and len(question) <= 20:
+        text = "测试收到：模型文本链路正常，可以显示自然语言回答。"
+    elif lowered.startswith(("你好", "您好", "嗨", "哈喽", "hello", "hi")):
+        suffix = (
+            "你可以在具体文献项目中提出研究问题，我会基于本地证据回答。"
+            if has_documents
+            else "你可以先在首页添加 PDF，或打开一个文献项目后再提问。"
+        )
+        text = f"你好！我是 CoScience，可以帮你阅读和分析本地文献。{suffix}"
+    else:
+        text = "我在。你可以直接问我文献里的问题；涉及具体论文时，我会先检索本地证据再回答。"
+    return {"text": text}
+
+
 def understanding(payload: dict[str, Any], fault: str | None = None) -> dict[str, Any]:
     answer = (payload.get("student_answer") or "").strip()
     evidence = _ev(payload)
@@ -504,6 +530,7 @@ BUILDERS = {
     "paper_card": paper_card,
     "matrix": matrix,
     "chat": chat,
+    "chat_text": chat_text,
     "understanding": understanding,
     "materials": materials,
     "report": report,
