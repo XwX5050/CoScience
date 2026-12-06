@@ -64,9 +64,10 @@ export function ProjectListPage() {
       return;
     }
     setRestorePhase("reading");
-    let archive: unknown;
     try {
-      archive = JSON.parse(await readFileText(restoreFile));
+      // Parse only for early feedback. The request below must send the original
+      // File bytes so 1e400/large integers are never rewritten by JSON.stringify.
+      JSON.parse(await readFileText(restoreFile));
     } catch {
       setRestorePhase("idle");
       setRestoreError("文件不是有效的 JSON，请选择由本应用导出的项目归档。");
@@ -74,7 +75,11 @@ export function ProjectListPage() {
     }
     setRestorePhase("restoring");
     try {
-      const result = await api.post<ProjectRestoreResult>("/api/v1/projects/restore", archive);
+      const result = await api.postRaw<ProjectRestoreResult>(
+        "/api/v1/projects/restore",
+        restoreFile,
+        "application/json",
+      );
       setRestoreResult(result);
       setRestoreFile(null);
       setRestoreInputKey((value) => value + 1);

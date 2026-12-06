@@ -8,10 +8,11 @@ import { ProjectListPage } from "../src/features/projects/ProjectListPage";
 const apiMock = vi.hoisted(() => ({
   get: vi.fn(),
   post: vi.fn(),
+  postForm: vi.fn(),
+  postRaw: vi.fn(),
   patch: vi.fn(),
   put: vi.fn(),
   delete: vi.fn(),
-  postForm: vi.fn(),
 }));
 
 vi.mock("../src/api/client", async (importOriginal) => ({ ...(await importOriginal()), api: apiMock }));
@@ -86,7 +87,7 @@ function archiveFile(content: unknown = ARCHIVE, name = "coscience_export.json")
 beforeEach(() => {
   for (const method of Object.values(apiMock)) method.mockReset();
   apiMock.get.mockResolvedValue({ items: [] });
-  apiMock.post.mockResolvedValue(RESTORED);
+  apiMock.postRaw.mockResolvedValue(RESTORED);
 });
 
 afterEach(() => {
@@ -99,11 +100,12 @@ describe("RESTORE07 项目归档恢复", () => {
 
     expect(await screen.findByText("从项目归档恢复")).toBeVisible();
     expect(screen.getByText(/不含 PDF 原文/)).toBeVisible();
-    await userEvent.upload(screen.getByLabelText("项目归档 JSON 文件"), archiveFile());
+    const file = archiveFile();
+    await userEvent.upload(screen.getByLabelText("项目归档 JSON 文件"), file);
     await userEvent.click(screen.getByRole("button", { name: "恢复项目" }));
 
     await waitFor(() =>
-      expect(apiMock.post).toHaveBeenCalledWith("/api/v1/projects/restore", ARCHIVE),
+      expect(apiMock.postRaw).toHaveBeenCalledWith("/api/v1/projects/restore", file, "application/json"),
     );
     expect(await screen.findByText(/恢复完成/)).toBeVisible();
     expect(screen.getByText(/文献 2 篇/)).toBeVisible();
@@ -118,7 +120,7 @@ describe("RESTORE07 项目归档恢复", () => {
   });
 
   it("重复恢复同一归档时明确说明未重复导入", async () => {
-    apiMock.post.mockResolvedValue({ ...RESTORED, status: "duplicate" });
+    apiMock.postRaw.mockResolvedValue({ ...RESTORED, status: "duplicate" });
     renderPage();
 
     await userEvent.upload(screen.getByLabelText("项目归档 JSON 文件"), archiveFile());
@@ -129,7 +131,7 @@ describe("RESTORE07 项目归档恢复", () => {
   });
 
   it("展示归档中已移除的疑问论文链接警告", async () => {
-    apiMock.post.mockResolvedValue({
+    apiMock.postRaw.mockResolvedValue({
       ...RESTORED,
       warnings: [
         ...RESTORED.warnings,
@@ -149,7 +151,7 @@ describe("RESTORE07 项目归档恢复", () => {
   });
 
   it("展示消息引用已在导出时省略的警告", async () => {
-    apiMock.post.mockResolvedValue({
+    apiMock.postRaw.mockResolvedValue({
       ...RESTORED,
       warnings: [
         ...RESTORED.warnings,
@@ -174,7 +176,7 @@ describe("RESTORE07 项目归档恢复", () => {
   });
 
   it("冲突时显示错误且不打开项目，文件仍可重试", async () => {
-    apiMock.post.mockRejectedValue(new Error("项目归档中的标识与当前工作区已有数据冲突，为避免覆盖现有项目，本次恢复未做任何修改。"));
+    apiMock.postRaw.mockRejectedValue(new Error("项目归档中的标识与当前工作区已有数据冲突，为避免覆盖现有项目，本次恢复未做任何修改。"));
     renderPage();
 
     await userEvent.upload(screen.getByLabelText("项目归档 JSON 文件"), archiveFile());
@@ -196,6 +198,6 @@ describe("RESTORE07 项目归档恢复", () => {
     await userEvent.click(screen.getByRole("button", { name: "恢复项目" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("不是有效的 JSON");
-    expect(apiMock.post).not.toHaveBeenCalled();
+    expect(apiMock.postRaw).not.toHaveBeenCalled();
   });
 });

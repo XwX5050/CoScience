@@ -210,3 +210,46 @@ def test_runner_recover_interrupted_message_exports_and_restores(
         assert restored is not None
         assert restored.status == "interrupted"
         assert restored.content_json["text"] == "上次运行因本地服务重启而中断。"
+
+
+def test_exported_large_integer_restores_byte_exactly(
+    client: httpx.Client, live_server: dict[str, Any], fresh_runtime
+) -> None:
+    project = client.post("/api/v1/projects", json={"name": "大整数项目", "research_direction": "数值完整性"})
+    assert project.status_code == 201, project.text
+    project_id = project.json()["id"]
+    conversation = client.post("/api/v1/conversations", json={"project_id": project_id, "title": "大整数对话"})
+    assert conversation.status_code == 201, conversation.text
+    conversation_id = conversation.json()["id"]
+    message_id = new_id("msg")
+    large = 9007199254740993
+    with live_server["app"].state.db.session() as session:
+        session.add(
+            Message(
+                id=message_id,
+                conversation_id=conversation_id,
+                project_id=project_id,
+                seq=1,
+                role="assistant",
+                status="complete",
+                content_json={"kind": "answer", "text": "大整数", "large": large},
+            )
+        )
+
+    body, content = _download(client, project_id, "json")
+    assert body["checks"]["ok"] is True, body["checks"]["issues"]
+    raw = content.decode("utf-8")
+    assert str(large) in raw
+    payload = json.loads(content)
+    exported = next(item for item in payload["messages"] if item["id"] == message_id)
+    assert exported["content"]["large"] == large
+
+    db, settings = fresh_runtime
+    with db.session() as session:
+        result = restore_archive(session, settings, payload)
+    assert result["status"] == "restored"
+    with db.session() as session:
+        restored = session.get(Message, message_id)
+        assert restored is not None
+        assert restored.content_json["large"] == large
+        assert isinstance(restored.content_json["large"], int)
