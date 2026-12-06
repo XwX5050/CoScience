@@ -255,7 +255,12 @@ def _no_difference_subject_terms(sentence: str) -> frozenset[str]:
     return frozenset(terms)
 
 
-def _no_difference_statements(sentence: str, display: str, comparator: str | None) -> list[_DirectionalStatement]:
+def _no_difference_statements(
+    sentence: str,
+    display: str,
+    comparator: str | None,
+    metric_context: str | None = None,
+) -> list[_DirectionalStatement]:
     metrics: list[str] = []
     for match in _METRIC.finditer(sentence):
         key = _OUTCOME_NAMES[match.group(0).casefold()]
@@ -271,12 +276,19 @@ def _no_difference_statements(sentence: str, display: str, comparator: str | Non
             # what the sentence reported).
             return []
     if not metrics:
-        # A comparison such as "延迟反馈与即时反馈没有显著差异" names the
-        # groups but not the outcome. Only an explicit two-group comparison
-        # may use the wildcard; a bare "没有显著差异" is too vague to scope.
-        if len(terms) < 2:
-            return []
-        metrics = ["*"]
+        if metric_context is not None:
+            # The no-difference clause omitted the outcome, but another
+            # clause in the same sentence names exactly one outcome. Adopt
+            # that context instead of matching every claim metric.
+            metrics = [metric_context]
+        else:
+            # A comparison such as "延迟反馈与即时反馈没有显著差异" names the
+            # groups but not the outcome, and the sentence names no outcome
+            # either. Only an explicit two-group comparison may adopt the
+            # claim's sole metric; a bare "没有显著差异" is too vague.
+            if len(terms) < 2:
+                return []
+            metrics = ["*"]
     return [
         _DirectionalStatement(
             subject=None,
@@ -360,6 +372,11 @@ def _parse_statements(text: str) -> list[_DirectionalStatement]:
             continue
         if _SENTENCE_HEDGE.search(main):
             continue
+        sentence_metrics: list[str] = []
+        for match in _METRIC.finditer(main):
+            key = _OUTCOME_NAMES[match.group(0).casefold()]
+            if key not in sentence_metrics:
+                sentence_metrics.append(key)
         for clause in _split_clauses(main):
             clause_text, clause_comparator, clause_ambiguous = _split_comparison(clause)
             if clause_ambiguous or not clause_text:
@@ -370,7 +387,18 @@ def _parse_statements(text: str) -> list[_DirectionalStatement]:
             if _NO_DIFFERENCE.search(clause_text):
                 if _CHANGE.search(clause_text):
                     continue
-                statements.extend(_no_difference_statements(clause_text, layout, comparator))
+                if _METRIC.search(clause_text):
+                    metric_context = None
+                elif len(sentence_metrics) > 1:
+                    # Several explicit outcomes in the sentence make the
+                    # omitted outcome ambiguous; never let a wildcard cross
+                    # an explicitly named different metric.
+                    continue
+                else:
+                    metric_context = sentence_metrics[0] if sentence_metrics else None
+                statements.extend(
+                    _no_difference_statements(clause_text, layout, comparator, metric_context)
+                )
                 continue
             if not _METRIC.search(clause_text):
                 continue
@@ -382,25 +410,39 @@ def _parse_statements(text: str) -> list[_DirectionalStatement]:
     return statements
 
 
+def _scope_entities(statement: _DirectionalStatement) -> frozenset[str]:
+    """Normalized entity set for the statement's scope.
+
+    A simple direction covers its subject; a comparison covers both sides; a
+    no-difference statement covers the compared groups extracted from its own
+    clause. Two scopes must agree on these entities before effects are compared.
+    """
+    if statement.subject is None:
+        return frozenset(statement.subject_terms)
+    if statement.comparator:
+        return frozenset((statement.subject, statement.comparator))
+    return frozenset((statement.subject,))
+
+
 def _same_scope(claim: _DirectionalStatement, statement: _DirectionalStatement) -> bool:
     if claim.metric != "*" and statement.metric != "*" and claim.metric != statement.metric:
         return False
+    claim_entities = _scope_entities(claim)
+    statement_entities = _scope_entities(statement)
+    if claim.subject is None and statement.subject is None:
+        # Unrelated no-difference statements must never suppress a real
+        # conflict, so require the normalized entity sets to agree exactly.
+        return claim_entities == statement_entities
     if claim.subject and statement.subject:
-        if claim.comparator and statement.comparator:
-            claim_pair = (claim.subject, claim.comparator)
-            statement_pair = (statement.subject, statement.comparator)
-            return claim_pair == statement_pair or claim_pair == (statement_pair[1], statement_pair[0])
-        if claim.comparator or statement.comparator:
+        if bool(claim.comparator) != bool(statement.comparator):
             # A comparison and an absolute claim do not share a baseline.
             return False
-        return claim.subject == statement.subject
-    if claim.subject is None and statement.subject is None:
-        return True
+        return claim_entities == statement_entities
     directional, no_difference = (claim, statement) if claim.subject else (statement, claim)
-    entities = set(no_difference.subject_terms)
+    no_difference_entities = _scope_entities(no_difference)
     if directional.comparator:
-        return entities == {directional.subject, directional.comparator}
-    return directional.subject in entities
+        return _scope_entities(directional) == no_difference_entities
+    return directional.subject in no_difference_entities
 
 
 _EFFECT_FLIP = {"up": "down", "down": "up", "not_up": "not_down", "not_down": "not_up", "none": "none"}
@@ -411,12 +453,6 @@ def _aligned_effect(claim: _DirectionalStatement, statement: _DirectionalStateme
         if (claim.subject, claim.comparator) == (statement.comparator, statement.subject):
             return _EFFECT_FLIP[statement.effect]
     return statement.effect
-
-
-def _directional_scope(statement: _DirectionalStatement) -> tuple[str, object]:
-    if statement.comparator:
-        return ("pair", frozenset((statement.subject, statement.comparator)))
-    return ("subject", statement.subject)
 
 
 def _effects_conflict(claim_effect: str, quote_effect: str) -> bool:
@@ -455,9 +491,9 @@ def direction_conflict(text: str, quotes: list[str]) -> DirectionConflict | None
         # A quote covering several directional scopes is likely a summary of
         # multiple sentences; without a more precise scope, abstain for the
         # whole quote. A no-difference clause is itself symmetric and remains
-        # usable, but its own subjects are extracted only from that clause.
+        # usable, but its own entities are extracted only from that clause.
         scopes = {
-            _directional_scope(statement)
+            _scope_entities(statement)
             for statement in statements
             if statement.subject and statement.effect != "none"
         }
