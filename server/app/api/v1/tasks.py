@@ -66,6 +66,12 @@ async def resume_task(request: Request, task_id: str, payload: dict[str, Any] | 
     return request.app.state.runner.resume(task_id, clear_faults=clear_faults)
 
 
+@router.get("/projects/{project_id}/export-counts")
+async def export_counts(request: Request, project_id: str) -> dict[str, int]:
+    with db_for(request).session() as session:
+        return exports_service.export_counts(session, project_id)
+
+
 @router.post("/exports", status_code=201)
 async def create_export(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
     project_id = optional_string(payload.get("project_id"), "project_id") or ""

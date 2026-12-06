@@ -8,7 +8,12 @@ check. Historical rows that are not part of the export never appear here; the
 selection reports product-, matrix-cell/group- and item-level omissions
 separately as non-blocking warnings. An id that exists nowhere is flagged
 ``missing`` so an ``allow_unverified`` export cannot leave an unexplained
-dangling reference.
+dangling reference. Question/message evidence citations and annotation
+evidence follow the same check as notes; conversation/message question links
+are relation rows and carry no evidence to validate. Message citations are
+checked in both representations: independent MessageEvidenceLink rows and the
+``content`` fields consumed by the chat Thread (citation blocks, cited/
+unverified ids, understanding omissions).
 """
 
 from __future__ import annotations
@@ -19,12 +24,32 @@ from sqlalchemy.orm import Session
 
 from ..models import DifferenceSide
 from .export_collect import collect_export_data
-from .export_format import used_evidence_ids
+from .export_format import content_evidence_ids, messages_entries, used_evidence_ids
 
 
 def evidence_check(session: Session, project_id: str) -> dict[str, Any]:
     """Validate the currently exportable data for a project."""
     return evidence_check_data(collect_export_data(session, project_id))
+
+
+def counts_for(data: dict[str, Any]) -> dict[str, int]:
+    """Counts shared by the export checks, /export-counts and the UI."""
+    return {
+        "documents": len(data["documents"]),
+        "claims": len(data["claims"]),
+        "evidence": len(data["evidence"]),
+        "matrix_cells": len(data["cells"]),
+        "difference_groups": len(data["difference_groups"]),
+        "materials": len(data["materials"]),
+        "reports": len(data["reports"]),
+        "notes": len(data["notes"]),
+        "questions": len(data.get("questions") or []),
+        "question_links": len(data.get("question_links") or []),
+        "conversations": len(data.get("conversations") or []),
+        "messages": len(data.get("messages") or []),
+        "message_evidence_links": len(data.get("message_evidence_links") or []),
+        "annotations": len(data.get("annotations") or []),
+    }
 
 
 def evidence_check_data(data: dict[str, Any]) -> dict[str, Any]:
@@ -199,6 +224,40 @@ def evidence_check_data(data: dict[str, Any]) -> dict[str, Any]:
         if link.target_type == "evidence":
             check_evidence(link.target_id, owner_document_id=None, origin="note", ref=link.note_id)
 
+    # questions and messages: evidence citations are user-visible references,
+    # so they follow the same strict check as notes. Conversation/message
+    # question links are relation rows without evidence content.
+    for link in data.get("question_links") or []:
+        if link.target_type == "evidence":
+            check_evidence(link.target_id, owner_document_id=None, origin="question", ref=link.question_id)
+
+    # Message citations live in two places: the independent
+    # MessageEvidenceLink rows and the message content itself (citation
+    # blocks, cited/unverified ids, understanding omissions). Both are what
+    # the Thread renders, so both must pass the same strict check.
+    message_links: dict[str, list[str]] = {}
+    for link in data.get("message_evidence_links") or []:
+        message_links.setdefault(link.message_id, []).append(link.evidence_id)
+    for message in messages_entries(data):
+        evidence_ids: list[str] = []
+        for evidence_id in [
+            *content_evidence_ids(message["content"]),
+            *message_links.get(message["id"], []),
+        ]:
+            if evidence_id not in evidence_ids:
+                evidence_ids.append(evidence_id)
+        for evidence_id in evidence_ids:
+            check_evidence(evidence_id, owner_document_id=None, origin="message", ref=message["id"])
+
+    for annotation in data.get("annotations") or []:
+        if annotation.evidence_id:
+            check_evidence(
+                annotation.evidence_id,
+                owner_document_id=annotation.document_id,
+                origin="annotation",
+                ref=annotation.id,
+            )
+
     # Every id the formatters would actually emit must reach the check, even
     # when a product exposes references outside the Claim/EvidenceLink graph
     # (for example a card summary sentence). No dangling id without an issue.
@@ -212,11 +271,5 @@ def evidence_check_data(data: dict[str, Any]) -> dict[str, Any]:
         "issues": issues,
         "warnings": omissions,
         "omissions": omissions,
-        "claims": len(data["claims"]),
-        "evidence": len(data["evidence"]),
-        "matrix_cells": len(data["cells"]),
-        "difference_groups": len(data["difference_groups"]),
-        "materials": len(data["materials"]),
-        "reports": len(data["reports"]),
-        "notes": len(data["notes"]),
+        **counts_for(data),
     }

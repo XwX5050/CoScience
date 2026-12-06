@@ -2,8 +2,10 @@
 
 Coverage: active documents (5-sentence summaries + evidence links), the current
 matrix (dimensions/cells/difference groups with both sides), current materials
-artifacts, ready on-demand reports, notes with links, and a deduplicated
-evidence locator table. Products of active documents keep their original
+artifacts, ready on-demand reports, notes with links, questions with
+question links, project conversations with ordered/branched messages and
+message evidence links, body annotations, and a deduplicated evidence locator
+table. Products of active documents keep their original
 evidence references: a manually invalidated/superseded/out-of-scope reference
 is reported by the pre-flight check (default 409) instead of being filtered
 away. Merged/soft-deleted documents, products built before the latest parse
@@ -31,7 +33,7 @@ from ..config import Settings
 from ..errors import CoScienceError
 from ..ids import new_id
 from ..models import Export
-from .export_checks import evidence_check, evidence_check_data
+from .export_checks import counts_for, evidence_check, evidence_check_data
 from .export_collect import artifact_content, collect_export_data, matrix_dimensions
 from .export_format import (
     CSV_HEADER,
@@ -64,11 +66,18 @@ _json_payload = json_payload
 _csv_payload = csv_payload
 _markdown_payload = markdown_payload
 
+
+def export_counts(session: Session, project_id: str) -> dict[str, int]:
+    """Counts of the data the next export would include, without writing it."""
+    return counts_for(collect_export_data(session, project_id))
+
+
 __all__ = [
     "CSV_HEADER",
     "FORMULA_PREFIXES",
     "create_export",
     "evidence_check",
+    "export_counts",
     "export_path",
 ]
 

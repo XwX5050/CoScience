@@ -18,10 +18,23 @@ reported as non-blocking omissions in the export checks. A permission or
 transient read failure raises ``INTERNAL_ERROR`` through the shared artifact
 reader instead of pretending the artifact is missing. The remaining content
 and links of active documents stay exportable.
+
+User-authored history travels with the project: questions and their links,
+project conversations with ``parent_id``/``fork_from_message_id`` and ordered
+messages, message evidence links, and body annotations on active documents.
+Evidence citations of archived papers are dropped per link with an omission;
+the owning question/message text is kept. Message ``content`` is copied and
+sanitised too: archived evidence is removed from citation blocks, cited/
+unverified ids and understanding omissions, and archived document ids are
+removed from every nested document-id field. The removed references are kept
+as explicit message metadata and omissions, never as dangling UI chips.
+Selection never reads settings, provider credentials or another project's
+rows.
 """
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 from typing import Any
 
@@ -30,8 +43,10 @@ from sqlalchemy.orm import Session
 
 from ..errors import CoScienceError
 from ..models import (
+    Annotation,
     Artifact,
     Claim,
+    Conversation,
     DifferenceGroup,
     DifferenceSide,
     Document,
@@ -39,10 +54,14 @@ from ..models import (
     EvidenceLink,
     Matrix,
     MatrixCell,
+    Message,
+    MessageEvidenceLink,
     Note,
     NoteLink,
     PaperCard,
     Project,
+    Question,
+    QuestionLink,
     Report,
 )
 from .materials_reports.artifacts import artifact_content
@@ -125,6 +144,164 @@ def _evidence_ids_of(item: Any) -> list[str]:
     if not isinstance(item, dict):
         return []
     return [evidence_id for evidence_id in item.get("evidence_ids") or [] if isinstance(evidence_id, str)]
+
+
+CONTENT_EVIDENCE_FIELDS = frozenset({"cited_evidence_ids", "unverified_evidence_ids", "evidence_ids"})
+CONTENT_EVIDENCE_ID_FIELDS = frozenset({"evidence_id"})
+CONTENT_DOCUMENT_FIELDS = frozenset(
+    {
+        "used_document_ids",
+        "retrieved_not_used_document_ids",
+        "not_retrieved_document_ids",
+        "scope_document_ids",
+        "document_ids",
+    }
+)
+CONTENT_DOCUMENT_ID_FIELDS = frozenset({"document_id"})
+
+
+def _content_evidence_ids(content: Any) -> list[str]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def add(evidence_id: Any) -> None:
+        if isinstance(evidence_id, str) and evidence_id not in seen:
+            seen.add(evidence_id)
+            ordered.append(evidence_id)
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in CONTENT_EVIDENCE_FIELDS and isinstance(value, list):
+                    for item in value:
+                        add(item)
+                elif key in CONTENT_EVIDENCE_ID_FIELDS and isinstance(value, str):
+                    add(value)
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(content)
+    return ordered
+
+
+def _filter_document_ids(values: Any, document_ids: set[str]) -> tuple[list[Any], list[str]]:
+    kept: list[Any] = []
+    omitted: list[str] = []
+    for value in values or []:
+        if isinstance(value, str) and value not in document_ids:
+            omitted.append(value)
+            continue
+        kept.append(value)
+    return kept, omitted
+
+
+def _sanitize_message_content(
+    content: Any,
+    document_ids: set[str],
+    active_paper_nos: set[str],
+    all_evidence: dict[str, Evidence],
+) -> tuple[dict[str, Any], set[str], set[str]]:
+    """Copy message content without references to archived documents.
+
+    The original row is never mutated. Evidence of an archived paper is
+    removed from every nested evidence-id field so ``Thread`` cannot render a
+    dead chip after restore; the removed ids are returned for explicit
+    message metadata and non-blocking omissions. Missing/stale evidence of an
+    active paper is intentionally kept so the pre-flight check can block it.
+    """
+    sanitized = copy.deepcopy(content) if isinstance(content, dict) else {}
+    archived_evidence: set[str] = set()
+    omitted_documents: set[str] = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in list(node.items()):
+                if key in CONTENT_EVIDENCE_FIELDS and isinstance(value, list):
+                    kept_evidence: list[Any] = []
+                    for item in value:
+                        row = all_evidence.get(item) if isinstance(item, str) else None
+                        if row is not None and row.document_id not in document_ids:
+                            archived_evidence.add(item)
+                            continue
+                        kept_evidence.append(item)
+                    node[key] = kept_evidence
+                elif key in CONTENT_EVIDENCE_ID_FIELDS and isinstance(value, str):
+                    row = all_evidence.get(value)
+                    if row is not None and row.document_id not in document_ids:
+                        archived_evidence.add(value)
+                        node[key] = None
+                elif key in CONTENT_DOCUMENT_FIELDS and isinstance(value, list):
+                    kept_documents: list[Any] = []
+                    for item in value:
+                        if isinstance(item, str) and item not in document_ids:
+                            omitted_documents.add(item)
+                            continue
+                        kept_documents.append(item)
+                    node[key] = kept_documents
+                elif key in CONTENT_DOCUMENT_ID_FIELDS and isinstance(value, str):
+                    if value not in document_ids:
+                        omitted_documents.add(value)
+                        node[key] = None
+                elif key == "used_paper_nos" and isinstance(value, list):
+                    node[key] = [
+                        item for item in value if not isinstance(item, str) or item in active_paper_nos
+                    ]
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(sanitized)
+    return sanitized, archived_evidence, omitted_documents
+
+
+def _archived_evidence_records(
+    evidence_ids: set[str], all_evidence: dict[str, Evidence]
+) -> list[dict[str, Any]]:
+    records = []
+    for evidence_id in sorted(evidence_ids):
+        row = all_evidence.get(evidence_id)
+        records.append(
+            {
+                "evidence_id": evidence_id,
+                "document_id": row.document_id if row is not None else None,
+                "state": row.state if row is not None else "missing",
+                "reason": "documents_archived",
+            }
+        )
+    return records
+
+
+def _unresolved_evidence_records(
+    evidence_ids: list[str], all_evidence: dict[str, Evidence]
+) -> list[dict[str, Any]]:
+    records = []
+    for evidence_id in evidence_ids:
+        row = all_evidence.get(evidence_id)
+        if row is None:
+            records.append(
+                {
+                    "evidence_id": evidence_id,
+                    "missing": True,
+                    "state": "missing",
+                    "reason": "missing",
+                }
+            )
+        elif row.state != "active":
+            records.append(
+                {
+                    "evidence_id": evidence_id,
+                    "document_id": row.document_id,
+                    "missing": False,
+                    "state": row.state,
+                    "reason": "stale",
+                }
+            )
+    return records
 
 
 def _material_item_reason(
@@ -535,6 +712,169 @@ def collect_export_data(session: Session, project_id: str) -> dict[str, Any]:
             continue
         kept_note_links.append(link)
     note_links = kept_note_links
+
+    questions = list(
+        session.execute(
+            select(Question)
+            .where(Question.project_id == project_id)
+            .order_by(Question.created_at, Question.id)
+        ).scalars()
+    )
+    question_links: list[QuestionLink] = []
+    if questions:
+        candidate_links = list(
+            session.execute(
+                select(QuestionLink)
+                .where(QuestionLink.question_id.in_([question.id for question in questions]))
+                .order_by(QuestionLink.created_at, QuestionLink.id)
+            ).scalars()
+        )
+        for link in candidate_links:
+            if link.target_type == "evidence":
+                row = all_evidence.get(link.target_id)
+                if row is not None and row.document_id not in document_ids:
+                    # A question keeps its text and answer note; only the
+                    # citation of an archived paper's evidence is history.
+                    omissions.append(
+                        _omission(
+                            "question",
+                            "documents_archived",
+                            item="evidence_link",
+                            question_id=link.question_id,
+                            evidence_id=link.target_id,
+                            document_id=row.document_id,
+                        )
+                    )
+                    continue
+            question_links.append(link)
+
+    conversations = list(
+        session.execute(
+            select(Conversation)
+            .where(Conversation.project_id == project_id)
+            .order_by(Conversation.created_at, Conversation.id)
+        ).scalars()
+    )
+    messages: list[Message] = []
+    if conversations:
+        conversation_messages = list(
+            session.execute(
+                select(Message)
+                .where(Message.conversation_id.in_([conversation.id for conversation in conversations]))
+                .order_by(Message.conversation_id, Message.seq)
+            ).scalars()
+        )
+        for message in conversation_messages:
+            if message.project_id not in (None, project_id):
+                # A corrupted/legacy conversation must not drag another
+                # project's message text into this archive.
+                omissions.append(
+                    _omission(
+                        "message",
+                        "cross_project",
+                        message_id=message.id,
+                        conversation_id=message.conversation_id,
+                    )
+                )
+                continue
+            messages.append(message)
+    active_paper_nos = {document.paper_no for document in documents if document.paper_no}
+    message_evidence_links: list[MessageEvidenceLink] = []
+    archived_link_evidence: dict[str, set[str]] = {}
+    if messages:
+        candidate_message_links = list(
+            session.execute(
+                select(MessageEvidenceLink)
+                .where(MessageEvidenceLink.message_id.in_([message.id for message in messages]))
+                .order_by(MessageEvidenceLink.message_id, MessageEvidenceLink.id)
+            ).scalars()
+        )
+        for link in candidate_message_links:
+            row = all_evidence.get(link.evidence_id)
+            if row is not None and row.document_id not in document_ids:
+                archived_link_evidence.setdefault(link.message_id, set()).add(link.evidence_id)
+                continue
+            message_evidence_links.append(link)
+
+    links_by_message: dict[str, list[MessageEvidenceLink]] = {}
+    for link in message_evidence_links:
+        links_by_message.setdefault(link.message_id, []).append(link)
+    message_contents: dict[str, dict[str, Any]] = {}
+    message_used_document_ids: dict[str, list[Any]] = {}
+    message_references: dict[str, dict[str, Any]] = {}
+    for message in messages:
+        content, content_archived, content_omitted_documents = _sanitize_message_content(
+            message.content_json or {},
+            document_ids,
+            active_paper_nos,
+            all_evidence,
+        )
+        used_documents, column_omitted_documents = _filter_document_ids(
+            message.used_document_ids_json, document_ids
+        )
+        omitted_documents = content_omitted_documents | set(column_omitted_documents)
+        archived_evidence = content_archived | archived_link_evidence.get(message.id, set())
+        referenced_evidence = list(
+            dict.fromkeys(
+                [
+                    *_content_evidence_ids(content),
+                    *[link.evidence_id for link in links_by_message.get(message.id, [])],
+                ]
+            )
+        )
+        omitted_evidence_records = _archived_evidence_records(archived_evidence, all_evidence)
+        message_contents[message.id] = content
+        message_used_document_ids[message.id] = used_documents
+        message_references[message.id] = {
+            "omitted_evidence": omitted_evidence_records,
+            "unresolved_evidence": _unresolved_evidence_records(
+                referenced_evidence, all_evidence
+            ),
+            "omitted_document_ids": sorted(omitted_documents),
+        }
+        for record in omitted_evidence_records:
+            omissions.append(
+                _omission(
+                    "message",
+                    "documents_archived",
+                    item="evidence_link",
+                    message_id=message.id,
+                    evidence_id=record["evidence_id"],
+                    document_id=record["document_id"],
+                )
+            )
+        for document_id in sorted(omitted_documents):
+            omissions.append(
+                _omission(
+                    "message",
+                    "documents_archived",
+                    item="document_link",
+                    message_id=message.id,
+                    document_id=document_id,
+                )
+            )
+
+    annotations: list[Annotation] = []
+    all_annotations = list(
+        session.execute(
+            select(Annotation)
+            .where(Annotation.project_id == project_id)
+            .order_by(Annotation.document_id, Annotation.created_at, Annotation.id)
+        ).scalars()
+    )
+    for annotation in all_annotations:
+        if annotation.document_id not in document_ids:
+            omissions.append(
+                _omission(
+                    "annotation",
+                    "documents_archived",
+                    annotation_id=annotation.id,
+                    document_id=annotation.document_id,
+                )
+            )
+            continue
+        annotations.append(annotation)
+
     return {
         "project": project,
         "documents": documents,
@@ -552,5 +892,14 @@ def collect_export_data(session: Session, project_id: str) -> dict[str, Any]:
         "reports": reports,
         "notes": notes,
         "note_links": note_links,
+        "questions": questions,
+        "question_links": question_links,
+        "conversations": conversations,
+        "messages": messages,
+        "message_contents": message_contents,
+        "message_used_document_ids": message_used_document_ids,
+        "message_references": message_references,
+        "message_evidence_links": message_evidence_links,
+        "annotations": annotations,
         "omissions": omissions,
     }
