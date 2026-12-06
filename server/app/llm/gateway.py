@@ -21,6 +21,7 @@ import hashlib
 import json
 import time
 import traceback
+from collections.abc import Callable
 from typing import Any
 
 from ..config import Settings
@@ -186,6 +187,8 @@ class ModelGateway:
         deadline_at: dt.datetime | None = None,
         cancel_event: asyncio.Event | None = None,
         extra_system: str = "",
+        on_text_delta: Callable[[str], None] | None = None,
+        on_text_reset: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         # A hot provider switch must not mix two configurations within one call.
         settings = self.settings.model_copy(deep=True)
@@ -233,6 +236,20 @@ class ModelGateway:
         error_tokens_counted = False
         response: AdapterResponse | None = None
         data: dict[str, Any] | None = None
+        streamed = False
+
+        def emit_stream(fragment: str) -> None:
+            nonlocal streamed
+            if fragment:
+                streamed = True
+            if on_text_delta is not None:
+                on_text_delta(fragment)
+
+        stream_callback = (
+            emit_stream
+            if mode == "live" and settings.llm_stream_enabled and on_text_delta is not None
+            else None
+        )
         try:
             if cancel_event is not None and cancel_event.is_set():
                 raise CoScienceError("CANCELLED")
@@ -263,6 +280,7 @@ class ModelGateway:
                         deadline_limited=deadline_limited,
                         cancel_event=cancel_event,
                         settings=attempt_settings,
+                        on_delta=stream_callback,
                     )
                 except CoScienceError as exc:
                     # Adapter-raised truncation can still be billed; count those
@@ -274,6 +292,7 @@ class ModelGateway:
                         _recovery_settings(attempt_settings)
                         if _has_missing_output(exc)
                         and attempts == 1
+                        and not streamed
                         and not (cancel_event is not None and cancel_event.is_set())
                         else None
                     )
@@ -297,8 +316,13 @@ class ModelGateway:
                         },
                     )
                 data = _parse_json(response.content)
+                if data is not None and on_text_delta is not None and not streamed:
+                    on_text_delta(response.content)
                 break
             if data is None:
+                if on_text_reset is not None:
+                    on_text_reset()
+                streamed = False
                 repair_messages = messages + [
                     {"role": "assistant", "content": response.content[:2000]},
                     {
@@ -324,6 +348,7 @@ class ModelGateway:
                         deadline_limited=repair_deadline_limited,
                         cancel_event=cancel_event,
                         settings=attempt_settings,
+                        on_delta=stream_callback,
                     )
                 except CoScienceError as exc:
                     tokens_in += _detail_token_count(exc.detail, "tokens_in")
@@ -337,6 +362,8 @@ class ModelGateway:
                         detail={"stage": stage, "finish_reason": response.meta.get("finish_reason")},
                     )
                 data = _parse_json(response.content)
+                if data is not None and on_text_delta is not None and not streamed:
+                    on_text_delta(response.content)
             if data is None:
                 raise CoScienceError("MODEL_SCHEMA_VIOLATION", detail={"stage": stage, "call_id": call_id})
             if cancel_event is not None and cancel_event.is_set():
@@ -437,6 +464,7 @@ class ModelGateway:
         deadline_at: dt.datetime | None = None,
         cancel_event: asyncio.Event | None = None,
         extra_system: str = "",
+        on_text_delta: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         """Return a natural-language answer with at most one recovery attempt.
 
@@ -502,6 +530,20 @@ class ModelGateway:
         error_tokens_counted = False
         response: AdapterResponse | None = None
         text = ""
+        streamed = False
+
+        def emit_stream(fragment: str) -> None:
+            nonlocal streamed
+            if fragment:
+                streamed = True
+            if on_text_delta is not None:
+                on_text_delta(fragment)
+
+        stream_callback = (
+            emit_stream
+            if mode == "live" and settings.llm_stream_enabled and on_text_delta is not None
+            else None
+        )
         try:
             if cancel_event is not None and cancel_event.is_set():
                 raise CoScienceError("CANCELLED")
@@ -531,6 +573,7 @@ class ModelGateway:
                         cancel_event=cancel_event,
                         settings=attempt_settings,
                         plain_text=True,
+                        on_delta=stream_callback,
                     )
                 except CoScienceError as exc:
                     tokens_in += _detail_token_count(exc.detail, "tokens_in")
@@ -540,6 +583,7 @@ class ModelGateway:
                         _recovery_settings(attempt_settings)
                         if _has_missing_output(exc)
                         and attempts == 1
+                        and not streamed
                         and not (cancel_event is not None and cancel_event.is_set())
                         else None
                     )
@@ -557,8 +601,10 @@ class ModelGateway:
                     else response.content.strip()
                 )
                 if text and not response.meta.get("truncated"):
+                    if on_text_delta is not None and not streamed and not response.meta.get("streamed"):
+                        on_text_delta(text)
                     break
-                if attempts == 1:
+                if attempts == 1 and not streamed:
                     recovery = _recovery_settings(attempt_settings)
                     if recovery is not None and not (
                         cancel_event is not None and cancel_event.is_set()
@@ -720,6 +766,7 @@ class ModelGateway:
         cancel_event: asyncio.Event | None,
         settings: Settings | None = None,
         plain_text: bool = False,
+        on_delta: Callable[[str], None] | None = None,
     ) -> AdapterResponse:
         return await run_with_cancel(
             self._request(
@@ -732,6 +779,7 @@ class ModelGateway:
                 deadline_limited=deadline_limited,
                 settings=settings,
                 plain_text=plain_text,
+                on_delta=on_delta,
             ),
             cancel_event=cancel_event,
         )
@@ -748,6 +796,7 @@ class ModelGateway:
         deadline_limited: bool = False,
         settings: Settings | None = None,
         plain_text: bool = False,
+        on_delta: Callable[[str], None] | None = None,
     ):
         settings = settings or self.settings
         if mode == "replay":
@@ -779,6 +828,7 @@ class ModelGateway:
             mock_context={"stage": stage, "mode": mode},
             deadline_limited=deadline_limited,
             plain_text=plain_text,
+            on_delta=on_delta if mode == "live" else None,
         )
 
     # -- ledger -----------------------------------------------------------

@@ -1,8 +1,15 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { api } from "../../api/client";
+import { api, type SseEvent } from "../../api/client";
 import type { ChatMessage } from "../../api/types";
-import { isActiveTurnFinished, resolveActiveTurn, type ActiveTurn, type TurnRow } from "../../lib/turns";
+import {
+  applyChatEvent,
+  isActiveTurnFinished,
+  mergeChatMessages,
+  resolveActiveTurn,
+  type ActiveTurn,
+  type TurnRow,
+} from "../../lib/turns";
 
 interface Conversation {
   id: string;
@@ -36,6 +43,8 @@ interface LoadedMessages {
 
 interface ChatContextValue {
   conversationId: string | null;
+  /** Project bound to the current conversation (null for global conversation). */
+  projectId: string | null;
   messages: ChatMessage[];
   running: boolean;
   ready: boolean;
@@ -51,19 +60,14 @@ interface ChatContextValue {
   open: (conversationId: string) => Promise<void>;
   /** Fetch the page before the oldest loaded message without dropping loaded pages. */
   loadOlder: () => Promise<boolean>;
+  /** Apply one durable SSE event to the loaded conversation (idempotent). */
+  applyEvent: (event: SseEvent) => void;
   refresh: () => void;
 }
 
 const ChatContext = createContext<ChatContextValue | null>(null);
 
 const MESSAGE_PAGE_SIZE = 50;
-
-/** Merge pages by message id, newest input winning, and restore seq order. */
-function mergeMessages(...pages: ChatMessage[][]): ChatMessage[] {
-  const byId = new Map<string, ChatMessage>();
-  for (const message of pages.flat()) byId.set(message.id, message);
-  return [...byId.values()].sort((left, right) => left.seq - right.seq || left.id.localeCompare(right.id));
-}
 
 function emptyMessages(conversationId: string | null, generation = 0): LoadedMessages {
   return {
@@ -152,8 +156,10 @@ export function ChatProvider({ children }: { children: ReactNode }) {
     enabled: Boolean(conversationId),
     refetchInterval: (query) => {
       const data = query.state.data as MessagePage | undefined;
-      const streaming = data?.items.some((m) => m.status === "streaming");
-      return streaming ? 700 : false;
+      const streaming = data?.items.some((m) => m.status === "streaming") ?? false;
+      // Keep a bounded polling fallback while a turn is active even when the
+      // newest server page has not observed it yet (SSE may be reconnecting).
+      return activeTurn || streaming ? 700 : false;
     },
   });
 
@@ -174,7 +180,7 @@ export function ChatProvider({ children }: { children: ReactNode }) {
       commitLoaded({
         conversationId,
         generation,
-        messages: mergeMessages(page.items),
+        messages: mergeChatMessages(page.items),
         hasMore: page.has_more,
         initialized: true,
       });
@@ -182,7 +188,7 @@ export function ChatProvider({ children }: { children: ReactNode }) {
     }
     commitLoaded({
       ...current,
-      messages: mergeMessages(current.messages, page.items),
+      messages: mergeChatMessages(current.messages, page.items),
     });
   }, [commitLoaded, conversationId, generation, messagesQuery.data]);
 
@@ -282,6 +288,27 @@ export function ChatProvider({ children }: { children: ReactNode }) {
     [activateConversation, beginOpen, queryClient],
   );
 
+  const applyEvent = useCallback(
+    (event: SseEvent) => {
+      const current = loadedRef.current;
+      if (!current.initialized || current.conversationId !== conversationIdRef.current) return;
+      const next = applyChatEvent(current.messages, event, conversationIdRef.current);
+      if (next === null) return;
+      commitLoaded({ ...current, messages: next });
+      if (
+        event.type === "message.completed" ||
+        event.type === "message.failed" ||
+        event.type === "turn.cancelled"
+      ) {
+        const runId = typeof event.payload.run_id === "string" ? event.payload.run_id : null;
+        if (runId) {
+          setActiveTurn((previous) => (previous && previous.runId === runId ? null : previous));
+        }
+      }
+    },
+    [commitLoaded],
+  );
+
   const stop = useCallback(async () => {
     if (!activeTurn) return;
     await api.post(`/api/v1/turns/${activeTurn.turnId}/cancel`);
@@ -354,7 +381,7 @@ export function ChatProvider({ children }: { children: ReactNode }) {
       }
       commitLoaded({
         ...latest,
-        messages: mergeMessages(page.items, latest.messages),
+        messages: mergeChatMessages(page.items, latest.messages),
         hasMore: page.has_more,
         initialized: true,
       });
@@ -377,6 +404,7 @@ export function ChatProvider({ children }: { children: ReactNode }) {
 
   const value: ChatContextValue = {
     conversationId,
+    projectId: conversationProject,
     messages,
     running,
     ready: ready && Boolean(conversationId),
@@ -389,6 +417,7 @@ export function ChatProvider({ children }: { children: ReactNode }) {
     branch,
     open,
     loadOlder,
+    applyEvent,
     refresh: () => {
       void queryClient.invalidateQueries({ queryKey: ["messages", conversationId] });
     },
@@ -401,4 +430,9 @@ export function useChat(): ChatContextValue {
   const value = useContext(ChatContext);
   if (!value) throw new Error("useChat must be used inside ChatProvider");
   return value;
+}
+
+/** Safe access for shared event plumbing that may render without ChatProvider. */
+export function useOptionalChat(): ChatContextValue | null {
+  return useContext(ChatContext);
 }

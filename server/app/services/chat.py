@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import re
+import time
 from typing import Any
 
 from sqlalchemy import func, select
@@ -16,6 +17,7 @@ from ..errors import CoScienceError
 from ..ids import new_id
 from ..llm.gateway import ModelGateway
 from ..llm.smalltalk import is_smalltalk_question
+from ..llm.streaming import StatementTextStream
 from ..models import (
     Conversation,
     Document,
@@ -140,6 +142,15 @@ HISTORY_SCAN_MESSAGES = 80
 # The HTTP route also caps `limit`; keep the service bounded when called
 # directly so no caller can turn a page request into "return everything".
 MESSAGE_PAGE_MAX_LIMIT = 300
+
+# Provisional answer updates are snapshots, not append-only tokens: each event
+# replaces the previous text, so an SSE replay or a refresh cannot duplicate
+# characters.  They are coalesced by both time and size, and the total number
+# of durable event rows per turn is bounded.
+STREAM_DELTA_MIN_INTERVAL = 0.12
+STREAM_DELTA_MIN_CHARS = 24
+STREAM_DELTA_MAX_EVENTS = 240
+STREAM_DELTA_MAX_CHARS = 32_000
 
 
 def _serialize_message(message: Message) -> dict[str, Any]:
@@ -457,6 +468,9 @@ def create_turn(
                     }
                 ],
                 "text": "",
+                "provisional": True,
+                "stream_revision": 0,
+                "citation_state": "unverified",
             },
         )
         session.add(assistant)
@@ -493,6 +507,152 @@ def create_turn(
         }
 
 
+class _ProvisionalAnswer:
+    """Persist and broadcast the answer text that has already been generated.
+
+    The model's structured payload is never shown: research stages feed raw JSON
+    fragments through :class:`StatementTextStream`, which forwards only the
+    human-readable ``statements[].text`` values.  Each ``message.delta`` payload
+    carries the full accumulated snapshot (not one token), so a replayed or
+    out-of-order event is idempotent on the client.
+    """
+
+    def __init__(
+        self,
+        db: Database,
+        *,
+        turn_id: str,
+        message_id: str,
+        project_id: str | None,
+        conversation_id: str,
+        seq: int,
+        run_id: str,
+        cancel_event: asyncio.Event,
+        json_mode: bool,
+        label: str,
+    ) -> None:
+        self.db = db
+        self.turn_id = turn_id
+        self.message_id = message_id
+        self.project_id = project_id
+        self.conversation_id = conversation_id
+        self.seq = seq
+        self.run_id = run_id
+        self.cancel_event = cancel_event
+        self.label = label
+        self.text = ""
+        self.revision = 0
+        self._last_emitted_at = 0.0
+        self._last_emitted_len = 0
+        self._last_emitted_text = ""
+        self._emitted_events = 0
+        self._closed = False
+        self._extractor = StatementTextStream(self._append) if json_mode else None
+
+    def feed(self, fragment: str) -> None:
+        if self._closed or self.cancel_event.is_set() or not fragment:
+            return
+        if self._extractor is not None:
+            self._extractor.feed(fragment)
+        else:
+            self._append(fragment)
+
+    def reset(self) -> None:
+        """Clear provisional text before a JSON-repair retry."""
+        if self._closed or self.cancel_event.is_set():
+            return
+        self.text = ""
+        self._last_emitted_len = 0
+        self._last_emitted_text = ""
+        if self._extractor is not None:
+            self._extractor.reset()
+        # Keep both the revision and the event budget monotonic: a reset must
+        # reach the client as a newer snapshot that clears the old text, and the
+        # total number of durable delta rows must stay bounded.
+        self._persist()
+        # Show the first fragment of the repaired answer immediately instead of
+        # waiting for a coalescing window that belonged to the old text.
+        self._last_emitted_at = 0.0
+
+    def close(self) -> None:
+        self._closed = True
+
+    def _append(self, fragment: str) -> None:
+        if self._closed or self.cancel_event.is_set() or not fragment:
+            return
+        self.text += fragment
+        self._maybe_emit()
+
+    def _maybe_emit(self) -> None:
+        if self._closed or self.cancel_event.is_set():
+            return
+        if not self.text or self.text == self._last_emitted_text:
+            return
+        if self._emitted_events >= STREAM_DELTA_MAX_EVENTS:
+            return
+        if len(self.text) > STREAM_DELTA_MAX_CHARS:
+            # A supplier that streams an enormous answer must not turn every
+            # snapshot into an unbounded event row; the completion still has
+            # the full bounded model output.
+            return
+        now = time.monotonic()
+        grew = len(self.text) - self._last_emitted_len
+        if grew < STREAM_DELTA_MIN_CHARS and now - self._last_emitted_at < STREAM_DELTA_MIN_INTERVAL:
+            return
+        self._persist(now=now)
+
+    def _persist(self, *, now: float | None = None) -> None:
+        now = now if now is not None else time.monotonic()
+        with self.db.session() as session:
+            turn = session.get(Turn, self.turn_id)
+            if turn is None or turn.status != "running":
+                return
+            assistant = session.get(Message, self.message_id)
+            if assistant is None or assistant.status != "streaming":
+                return
+            self.revision += 1
+            content = dict(assistant.content_json or {})
+            blocks: list[dict[str, Any]] = []
+            if self.text:
+                blocks.append({"type": "text", "text": self.text})
+            blocks.append({"type": "run_status", "state": "running", "label": self.label})
+            content.update(
+                {
+                    "kind": "answer",
+                    "text": self.text,
+                    "blocks": blocks,
+                    "answer_status": "streaming",
+                    "provisional": True,
+                    "stream_revision": self.revision,
+                    "stream_label": self.label,
+                    "citation_state": "unverified",
+                    "cited_evidence_ids": [],
+                    "unverified_evidence_ids": [],
+                    "used_document_ids": [],
+                }
+            )
+            assistant.content_json = content
+            emit(
+                session,
+                self.project_id,
+                "message.delta",
+                {
+                    "message_id": self.message_id,
+                    "conversation_id": self.conversation_id,
+                    "seq": self.seq,
+                    "run_id": self.run_id,
+                    "text": self.text,
+                    "stream_revision": self.revision,
+                    "stream_label": self.label,
+                    "provisional": True,
+                },
+            )
+        self._last_emitted_at = now
+        self._last_emitted_len = len(self.text)
+        self._last_emitted_text = self.text
+        self._emitted_events += 1
+
+
 async def _run_turn(db: Database, gateway: ModelGateway, settings: Settings, turn_id: str) -> dict[str, Any]:
     with db.session() as session:
         turn = session.get(Turn, turn_id)
@@ -526,6 +686,7 @@ async def _run_turn(db: Database, gateway: ModelGateway, settings: Settings, tur
         if assistant is None:
             raise CoScienceError("NOT_FOUND", message="消息不存在。")
         assistant_id = assistant.id
+        assistant_seq = assistant.seq
         history_context = build_conversation_context(
             session, conversation_id, current_message_id=assistant_id
         )
@@ -538,6 +699,8 @@ async def _run_turn(db: Database, gateway: ModelGateway, settings: Settings, tur
             turn_id=turn_id,
             assistant_id=assistant_id,
             project_id=project_id,
+            conversation_id=conversation_id,
+            seq=assistant_seq,
             run_id=turn.run_id,
             question=question,
             history_context=history_context,
@@ -564,7 +727,7 @@ async def _run_turn(db: Database, gateway: ModelGateway, settings: Settings, tur
             )
         except CoScienceError as exc:
             if exc.code == "CANCELLED":
-                return {"turn_id": turn_id, "status": "cancelled"}
+                return _cancelled_result(db, turn_id, assistant_id, project_id)
             raise
         rewrite_info = {
             "keywords": rewrite.keywords,
@@ -600,7 +763,7 @@ async def _run_turn(db: Database, gateway: ModelGateway, settings: Settings, tur
             )
 
     if cancel_event.is_set():
-        return {"turn_id": turn_id, "status": "cancelled"}
+        return _cancelled_result(db, turn_id, assistant_id, project_id)
 
     if not project_id or not documents:
         if project_id and project_has_documents:
@@ -662,6 +825,20 @@ async def _run_turn(db: Database, gateway: ModelGateway, settings: Settings, tur
     if kind == "understanding":
         payload["student_answer"] = question
 
+    provisional: _ProvisionalAnswer | None = None
+    if stage == "chat":
+        provisional = _ProvisionalAnswer(
+            db,
+            turn_id=turn_id,
+            message_id=assistant_id,
+            project_id=project_id,
+            conversation_id=conversation_id,
+            seq=assistant_seq,
+            run_id=turn.run_id,
+            cancel_event=cancel_event,
+            json_mode=True,
+            label="正在生成回答 · 引用核验中",
+        )
     try:
         raw = await gateway.complete_json(
             stage=stage,
@@ -671,15 +848,21 @@ async def _run_turn(db: Database, gateway: ModelGateway, settings: Settings, tur
             run_id=turn.run_id,
             fault=fault,
             cancel_event=cancel_event,
+            on_text_delta=provisional.feed if provisional is not None else None,
+            on_text_reset=provisional.reset if provisional is not None else None,
         )
     except CoScienceError as exc:
+        prefix = provisional.text if provisional is not None else ""
+        if provisional is not None:
+            provisional.close()
         if exc.code == "CANCELLED":
-            return {"turn_id": turn_id, "status": "cancelled"}
-        if not _fail_turn(db, turn_id, assistant_id, project_id, exc):
-            return {"turn_id": turn_id, "status": "cancelled"}
+            return _cancelled_result(db, turn_id, assistant_id, project_id, prefix=prefix)
+        if not _fail_turn(db, turn_id, assistant_id, project_id, exc, prefix=prefix):
+            return _cancelled_result(db, turn_id, assistant_id, project_id, prefix=prefix)
         return {"turn_id": turn_id, "status": "failed", "error": exc.to_problem()}
 
-
+    if provisional is not None:
+        provisional.close()
     meta = raw.pop("_meta", {})
     with db.session() as session:
         evidence_rows = {
@@ -695,7 +878,10 @@ async def _run_turn(db: Database, gateway: ModelGateway, settings: Settings, tur
         )
         # A cancelled turn must not overwrite the cancelled state.
         turn = session.get(Turn, turn_id)
+        assistant = session.get(Message, assistant_id)
         if turn is None or turn.status == "cancelled" or cancel_event.is_set():
+            prefix = provisional.text if provisional is not None else ""
+            _store_cancelled(session, turn, assistant, prefix=prefix)
             return {"turn_id": turn_id, "status": "cancelled"}
 
         if kind == "understanding":
@@ -720,10 +906,8 @@ async def _run_turn(db: Database, gateway: ModelGateway, settings: Settings, tur
             "vector_reason": retrieved.get("vector_reason"),
         }
 
-        assistant = session.get(Message, assistant_id)
-        # Streaming phase: plain text without citation chips.
-        plain = "\n".join(block["text"] for block in content["blocks"] if block.get("type") == "text")
-        emit(session, project_id, "message.delta", {"message_id": assistant_id, "text": plain})
+        # The validated blocks and citation chips replace the provisional
+        # plain-text snapshot only now, after alias and evidence checks pass.
         assistant.content_json = content
         assistant.status = "complete"
         assistant.used_document_ids_json = content.get("used_document_ids", [])
@@ -753,7 +937,14 @@ async def _run_turn(db: Database, gateway: ModelGateway, settings: Settings, tur
             session,
             project_id,
             "message.completed",
-            {"message_id": assistant_id, "turn_id": turn_id, "run_id": turn.run_id, "content": content},
+            {
+                "message_id": assistant_id,
+                "conversation_id": conversation_id,
+                "seq": assistant_seq,
+                "turn_id": turn_id,
+                "run_id": turn.run_id,
+                "content": content,
+            },
         )
         log(
             "turn.completed",
@@ -792,17 +983,42 @@ def _fail_turn_unexpected(db: Database, turn_id: str) -> None:
             turn.error_code = "INTERNAL_ERROR"
             turn.finished_at = dt.datetime.now(dt.UTC)
         if assistant is not None and assistant.status == "streaming":
+            existing = dict(assistant.content_json or {})
+            prefix = str(existing.get("text") or "") if existing.get("provisional") else ""
+            message = "本轮回答因内部错误中断，请重试。"
+            text = f"{prefix}\n\n{message}" if prefix.strip() else message
+            blocks: list[dict[str, Any]] = []
+            if prefix.strip():
+                blocks.append({"type": "text", "text": prefix, "citation_state": "unverified"})
+            blocks.append(
+                {"type": "error", "text": message, "code": "INTERNAL_ERROR", "retryable": True}
+            )
             assistant.status = "failed"
             assistant.content_json = {
                 "kind": "answer",
-                "text": "本轮回答因内部错误中断，请重试。",
-                "blocks": [{"type": "error", "text": "本轮回答因内部错误中断，请重试。", "code": "INTERNAL_ERROR", "retryable": True}],
+                "text": text,
+                "blocks": blocks,
                 "answer_status": "failed",
+                "provisional": False,
+                "citation_state": "unverified",
                 "used_document_ids": [],
                 "cited_evidence_ids": [],
                 "unverified_evidence_ids": [],
             }
-        emit(session, turn.project_id, "message.failed", {"turn_id": turn_id, "message_id": assistant.id if assistant else None, "error": {"code": "INTERNAL_ERROR"}})
+            emit(
+                session,
+                turn.project_id,
+                "message.failed",
+                {
+                    "turn_id": turn_id,
+                    "message_id": assistant.id,
+                    "conversation_id": turn.conversation_id,
+                    "seq": assistant.seq,
+                    "run_id": turn.run_id,
+                    "content": assistant.content_json,
+                    "error": {"code": "INTERNAL_ERROR"},
+                },
+            )
 
 
 def _citation_block(text, evidence_ids, evidence_rows, verification_note=None):
@@ -967,7 +1183,19 @@ def _finish_without_model(
         turn.status = "complete"
         turn.output_json = content
         turn.finished_at = dt.datetime.now(dt.UTC)
-        emit(session, project_id, "message.completed", {"message_id": assistant_id, "turn_id": turn_id, "content": content})
+        emit(
+            session,
+            project_id,
+            "message.completed",
+            {
+                "message_id": assistant_id,
+                "conversation_id": turn.conversation_id,
+                "seq": assistant.seq,
+                "turn_id": turn_id,
+                "run_id": turn.run_id,
+                "content": content,
+            },
+        )
         return {"turn_id": turn_id, "status": "complete", "message_id": assistant_id, "content": content}
 
 
@@ -978,6 +1206,8 @@ async def _run_smalltalk_turn(
     turn_id: str,
     assistant_id: str,
     project_id: str | None,
+    conversation_id: str,
+    seq: int,
     run_id: str,
     question: str,
     history_context: str,
@@ -1000,7 +1230,19 @@ async def _run_smalltalk_turn(
         }
 
     if cancel_event.is_set():
-        return {"turn_id": turn_id, "status": "cancelled"}
+        return _cancelled_result(db, turn_id, assistant_id, project_id)
+    provisional = _ProvisionalAnswer(
+        db,
+        turn_id=turn_id,
+        message_id=assistant_id,
+        project_id=project_id,
+        conversation_id=conversation_id,
+        seq=seq,
+        run_id=run_id,
+        cancel_event=cancel_event,
+        json_mode=False,
+        label="正在生成回答",
+    )
     try:
         raw = await gateway.complete_text(
             stage="chat_text",
@@ -1009,14 +1251,18 @@ async def _run_smalltalk_turn(
             run_id=run_id,
             fault=fault,
             cancel_event=cancel_event,
+            on_text_delta=provisional.feed,
         )
     except CoScienceError as exc:
+        prefix = provisional.text
+        provisional.close()
         if exc.code == "CANCELLED":
-            return {"turn_id": turn_id, "status": "cancelled"}
-        if not _fail_turn(db, turn_id, assistant_id, project_id, exc):
-            return {"turn_id": turn_id, "status": "cancelled"}
+            return _cancelled_result(db, turn_id, assistant_id, project_id, prefix=prefix)
+        if not _fail_turn(db, turn_id, assistant_id, project_id, exc, prefix=prefix):
+            return _cancelled_result(db, turn_id, assistant_id, project_id, prefix=prefix)
         return {"turn_id": turn_id, "status": "failed", "error": exc.to_problem()}
 
+    provisional.close()
     text = str(raw.get("text") or "").strip()
     if not text:
         exc = CoScienceError(
@@ -1024,8 +1270,8 @@ async def _run_smalltalk_turn(
             message="模型没有返回可显示的正文。",
             detail={"stage": "chat_text"},
         )
-        if not _fail_turn(db, turn_id, assistant_id, project_id, exc):
-            return {"turn_id": turn_id, "status": "cancelled"}
+        if not _fail_turn(db, turn_id, assistant_id, project_id, exc, prefix=provisional.text):
+            return _cancelled_result(db, turn_id, assistant_id, project_id, prefix=provisional.text)
         return {"turn_id": turn_id, "status": "failed", "error": exc.to_problem()}
 
     truncated = bool(raw.get("truncated"))
@@ -1056,12 +1302,12 @@ async def _run_smalltalk_turn(
     }
     with db.session() as session:
         turn = session.get(Turn, turn_id)
-        if turn is None or turn.status == "cancelled" or cancel_event.is_set():
-            return {"turn_id": turn_id, "status": "cancelled"}
         assistant = session.get(Message, assistant_id)
         if assistant is None:
             raise CoScienceError("NOT_FOUND", message="消息不存在。")
-        emit(session, project_id, "message.delta", {"message_id": assistant_id, "text": text})
+        if turn is None or turn.status == "cancelled" or cancel_event.is_set():
+            _store_cancelled(session, turn, assistant, prefix=provisional.text)
+            return {"turn_id": turn_id, "status": "cancelled"}
         assistant.content_json = content
         assistant.status = "complete"
         assistant.used_document_ids_json = []
@@ -1072,7 +1318,14 @@ async def _run_smalltalk_turn(
             session,
             project_id,
             "message.completed",
-            {"message_id": assistant_id, "turn_id": turn_id, "run_id": run_id, "content": content},
+            {
+                "message_id": assistant_id,
+                "conversation_id": conversation_id,
+                "seq": seq,
+                "turn_id": turn_id,
+                "run_id": run_id,
+                "content": content,
+            },
         )
         log(
             "turn.completed",
@@ -1088,12 +1341,101 @@ async def _run_smalltalk_turn(
         return {"turn_id": turn_id, "status": "complete", "message_id": assistant_id, "content": content}
 
 
-def _fail_turn(db: Database, turn_id: str, assistant_id: str, project_id: str | None, exc: CoScienceError) -> bool:
+def _store_cancelled(session: Session, turn: Turn | None, assistant: Message | None, *, prefix: str = "") -> None:
+    """Persist a cancelled turn without discarding already generated text."""
+    if turn is not None:
+        if turn.status in ("complete", "failed", "cancelled"):
+            return
+        turn.status = "cancelled"
+        turn.finished_at = dt.datetime.now(dt.UTC)
+    if assistant is None:
+        return
+    existing = dict(assistant.content_json or {})
+    text = prefix if prefix.strip() else str(existing.get("text") or "")
+    if not text.strip():
+        text = "已停止本次回答。"
+    blocks: list[dict[str, Any]] = []
+    text_block: dict[str, Any] = {"type": "text", "text": text}
+    if text != "已停止本次回答。":
+        # The prefix was never put through the evidence whitelist; the chip
+        # state must say so instead of pretending a citation was located.
+        text_block["citation_state"] = "unverified"
+    blocks.append(text_block)
+    blocks.append({"type": "run_status", "state": "cancelled", "label": "已停止 · 引用核验未完成"})
+    content = {
+        **existing,
+        "kind": "answer",
+        "text": text,
+        "blocks": blocks,
+        "answer_status": "cancelled",
+        "provisional": False,
+        "citation_state": "unverified",
+        "cited_evidence_ids": [],
+        "unverified_evidence_ids": [],
+        "used_document_ids": [],
+    }
+    assistant.status = "cancelled"
+    assistant.content_json = content
+    if turn is not None:
+        emit(
+            session,
+            turn.project_id,
+            "turn.cancelled",
+            {
+                "turn_id": turn.id,
+                "message_id": assistant.id,
+                "conversation_id": turn.conversation_id,
+                "seq": assistant.seq,
+                "run_id": turn.run_id,
+                "content": content,
+            },
+        )
+
+
+def _finalize_cancelled_if_running(
+    db: Database,
+    turn_id: str,
+    assistant_id: str,
+    project_id: str | None,
+    *,
+    prefix: str = "",
+) -> None:
+    with db.session() as session:
+        turn = session.get(Turn, turn_id)
+        assistant = session.get(Message, assistant_id)
+        if turn is None or turn.status != "running":
+            return
+        cancellations.cancel(turn_id)
+        _store_cancelled(session, turn, assistant, prefix=prefix)
+
+
+def _cancelled_result(
+    db: Database,
+    turn_id: str,
+    assistant_id: str,
+    project_id: str | None,
+    *,
+    prefix: str = "",
+) -> dict[str, Any]:
+    _finalize_cancelled_if_running(db, turn_id, assistant_id, project_id, prefix=prefix)
+    return {"turn_id": turn_id, "status": "cancelled"}
+
+
+def _fail_turn(
+    db: Database,
+    turn_id: str,
+    assistant_id: str,
+    project_id: str | None,
+    exc: CoScienceError,
+    *,
+    prefix: str = "",
+) -> bool:
     """Mark a turn failed unless cancellation already won the race.
 
     Returns False when the persisted turn is cancelled (or its event fired), so
     the caller can report ``cancelled`` instead of overwriting the terminal
-    state with a late model error.
+    state with a late model error.  Any text generated before the failure is
+    kept above the explicit error block; it was never evidence-validated.
     """
     with db.session() as session:
         turn = session.get(Turn, turn_id)
@@ -1106,38 +1448,62 @@ def _fail_turn(db: Database, turn_id: str, assistant_id: str, project_id: str | 
         turn.status = "failed"
         turn.error_code = exc.code
         turn.finished_at = dt.datetime.now(dt.UTC)
+        existing = dict(assistant.content_json or {})
+        if not prefix.strip() and existing.get("provisional"):
+            prefix = str(existing.get("text") or "")
+        blocks: list[dict[str, Any]] = []
+        text = exc.message
+        if prefix.strip():
+            text = f"{prefix}\n\n{exc.message}"
+            blocks.append({"type": "text", "text": prefix, "citation_state": "unverified"})
+        blocks.append(
+            {"type": "error", "text": exc.message, "code": exc.code, "retryable": bool(exc.retryable)}
+        )
         assistant.status = "failed"
         assistant.content_json = {
             "kind": "answer",
-            "text": exc.message,
-            "blocks": [{"type": "error", "text": exc.message, "code": exc.code, "retryable": bool(exc.retryable)}],
+            "text": text,
+            "blocks": blocks,
             "answer_status": "failed",
+            "provisional": False,
+            "citation_state": "unverified",
             "used_document_ids": [],
             "cited_evidence_ids": [],
             "unverified_evidence_ids": [],
         }
-        emit(session, project_id, "message.failed", {"message_id": assistant_id, "turn_id": turn_id, "error": exc.to_problem()})
+        emit(
+            session,
+            project_id,
+            "message.failed",
+            {
+                "message_id": assistant_id,
+                "conversation_id": turn.conversation_id,
+                "seq": assistant.seq,
+                "turn_id": turn_id,
+                "run_id": turn.run_id,
+                "content": assistant.content_json,
+                "error": exc.to_problem(),
+            },
+        )
         return True
 
 
 def cancel_turn(db: Database, turn_id: str) -> dict[str, Any]:
+    # Stop the in-flight request before reading the persisted prefix; the
+    # streaming callback checks this event before its next write.
+    cancellations.cancel(turn_id)
     with db.session() as session:
         turn = session.get(Turn, turn_id)
         if turn is None:
             raise CoScienceError("NOT_FOUND", scope={"turn_id": turn_id})
         if turn.status in ("complete", "failed", "cancelled"):
             return {"turn_id": turn_id, "status": turn.status}
-        turn.status = "cancelled"
-        turn.finished_at = dt.datetime.now(dt.UTC)
-        cancellations.cancel(turn_id)
         assistant = session.execute(
-            select(Message).where(Message.conversation_id == turn.conversation_id, Message.run_id == turn.run_id, Message.role == "assistant")
+            select(Message).where(
+                Message.conversation_id == turn.conversation_id,
+                Message.run_id == turn.run_id,
+                Message.role == "assistant",
+            )
         ).scalars().first()
-        if assistant:
-            assistant.status = "cancelled"
-            content = dict(assistant.content_json or {})
-            content["blocks"] = [{"type": "run_status", "state": "cancelled", "label": "已停止"}]
-            content["text"] = "已停止本次回答。"
-            assistant.content_json = content
-        emit(session, turn.project_id, "turn.cancelled", {"turn_id": turn_id})
+        _store_cancelled(session, turn, assistant)
         return {"turn_id": turn_id, "status": "cancelled"}

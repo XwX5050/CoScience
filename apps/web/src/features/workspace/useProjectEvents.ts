@@ -1,8 +1,14 @@
 import { useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { subscribeEvents } from "../../api/client";
+import { subscribeEvents, type SseEvent } from "../../api/client";
+import { useOptionalChat } from "../chat/ChatContext";
 
 const cursorKey = (projectId: string) => `coscience.events.${projectId}`;
+
+interface ProjectEventOptions {
+  /** Apply chat deltas/completions to the shared conversation state. */
+  onChatEvent?: (event: SseEvent) => void;
+}
 
 /** Refresh server state from the durable SSE stream (cursor-based, replayable).
  *
@@ -11,9 +17,22 @@ const cursorKey = (projectId: string) => `coscience.events.${projectId}`;
  * snapshot once so any events missed while offline are reconciled without
  * polling every second.
  */
-export function useProjectEvents(projectId: string | null) {
+export function useProjectEvents(projectId: string | null, options: ProjectEventOptions = {}) {
   const queryClient = useQueryClient();
   const cursorRef = useRef<number>(0);
+  // Forward chat deltas/completions to the shared conversation state even when
+  // the caller (for example the project Agent drawer) does not pass a handler.
+  const chat = useOptionalChat();
+  const onChatEventRef = useRef(options.onChatEvent ?? chat?.applyEvent);
+  const fallbackChatRef = useRef(chat);
+
+  useEffect(() => {
+    fallbackChatRef.current = chat;
+  });
+
+  useEffect(() => {
+    onChatEventRef.current = options.onChatEvent;
+  }, [options.onChatEvent]);
 
   useEffect(() => {
     if (!projectId) return;
@@ -25,6 +44,9 @@ export function useProjectEvents(projectId: string | null) {
           if (event.id > cursorRef.current) {
             cursorRef.current = event.id;
             sessionStorage.setItem(cursorKey(projectId), String(event.id));
+          }
+          if (event.type.startsWith("message.") || event.type === "turn.cancelled") {
+            (onChatEventRef.current ?? fallbackChatRef.current?.applyEvent)?.(event);
           }
           if (event.type === "task.created" || event.type === "task.progress") {
             void queryClient.invalidateQueries({ queryKey: ["project", projectId] });
@@ -55,7 +77,11 @@ export function useProjectEvents(projectId: string | null) {
             void queryClient.invalidateQueries({ queryKey: ["matrix"] });
             void queryClient.invalidateQueries({ queryKey: ["project", projectId] });
           }
-          if (event.type === "message.completed") {
+          if (
+            event.type === "message.completed" ||
+            event.type === "message.failed" ||
+            event.type === "turn.cancelled"
+          ) {
             void queryClient.invalidateQueries({ queryKey: ["messages"] });
           }
         },

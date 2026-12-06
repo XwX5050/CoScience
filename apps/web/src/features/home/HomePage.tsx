@@ -8,6 +8,7 @@ import { Icon, type IconName } from "../../components/Icon";
 import { useChat } from "../chat/ChatContext";
 import { Thread } from "../chat/Thread";
 import { useThreadScrollAnchor } from "../chat/useThreadScrollAnchor";
+import { useProjectEvents } from "../workspace/useProjectEvents";
 import { ImportDialog } from "../projects/ImportDialog";
 import { useUiStore } from "../../stores/ui";
 import { detectWorkflowIntent } from "../../lib/intent";
@@ -39,6 +40,9 @@ export function HomePage() {
   const navigate = useNavigate();
   const chat = useChat();
   const threadAnchor = useThreadScrollAnchor<HTMLElement>(chat.messages);
+  // Project conversations get live deltas/completions; the global casual
+  // conversation has no project stream and keeps the existing polling path.
+  useProjectEvents(chat.projectId);
   const draft = useUiStore((state) => state.draft);
   const setDraft = useUiStore((state) => state.setDraft);
   const [importOpen, setImportOpen] = useState(false);
