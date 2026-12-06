@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { MemoryRouter } from "react-router-dom";
@@ -110,6 +110,24 @@ function HistoryProbe() {
           onLoadOlder: () => void chat.loadOlder(),
         }}
       />
+    </div>
+  );
+}
+
+function ProjectProbe() {
+  const chat = useChat();
+  return (
+    <div>
+      <div data-testid="conversation">{chat.conversationId}</div>
+      <button type="button" onClick={() => void chat.open("cnv_a")}>
+        打开慢会话 A
+      </button>
+      <button type="button" onClick={() => void chat.open("cnv_b")}>
+        打开快会话 B
+      </button>
+      <button type="button" onClick={() => void chat.ask("用 A 项目提问", { projectId: "prj_a" })}>
+        向项目 A 提问
+      </button>
     </div>
   );
 }
@@ -367,6 +385,65 @@ describe("HISTORY05 消息分页", () => {
       expect(sequences).toHaveLength(50);
     });
     expect(screen.getByTestId("applied").textContent).toBe("false");
+  });
+
+  it("慢 A detail 完成后不得覆盖快速打开的 B 项目绑定，向 A 提问会新建会话", async () => {
+    const aDetail = deferred<{ id: string; title: string; project_id: string }>();
+    let aDetailRequested = false;
+    let bDetailCalls = 0;
+    localStorage.setItem("coscience.conversationId", "cnv_b");
+    apiMock.get.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/conversations") {
+        return {
+          items: [
+            { id: "cnv_a", title: "会话 A", project_id: "prj_a", updated_at: null, has_messages: true },
+            { id: "cnv_b", title: "会话 B", project_id: "prj_b", updated_at: null, has_messages: true },
+          ],
+        };
+      }
+      if (path === "/api/v1/conversations/cnv_a") {
+        aDetailRequested = true;
+        return aDetail.promise;
+      }
+      if (path === "/api/v1/conversations/cnv_b") {
+        bDetailCalls += 1;
+        return { id: "cnv_b", title: "会话 B", project_id: "prj_b" };
+      }
+      if (path.includes("/turns?status=running")) return { items: [] };
+      if (path.includes("/messages")) return { items: [], has_more: false, next_before_seq: null };
+      throw new Error(`unexpected GET: ${path}`);
+    });
+    apiMock.post.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/conversations") return { id: "cnv_new_a", title: "新任务", project_id: "prj_a" };
+      if (path.endsWith("/turns")) return { turn_id: "trn_new", run_id: "run_new" };
+      throw new Error(`unexpected POST: ${path}`);
+    });
+
+    renderWithChat(<ProjectProbe />);
+    await waitFor(() => expect(screen.getByTestId("conversation").textContent).toBe("cnv_b"));
+
+    await userEvent.click(screen.getByRole("button", { name: "打开慢会话 A" }));
+    await waitFor(() => expect(aDetailRequested).toBe(true));
+
+    await userEvent.click(screen.getByRole("button", { name: "打开快会话 B" }));
+    await waitFor(() => expect(bDetailCalls).toBeGreaterThanOrEqual(1));
+    await waitFor(() => expect(screen.getByTestId("conversation").textContent).toBe("cnv_b"));
+
+    await act(async () => {
+      aDetail.resolve({ id: "cnv_a", title: "会话 A", project_id: "prj_a" });
+    });
+    await waitFor(() => expect(screen.getByTestId("conversation").textContent).toBe("cnv_b"));
+    expect(localStorage.getItem("coscience.conversationId")).toBe("cnv_b");
+
+    await userEvent.click(screen.getByRole("button", { name: "向项目 A 提问" }));
+    await waitFor(() => {
+      expect(apiMock.post.mock.calls.some(([path]) => path === "/api/v1/conversations")).toBe(true);
+    });
+    const created = apiMock.post.mock.calls.find(([path]) => path === "/api/v1/conversations");
+    expect(created?.[1]).toEqual({ global: true, project_id: "prj_a" });
+    const turnCall = apiMock.post.mock.calls.find(([path]) => String(path).endsWith("/turns"));
+    expect(turnCall?.[0]).toBe("/api/v1/conversations/cnv_new_a/turns");
+    expect(turnCall?.[1]).toEqual(expect.objectContaining({ project_id: "prj_a", question: "用 A 项目提问" }));
   });
 });
 

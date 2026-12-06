@@ -267,7 +267,9 @@ def build_conversation_context(
     The current turn is excluded by cutting at the running assistant message's
     seq, so neither the just-typed question nor the streaming placeholder is
     allowed to crowd out older history.  No model-generated rolling summary is
-    used; the budget is explicit and the oldest convention is always kept.
+    used; the first convention (and its complete answer when available) has a
+    reserved budget, then recent complete turns fill what remains.  The oldest
+    convention is always kept and never duplicated.
     """
     current = session.get(Message, current_message_id) if current_message_id else None
     if current is None and current_run_id:
@@ -309,11 +311,31 @@ def build_conversation_context(
     first_user = session.execute(first_stmt.order_by(Message.seq.asc()).limit(1)).scalars().first()
 
     recent_turns = _complete_turns(recent)[-HISTORY_RECENT_TURNS:]
+    first_turn_assistant = None
+    if first_user is not None:
+        first_turn_assistant = next(
+            (assistant for user, assistant in recent_turns if user.id == first_user.id),
+            None,
+        )
+
     first_block = ""
-    if first_user is not None and first_user.id not in {user.id for user, _ in recent_turns}:
+    skip_first_turn = False
+    if first_user is not None:
         first_text = _clip_history_text(_history_text(first_user), HISTORY_FIRST_USER_MAX_CHARS)
         if first_text:
-            first_block = f"首轮约定（最早的用户消息）：\n用户：{first_text}"
+            first_lines = ["首轮约定（最早的用户消息）：", f"用户：{first_text}"]
+            if first_turn_assistant is not None:
+                # The first turn is inside the candidate window: carry its
+                # answer here and exclude the turn from the recent fill below,
+                # so the user convention occupies a reserved budget and is
+                # never duplicated.
+                skip_first_turn = True
+                assistant_text = _clip_history_text(
+                    _history_text(first_turn_assistant), HISTORY_MESSAGE_MAX_CHARS
+                )
+                if assistant_text:
+                    first_lines.append(f"助手：{assistant_text}")
+            first_block = "\n".join(first_lines)
 
     remaining = HISTORY_TOTAL_MAX_CHARS - len(first_block)
     if first_block:
@@ -322,6 +344,8 @@ def build_conversation_context(
     remaining -= len(recent_header)
     recent_blocks: list[str] = []
     for user, assistant in reversed(recent_turns):
+        if skip_first_turn and first_user is not None and user.id == first_user.id:
+            continue
         user_text = _clip_history_text(_history_text(user), HISTORY_MESSAGE_MAX_CHARS)
         assistant_text = _clip_history_text(_history_text(assistant), HISTORY_MESSAGE_MAX_CHARS)
         if not user_text or not assistant_text:

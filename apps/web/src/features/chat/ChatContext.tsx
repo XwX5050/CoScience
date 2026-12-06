@@ -249,26 +249,34 @@ export function ChatProvider({ children }: { children: ReactNode }) {
       // A same-id reopen must still invalidate any in-flight older page and
       // force the newest window to be rendered again, so the generation is
       // bumped before anything can await.
-      beginOpen(targetConversationId);
+      const openGeneration = beginOpen(targetConversationId);
       activateConversation(targetConversationId);
       setActiveTurn(null);
       localStorage.setItem("coscience.conversationId", targetConversationId);
+      const isCurrentOpen = () =>
+        generationRef.current === openGeneration &&
+        conversationIdRef.current === targetConversationId;
       // resolve the conversation's project when possible; a missing detail
       // endpoint never blocks reopening (messages load through the query and
       // surface their own error state if the conversation is gone).
       try {
         const detail = await api.get<Conversation>(`/api/v1/conversations/${targetConversationId}`);
+        if (!isCurrentOpen()) return;
         setConversationProject(detail.project_id ?? null);
       } catch {
+        if (!isCurrentOpen()) return;
         try {
           const listed = await api.get<{ items: Conversation[] }>("/api/v1/conversations");
+          if (!isCurrentOpen()) return;
           const match = listed.items.find((item) => item.id === targetConversationId);
           if (match) setConversationProject(match.project_id ?? null);
         } catch {
           /* keep the current project binding */
         }
       }
+      if (!isCurrentOpen()) return;
       await queryClient.invalidateQueries({ queryKey: ["messages", targetConversationId] });
+      if (!isCurrentOpen()) return;
       setReady(true);
     },
     [activateConversation, beginOpen, queryClient],

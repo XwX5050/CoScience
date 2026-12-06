@@ -194,6 +194,77 @@ async def test_research_payload_keeps_first_convention_and_excludes_current_turn
     assert rewrite_payload["conversation_summary"] == summary
 
 
+def test_first_convention_survives_when_it_is_a_recent_candidate_and_budget_is_short(db: Database) -> None:
+    """The first user may be inside the recent candidate set but outside the
+    turns the budget can actually fit; the convention must still be present
+    exactly once."""
+    with db.session() as session:
+        _add_conversation(session)
+        for index in range(1, 13):
+            user_text = (
+                "第 1 轮用户 ALPHA-UNIQUE " + ("U" * 5000)
+                if index == 1
+                else f"第 {index} 轮用户 " + ("U" * 5000)
+            )
+            session.add(
+                Message(
+                    id=f"msg_budget_u{index:02d}",
+                    conversation_id=CONVERSATION_ID,
+                    seq=index * 2 - 1,
+                    role="user",
+                    status="complete",
+                    content_json={"text": user_text},
+                )
+            )
+            session.add(
+                Message(
+                    id=f"msg_budget_a{index:02d}",
+                    conversation_id=CONVERSATION_ID,
+                    seq=index * 2,
+                    role="assistant",
+                    status="complete",
+                    content_json={"text": f"第 {index} 轮回答 " + ("A" * 5000)},
+                    run_id=f"run_budget_{index}",
+                )
+            )
+        session.add(
+            Message(
+                id="msg_budget_current_user",
+                conversation_id=CONVERSATION_ID,
+                seq=25,
+                role="user",
+                status="complete",
+                content_json={"text": "当前问题"},
+            )
+        )
+        session.add(
+            Message(
+                id="msg_budget_current_assistant",
+                conversation_id=CONVERSATION_ID,
+                seq=26,
+                role="assistant",
+                status="streaming",
+                content_json={"text": "正在生成回答"},
+            )
+        )
+        session.flush()
+
+    with db.session() as session:
+        summary = chat_service.build_conversation_context(
+            session, CONVERSATION_ID, current_message_id="msg_budget_current_assistant"
+        )
+
+    assert "ALPHA-UNIQUE" in summary
+    assert summary.count("ALPHA-UNIQUE") == 1
+    assert summary.count("第 1 轮用户") == 1
+    assert summary.count("第 1 轮回答") == 1
+    assert "第 12 轮回答" in summary
+    assert "第 10 轮回答" not in summary
+    assert "当前问题" not in summary
+    assert "正在生成回答" not in summary
+    assert len(summary) <= chat_service.HISTORY_TOTAL_MAX_CHARS
+
+
 async def test_context_budget_truncates_long_messages_and_prefers_complete_turns(db: Database) -> None:
     with db.session() as session:
         project_id, document, evidence = _add_project_with_evidence(session)
