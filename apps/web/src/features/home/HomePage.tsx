@@ -7,6 +7,7 @@ import { Composer } from "../../components/Composer";
 import { Icon, type IconName } from "../../components/Icon";
 import { useChat } from "../chat/ChatContext";
 import { Thread } from "../chat/Thread";
+import { useThreadScrollAnchor } from "../chat/useThreadScrollAnchor";
 import { ImportDialog } from "../projects/ImportDialog";
 import { useUiStore } from "../../stores/ui";
 import { detectWorkflowIntent } from "../../lib/intent";
@@ -37,6 +38,7 @@ const QUICK_STARTERS: Array<{ icon: IconName; label: string; hint: string; promp
 export function HomePage() {
   const navigate = useNavigate();
   const chat = useChat();
+  const threadAnchor = useThreadScrollAnchor<HTMLElement>(chat.messages);
   const draft = useUiStore((state) => state.draft);
   const setDraft = useUiStore((state) => state.setDraft);
   const [importOpen, setImportOpen] = useState(false);
@@ -137,8 +139,25 @@ export function HomePage() {
       </header>
 
       {chatting ? (
-        <section className="home-thread aui-scroll-fade" aria-label="当前项目对话记录">
-          <Thread messages={chat.messages} onBranch={(messageId) => void chat.branch(messageId)} />
+        <section
+          className="home-thread aui-scroll-fade"
+          aria-label="当前项目对话记录"
+          ref={threadAnchor.scrollRef}
+        >
+          <Thread
+            messages={chat.messages}
+            onBranch={(messageId) => void chat.branch(messageId)}
+            pagination={{
+              hasMore: chat.hasMoreHistory,
+              loading: chat.loadingOlder,
+              onLoadOlder: () => {
+                threadAnchor.begin();
+                void chat.loadOlder().then((applied) => {
+                  if (!applied) threadAnchor.cancel();
+                });
+              },
+            }}
+          />
         </section>
       ) : null}
 

@@ -118,12 +118,15 @@ async def get_conversation(request: Request, conversation_id: str) -> dict[str, 
 
 @router.get("/conversations/{conversation_id}/messages")
 async def list_messages(
-    request: Request, conversation_id: str, limit: int = Query(default=100, ge=0, le=300)
+    request: Request,
+    conversation_id: str,
+    limit: int = Query(default=100, ge=0, le=300),
+    before_seq: int | None = Query(default=None, ge=1),
 ) -> dict[str, Any]:
     with db_for(request).session() as session:
         if session.get(Conversation, conversation_id) is None:
             raise CoScienceError("NOT_FOUND", scope={"conversation_id": conversation_id})
-        return {"items": chat_service.list_messages(session, conversation_id, limit)}
+        return chat_service.list_message_page(session, conversation_id, limit, before_seq)
 
 
 @router.get("/conversations/{conversation_id}/turns")

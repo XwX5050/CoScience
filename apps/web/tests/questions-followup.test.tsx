@@ -83,7 +83,7 @@ describe("用户疑问的原会话续接", () => {
     renderQuestions();
     await userEvent.click(await screen.findByRole("button", { name: "继续追问" }));
     await waitFor(() => expect(localStorage.getItem("coscience.conversationId")).toBe("cnv_original"));
-    expect(apiMock.get).toHaveBeenCalledWith("/api/v1/conversations/cnv_original/messages?limit=200");
+    expect(apiMock.get).toHaveBeenCalledWith("/api/v1/conversations/cnv_original/messages?limit=50");
     expect(apiMock.post).not.toHaveBeenCalled();
   });
 
