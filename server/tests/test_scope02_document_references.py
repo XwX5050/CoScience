@@ -247,6 +247,30 @@ def test_exclusion_composes_with_a_range(session: Session) -> None:
     assert _paper_nos(documents) == ["P1", "P3", "P4"]
 
 
+def test_exclusion_without_comma_resumes_inclusive_parsing_after_wai(session: Session) -> None:
+    _seed_papers(session)
+
+    pair = resolve_document_scope(session, PROJECT, "除了 P2 外比较 P1 和 P3", None)
+    assert _paper_nos(pair) == ["P1", "P3"]
+
+    ranged = resolve_document_scope(session, PROJECT, "除 P2 外比较 P1 到 P4", None)
+    assert _paper_nos(ranged) == ["P1", "P3", "P4"]
+
+
+def test_lowercase_scientific_identifiers_keep_the_project_scope(session: Session) -> None:
+    _seed_papers(session)
+
+    question = resolve_document_scope(session, PROJECT, "p53 和 p21 的表达有何差异？", None)
+    assert _paper_nos(question) == list(ALL_PAPERS)
+
+    # A generic comparison is not enough to read lowercase identifiers as papers.
+    compared = resolve_document_scope(session, PROJECT, "比较 p53 和 p21 的表达", None)
+    assert _paper_nos(compared) == list(ALL_PAPERS)
+
+    # An explicit paper-selection verb still accepts the lowercase label.
+    assert resolve_document_scope(session, PROJECT, "只讲 p53", None) == []
+
+
 def test_exclusion_respects_an_explicit_document_scope(session: Session) -> None:
     documents = _seed_papers(session)
     scope = {"document_ids": [documents["P1"], documents["P2"], documents["P3"]]}
@@ -314,6 +338,8 @@ def test_existing_reference_behaviours_remain_locked(session: Session) -> None:
         ("比较 P2 到 P4", ["P2", "P3", "P4"]),
         ("只讲第二篇", ["P2"]),
         ("比较 P1 和 P100", ["P1"]),
+        ("除了 P2 外比较 P1 和 P3", ["P1", "P3"]),
+        ("比较 p53 和 p21 的表达", ["P1", "P2", "P3", "P4", "P5"]),
     ],
 )
 async def test_model_request_contains_only_the_resolved_papers(

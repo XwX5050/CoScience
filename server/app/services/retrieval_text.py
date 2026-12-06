@@ -25,15 +25,31 @@ _ORDINAL_RANGE = re.compile(rf"第\s*(?P<start>{_ORDINAL})\s*篇?{_TO}第?\s*(?P
 _ORDINAL_REF = re.compile(rf"第\s*(?P<ordinal>{_ORDINAL})\s*篇")
 _FIRST_N = re.compile(rf"(?<!目)(?<!当)前\s*(?P<count>{_ORDINAL})\s*篇")
 _LABEL_RANGE = re.compile(
-    rf"(?<![A-Za-z0-9_])[Pp](?P<first>[0-9]{{1,3}}){_TO}[Pp]?(?P<last>[0-9]{{1,3}})(?![0-9A-Za-z_])"
+    rf"(?<![A-Za-z0-9_])(?P<first_prefix>[Pp])(?P<first>[0-9]{{1,3}}){_TO}"
+    rf"(?:(?P<last_prefix>[Pp]))?(?P<last>[0-9]{{1,3}})(?![0-9A-Za-z_])"
 )
-_LABEL_REF = re.compile(r"(?<![A-Za-z0-9_])[Pp][0-9]{1,2}(?![0-9A-Za-z_])")
-_LOOSE_LABEL_REF = re.compile(r"(?<![A-Za-z0-9_])[Pp](?P<number>[0-9]{1,3})(?![0-9A-Za-z_])")
+_UPPER_LOOSE_LABEL_REF = re.compile(r"(?<![A-Za-z0-9_])P(?P<number>[0-9]{1,3})(?![0-9A-Za-z_])")
+_LOWER_LABEL_REF = re.compile(r"(?<![A-Za-z0-9_])p[0-9]{1,2}(?![0-9A-Za-z_])")
+_LOWER_LOOSE_LABEL_REF = re.compile(r"(?<![A-Za-z0-9_])p(?P<number>[0-9]{1,3})(?![0-9A-Za-z_])")
+_ANY_LABEL_REF = re.compile(r"(?<![A-Za-z0-9_])[Pp][0-9]{1,3}(?![0-9A-Za-z_])")
+_INCLUSION_START = (
+    r"(?:比较|对比|对照|逐篇|概括|总结|其余|其他|剩下|剩余"
+    r"|只(?:讲|谈|看|说|聊|讨论|比较|对比|分析|概括|总结|列出|介绍)"
+    r"|仅(?:讲|谈|看|说|比较|对比|分析|列出|介绍))"
+)
 _EXCLUSION = re.compile(
     r"(?:除了|除去|不包括|不包含|排除|剔除|去掉|不要|除(?=[^，,。；;\n]{0,20}?外))"
-    r"\s*(?P<body>[^，,。；;\n]*)"
+    rf"\s*(?P<body>[^，,。；;\n]*?(?:外|(?=[，,。；;\n]|$)|(?={_INCLUSION_START})))"
 )
-_SCOPE_CUE = re.compile(
+# Lowercase labels p2/p53 are ordinary identifiers unless an explicit limiter
+# or another unambiguous paper construct anchors them.
+_EXPLICIT_SELECTION_CUE = re.compile(
+    r"只(?:讲|谈|看|说|聊|讨论|比较|对比|分析|概括|总结|列出|介绍)"
+    r"|仅(?:讲|谈|看|说|比较|对比|分析|列出|介绍)"
+    r"|除了|除去|不包括|不包含|排除|剔除|去掉|不要"
+)
+# Uppercase P100/P123 are paper-shaped and may use broader selection wording.
+_UPPER_LOOSE_CUE = re.compile(
     r"只(?:讲|谈|看|说|聊|讨论|比较|对比|要|用|分析|概括|总结|列出|介绍)"
     r"|仅(?:讲|谈|看|说|比较|对比|要|用|列出|介绍)"
     r"|比较|对比|对照|除了|除去|不包括|不包含|排除|剔除|去掉|不要"
@@ -89,17 +105,29 @@ def _add_range(numbers: set[int], first: int, last: int) -> None:
     numbers.update(range(low, high + 1))
 
 
-def _numbers_in_text(text: str, *, loose_labels: bool, include_first_n: bool = False) -> set[int]:
+def _numbers_in_text(
+    text: str,
+    *,
+    uppercase_loose_labels: bool,
+    lowercase_labels: bool,
+    lowercase_loose_labels: bool = False,
+    include_first_n: bool = False,
+) -> set[int]:
     numbers: set[int] = set()
     for match in _LABEL_RANGE.finditer(text):
-        _add_range(numbers, int(match["first"]), int(match["last"]))
+        if match["first_prefix"] == "P" or match["last_prefix"] == "P" or lowercase_labels:
+            _add_range(numbers, int(match["first"]), int(match["last"]))
     for match in _ORDINAL_RANGE.finditer(text):
         _add_range(numbers, _ordinal_number(match["start"]), _ordinal_number(match["end"]))
     for match in _ORDINAL_REF.finditer(text):
         numbers.add(_ordinal_number(match["ordinal"]))
-    label_ref = _LOOSE_LABEL_REF if loose_labels else _LABEL_REF
-    for match in label_ref.finditer(text):
+    upper_ref = _UPPER_LOOSE_LABEL_REF if uppercase_loose_labels else PAPER_REF
+    for match in upper_ref.finditer(text):
         numbers.add(int(match[0][1:]))
+    if lowercase_labels:
+        lower_ref = _LOWER_LOOSE_LABEL_REF if lowercase_loose_labels else _LOWER_LABEL_REF
+        for match in lower_ref.finditer(text):
+            numbers.add(int(match[0][1:]))
     if include_first_n:
         for match in _FIRST_N.finditer(text):
             count = _ordinal_number(match["count"])
@@ -109,23 +137,31 @@ def _numbers_in_text(text: str, *, loose_labels: bool, include_first_n: bool = F
 
 
 def _is_bare_label(text: str) -> bool:
-    remainder = _LOOSE_LABEL_REF.sub("", text)
+    remainder = _ANY_LABEL_REF.sub("", text)
     return not re.sub(r"[\s，,。.？?！!；;：:、~～\-–—]+", "", remainder)
 
 
 def paper_scope_in_question(question: str) -> PaperSelection:
     """Parse exclusion, first-N, range, ordinal and explicit-P paper scopes.
 
-    ``P123`` stays a long identifier because it only becomes a paper label
-    when the question is a bare label or uses selection wording; ``P100`` in
-    ``只讲 P100`` is therefore explicit and resolves to an empty scope when
-    that paper does not exist.
+    Lowercase ``p53``/``p21`` are scientific identifiers unless an explicit
+    selection verb or another paper construct anchors them. ``P123`` stays a
+    long identifier; ``P100`` in ``只讲 P100`` is explicit and resolves to an
+    empty scope when that paper does not exist.
     """
     text = (question or "").translate(_FULLWIDTH_LABELS)
     excluded: set[int] = set()
     masked = text
     for match in reversed(list(_EXCLUSION.finditer(text))):
-        excluded.update(_numbers_in_text(match["body"], loose_labels=True, include_first_n=True))
+        excluded.update(
+            _numbers_in_text(
+                match["body"],
+                uppercase_loose_labels=True,
+                lowercase_labels=True,
+                lowercase_loose_labels=True,
+                include_first_n=True,
+            )
+        )
         masked = masked[: match.start()] + " " * (match.end() - match.start()) + masked[match.end():]
     first: int | None = None
     for match in _FIRST_N.finditer(masked):
@@ -138,8 +174,18 @@ def paper_scope_in_question(question: str) -> PaperSelection:
         or _ORDINAL_REF.search(masked)
         or first is not None
     )
-    loose_labels = has_construct or bool(_SCOPE_CUE.search(masked)) or _is_bare_label(masked)
-    numbers = _numbers_in_text(masked, loose_labels=loose_labels)
+    bare = _is_bare_label(masked)
+    uppercase_label_present = bool(PAPER_REF.search(masked))
+    ordinal_present = bool(_ORDINAL_RANGE.search(masked) or _ORDINAL_REF.search(masked) or first is not None)
+    explicit_selection = bool(_EXPLICIT_SELECTION_CUE.search(masked))
+    uppercase_loose_labels = has_construct or bool(_UPPER_LOOSE_CUE.search(masked)) or bare
+    lowercase_labels = explicit_selection or uppercase_label_present or ordinal_present
+    numbers = _numbers_in_text(
+        masked,
+        uppercase_loose_labels=uppercase_loose_labels,
+        lowercase_labels=lowercase_labels,
+        lowercase_loose_labels=explicit_selection,
+    )
     return PaperSelection(numbers, excluded, first, bool(numbers or excluded or first is not None))
 
 
