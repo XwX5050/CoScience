@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api } from "../../api/client";
 import { apiUrl, authHeaders } from "../../api/runtime";
 import { Dialog } from "../../components/Dialog";
+import { Icon } from "../../components/Icon";
 
 type ExportKind = "markdown" | "csv" | "json";
 type ExportPhase = "idle" | "preflight" | "download";
@@ -117,11 +118,7 @@ async function blobSha256(blob: Blob): Promise<string> {
   return Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, "0")).join("");
 }
 
-/** Project export dialog: pre-flight issues + real download. Reads only existing
- *  local artifacts; never generates missing reports/materials, never puts the
- *  token into a URL. A rejected download is retried against the same export so
- *  a transient failure never creates a second export.
- */
+/** Project export dialog: pre-flight issues + real download. */
 export function ExportDialog({ projectId, open, onClose }: { projectId: string; open: boolean; onClose: () => void }) {
   const [kind, setKind] = useState<ExportKind>("json");
   const [allowUnverified, setAllowUnverified] = useState(false);
@@ -146,7 +143,6 @@ export function ExportDialog({ projectId, open, onClose }: { projectId: string; 
   async function download(result: ExportResponse) {
     setPhase("download");
     try {
-      // local fetch + auth header (the token never lands in a URL/query)
       const response = await fetch(apiUrl(`/api/v1/exports/${result.export_id}/download`), {
         headers: { Accept: "*/*", ...authHeaders() },
       });
@@ -168,7 +164,6 @@ export function ExportDialog({ projectId, open, onClose }: { projectId: string; 
       setWarnings(result.checks.warnings?.length ? result.checks.warnings : result.checks.omissions ?? []);
       setLastExport(result);
     } catch (error) {
-      // The export already exists: keep the id and offer a download-only retry.
       setWarnings([]);
       setLastExport(result);
       setDownloadError(error instanceof Error ? error.message : "下载失败");
@@ -191,8 +186,6 @@ export function ExportDialog({ projectId, open, onClose }: { projectId: string; 
       setIssues(result.checks.ok ? [] : result.checks.issues);
       await download(result);
     } catch (error) {
-      // Only a rejected pre-flight may be overridden; other failures are not
-      // evidence issues and must not offer allow_unverified.
       const detail = (error as { detail?: { issues?: ExportIssue[] } }).detail;
       if (Array.isArray(detail?.issues)) {
         setIssues(detail.issues);
@@ -242,12 +235,12 @@ export function ExportDialog({ projectId, open, onClose }: { projectId: string; 
 
   return (
     <Dialog open={open} title="导出研究结果" onClose={onClose}>
-      <div className="stack" style={{ gap: 8 }}>
-        <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+      <div className="stack" style={{ gap: 14 }}>
+        <div className="export-format-grid">
           {(["markdown", "csv", "json"] as ExportKind[]).map((option) => (
-            <label key={option} className="row" style={{ gap: 4 }}>
+            <label key={option} className={`export-format-card${kind === option ? " active" : ""}`}>
               <input type="radio" name="export-kind" value={option} checked={kind === option} onChange={() => setKind(option)} />
-              {option === "markdown" ? "Markdown" : option.toUpperCase()}
+              <span>{option === "markdown" ? "Markdown" : option.toUpperCase()}</span>
             </label>
           ))}
         </div>
@@ -290,7 +283,7 @@ export function ExportDialog({ projectId, open, onClose }: { projectId: string; 
             </ul>
           </div>
         ) : null}
-        <div className="row" style={{ gap: 8 }}>
+        <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
           <button
             type="button"
             className="btn btn-primary btn-sm"
@@ -298,10 +291,11 @@ export function ExportDialog({ projectId, open, onClose }: { projectId: string; 
             onClick={() => (canRetryDownload ? retryDownload() : runExport())}
             disabled={busy}
           >
-            {primaryLabel}
+            <Icon name="download" size={14} />
+            <span>{primaryLabel}</span>
           </button>
           {showAllowUnverified ? (
-            <label className="row tiny" style={{ gap: 4 }}>
+            <label className="row tiny" style={{ gap: 6 }}>
               <input type="checkbox" checked={allowUnverified} onChange={(event) => setAllowUnverified(event.target.checked)} />
               明确允许导出未核验内容
             </label>

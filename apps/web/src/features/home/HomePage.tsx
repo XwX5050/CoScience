@@ -1,9 +1,10 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { api } from "../../api/client";
 import type { Bootstrap } from "../../api/types";
 import { Composer } from "../../components/Composer";
+import { Icon, type IconName } from "../../components/Icon";
 import { useChat } from "../chat/ChatContext";
 import { Thread } from "../chat/Thread";
 import { ImportDialog } from "../projects/ImportDialog";
@@ -11,6 +12,27 @@ import { useUiStore } from "../../stores/ui";
 import { detectWorkflowIntent } from "../../lib/intent";
 import { useHealthStore } from "../../stores/health";
 import { ModelSelector } from "../models/ModelSelector";
+
+const QUICK_STARTERS: Array<{ icon: IconName; label: string; hint: string; prompt: string }> = [
+  {
+    icon: "book",
+    label: "精读并总结文献包",
+    hint: "提取每篇研究问题、方法与主要发现",
+    prompt: "请精读当前文献包，给出每篇的核心研究问题、方法与主要发现。",
+  },
+  {
+    icon: "compare",
+    label: "比较跨论文关键差异",
+    hint: "对照研究设计与结论分歧并附页码",
+    prompt: "对比当前文献包中各篇论文在研究方法与样本设计上的核心差异，并标注原文页码。",
+  },
+  {
+    icon: "target",
+    label: "定位关键数据与样本量",
+    hint: "汇总样本规模、研究对象与效应量",
+    prompt: "汇总当前项目中各篇论文的样本量、研究对象与关键效应量。",
+  },
+];
 
 export function HomePage() {
   const navigate = useNavigate();
@@ -21,15 +43,37 @@ export function HomePage() {
   const [toolsOpen, setToolsOpen] = useState(false);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [activePrompt, setActivePrompt] = useState("");
+  const toolsRef = useRef<HTMLSpanElement>(null);
+
   const bootstrap = useQuery({ queryKey: ["bootstrap"], queryFn: () => api.get<Bootstrap>("/api/v1/bootstrap") });
   const projects = useQuery({ queryKey: ["projects"], queryFn: () => api.get<{ items: Bootstrap["recent_project"][] }>("/api/v1/projects") });
-  const project = useMemo(() => {
-    const items = (projects.data?.items ?? []).filter(Boolean) as NonNullable<Bootstrap["recent_project"]>[];
-    return items.find((item) => item.id === selectedProjectId) ?? bootstrap.data?.recent_project ?? items[0] ?? null;
-  }, [projects.data, selectedProjectId, bootstrap.data]);
+  const projectList = useMemo(
+    () => (projects.data?.items ?? []).filter(Boolean) as NonNullable<Bootstrap["recent_project"]>[],
+    [projects.data],
+  );
+  const project = useMemo(
+    () => projectList.find((item) => item.id === selectedProjectId) ?? bootstrap.data?.recent_project ?? projectList[0] ?? null,
+    [projectList, selectedProjectId, bootstrap.data],
+  );
   const pushToast = useUiStore((state) => state.pushToast);
   const degraded = useHealthStore((state) => state.degraded);
   const chatting = chat.messages.length > 0;
+
+  useEffect(() => {
+    if (!toolsOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (toolsRef.current && !toolsRef.current.contains(event.target as Node)) setToolsOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setToolsOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [toolsOpen]);
 
   const send = async (value: string) => {
     try {
@@ -86,68 +130,167 @@ export function HomePage() {
   };
 
   return (
-    <main className={`home-stage${chatting ? " is-chatting" : ""}`} id="main">
+    <div className={`home-stage${chatting ? " is-chatting" : ""}`}>
       <header className="home-hello">
-        <div className="eyebrow">你的本地文献研究 Agent</div>
         <h1>今天想读懂什么？</h1>
-        <p>在当前项目空间中精读文献、比较观点，或从论文原文中找到答案。</p>
+        <p>本地文献研究工作台 · 所有提问与引用均锚定项目原文与页码。</p>
       </header>
 
       {chatting ? (
-        <section className="home-thread" aria-label="当前项目对话记录">
+        <section className="home-thread aui-scroll-fade" aria-label="当前项目对话记录">
           <Thread messages={chat.messages} onBranch={(messageId) => void chat.branch(messageId)} />
         </section>
       ) : null}
 
       <div className="conversation-controls">
-        <select
-          className="workspace-switcher"
-          aria-label="切换项目空间"
-          value={project?.id ?? ""}
-          onChange={(event) => setSelectedProjectId(event.target.value)}
-        >
-          {((projects.data?.items ?? []).filter(Boolean) as NonNullable<Bootstrap["recent_project"]>[]).map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-        </select>
+        {chat.error ? (
+          <div className="error-block" role="alert" style={{ marginBottom: 10 }}>
+            <Icon name="alert" size={14} />
+            <span>{chat.error}</span>
+          </div>
+        ) : null}
 
-        {activePrompt ? <div className="prompt-chip-row"><button type="button" className="prompt-chip" onClick={() => setActivePrompt("")} aria-label="移除提炼研究材料指令">提炼研究材料<span aria-hidden="true"> ×</span></button></div> : null}
-        {chat.error ? <div className="error-block" role="alert">{chat.error}</div> : null}
+        <div className="composer-dock">
+          <div className="composer-context-strip">
+            <div className="composer-strip-actions">
+              <div className="workspace-pill">
+                <Icon name="folder" size={13} />
+                <select
+                  className="workspace-switcher"
+                  aria-label="切换项目空间"
+                  value={project?.id ?? ""}
+                  onChange={(event) => setSelectedProjectId(event.target.value)}
+                >
+                  {projectList.length === 0 ? <option value="">暂未创建项目</option> : null}
+                  {projectList.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.name}
+                    </option>
+                  ))}
+                </select>
+                <Icon name="chevrons-up-down" size={11} />
+              </div>
+              <button
+                type="button"
+                className="strip-ghost-btn"
+                onClick={() => setImportOpen(true)}
+                disabled={degraded}
+              >
+                <Icon name="upload" size={12} />
+                <span>导入 PDF</span>
+              </button>
+            </div>
+            {project ? (
+              <button
+                type="button"
+                className="strip-ghost-btn"
+                onClick={() => navigate(`/p/${project.id}/overview`)}
+              >
+                <span>进入工作区</span>
+                <Icon name="arrow-right" size={12} />
+              </button>
+            ) : null}
+          </div>
 
-        <Composer
-          value={draft}
-          onChange={setDraft}
-          onSend={send}
-          onStop={chat.stop}
-          running={chat.running}
-          disabled={degraded || !chat.ready}
-          allowEmpty={Boolean(activePrompt)}
-          autoFocus
-          sendIconOnly
-          hint="Enter 发送 · Shift+Enter 换行"
-          placeholder="在当前项目中提问，或描述要完成的文献任务…"
-          leadingTools={
-            <span className="composer-tool-wrap">
-              <button type="button" className="tool-button" aria-label="更多功能" aria-expanded={toolsOpen} onClick={() => setToolsOpen((value) => !value)}>＋</button>
-              {toolsOpen ? (
-                <span className="composer-tool-menu" role="menu">
-                  <button type="button" role="menuitem" onClick={() => {
-                    const current = project;
-                    setActivePrompt(`请根据当前项目“${current?.name ?? "当前研究"}”和我的研究方向“${current?.research_direction ?? "待明确"}”，结合我的研究问题“${current?.research_question ?? "待明确"}”，提炼我当前研究能直接使用的内容。请按核心观点、可用证据和适用边界组织，并标注论文与页码。`);
-                    setToolsOpen(false);
-                  }}>提炼研究材料</button>
-                  <button type="button" role="menuitem" onClick={() => { setToolsOpen(false); setImportOpen(true); }}>上传 PDF</button>
-                </span>
-              ) : null}
-            </span>
-          }
-          modelSelector={<ModelSelector />}
-        />
+          <Composer
+            value={draft}
+            onChange={setDraft}
+            onSend={send}
+            onStop={chat.stop}
+            running={chat.running}
+            disabled={degraded || !chat.ready}
+            allowEmpty={Boolean(activePrompt)}
+            autoFocus
+            sendIconOnly
+            hint="Enter 发送 · Shift+Enter 换行"
+            placeholder="在当前项目中提问，或描述要完成的文献任务…"
+            topSlot={
+              activePrompt ? (
+                <button
+                  type="button"
+                  className="prompt-chip"
+                  onClick={() => setActivePrompt("")}
+                  aria-label="移除提炼研究材料指令"
+                >
+                  <Icon name="sparkles" size={12} />
+                  <span>提炼研究材料</span>
+                  <Icon name="x" size={12} />
+                </button>
+              ) : undefined
+            }
+            leadingTools={
+              <span className="composer-tool-wrap" ref={toolsRef}>
+                <button
+                  type="button"
+                  className="tool-button"
+                  aria-label="更多功能"
+                  aria-expanded={toolsOpen}
+                  onClick={() => setToolsOpen((value) => !value)}
+                >
+                  <Icon name="plus" size={15} />
+                </button>
+                {toolsOpen ? (
+                  <span className="composer-tool-menu" role="menu">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        const current = project;
+                        setActivePrompt(
+                          `请根据当前项目“${current?.name ?? "当前研究"}”和我的研究方向“${current?.research_direction ?? "待明确"}”，结合我的研究问题“${current?.research_question ?? "待明确"}”，提炼我当前研究能直接使用的内容。请按核心观点、可用证据和适用边界组织，并标注论文与页码。`,
+                        );
+                        setToolsOpen(false);
+                      }}
+                    >
+                      <Icon name="sparkles" size={14} />
+                      <span>提炼研究材料</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setToolsOpen(false);
+                        setImportOpen(true);
+                      }}
+                    >
+                      <Icon name="upload" size={14} />
+                      <span>上传 PDF</span>
+                    </button>
+                  </span>
+                ) : null}
+              </span>
+            }
+            modelSelector={<ModelSelector />}
+          />
+        </div>
       </div>
+
+      {!chatting ? (
+        <div className="home-starters" aria-label="快捷研究建议">
+          {QUICK_STARTERS.map((item) => (
+            <button
+              key={item.label}
+              type="button"
+              className="home-starter"
+              onClick={() => {
+                setDraft(item.prompt);
+                document.getElementById("composer-input")?.focus();
+              }}
+            >
+              <Icon name={item.icon} size={14} />
+              <span className="home-starter-title">{item.label}</span>
+              <span className="home-starter-hint">{item.hint}</span>
+              <Icon name="arrow-right" size={13} className="home-starter-arrow" />
+            </button>
+          ))}
+        </div>
+      ) : null}
 
       <ImportDialog
         open={importOpen}
         onClose={() => setImportOpen(false)}
         project={project}
-        projects={(projects.data?.items ?? []).filter(Boolean) as NonNullable<Bootstrap["recent_project"]>[]}
+        projects={projectList}
         onImported={(projectId) => {
           setImportOpen(false);
           setSelectedProjectId(projectId);
@@ -155,6 +298,6 @@ export function HomePage() {
           navigate(`/p/${projectId}/overview`);
         }}
       />
-    </main>
+    </div>
   );
 }

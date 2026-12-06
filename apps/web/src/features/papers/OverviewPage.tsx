@@ -1,11 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, ApiError } from "../../api/client";
 import type { DocumentDetail } from "../../api/types";
 import { Dialog } from "../../components/Dialog";
-import { ImportDialog } from "../projects/ImportDialog";
 import { EvidenceChip } from "../../components/EvidenceChip";
+import { Icon } from "../../components/Icon";
+import { ImportDialog } from "../projects/ImportDialog";
 import { useUiStore } from "../../stores/ui";
 import { useHealthStore } from "../../stores/health";
 import { useWorkspace } from "../workspace/WorkspaceLayout";
@@ -37,6 +38,25 @@ interface ReportPayload {
   content: { sections: Array<{ key: string; title: string; origin: string; paragraphs: Array<{ text: string; evidence_ids: string[] }> }> };
 }
 
+interface ReportRequest {
+  documentId: string;
+  focus: string;
+}
+
+interface ReportState {
+  request: ReportRequest;
+  payload: ReportPayload;
+}
+
+interface ReportFailure {
+  request: ReportRequest;
+  message: string;
+}
+
+function sameRequest(left: ReportRequest, right: ReportRequest): boolean {
+  return left.documentId === right.documentId && left.focus === right.focus;
+}
+
 export function OverviewPage() {
   const { project, refetch } = useWorkspace();
   const [params] = useSearchParams();
@@ -47,10 +67,16 @@ export function OverviewPage() {
   const selectedId = params.get("doc") ?? documents[0]?.id ?? null;
   const [importOpen, setImportOpen] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
-  const [report, setReport] = useState<ReportPayload | null>(null);
-  const [reportError, setReportError] = useState<string | null>(null);
+  const [report, setReport] = useState<ReportState | null>(null);
+  const [reportErrors, setReportErrors] = useState<ReportFailure[]>([]);
+  const [pendingReports, setPendingReports] = useState<ReportRequest[]>([]);
   const focusStorageKey = selectedId ? `coscience.reportFocus.${selectedId}` : null;
   const [focus, setFocus] = useState(() => (focusStorageKey ? (localStorage.getItem(focusStorageKey) ?? "") : ""));
+  const selectionRef = useRef<{ documentId: string | null; focus: string }>({ documentId: selectedId, focus });
+
+  useLayoutEffect(() => {
+    selectionRef.current = { documentId: selectedId, focus };
+  }, [selectedId, focus]);
 
   const detail = useQuery({
     queryKey: ["document", selectedId],
@@ -94,48 +120,67 @@ export function OverviewPage() {
   });
 
   const generateReport = useMutation({
-    mutationFn: async () => {
-      if (!selectedId) throw new Error("未选择文献");
-      if (report && (report.focus ?? "") === focus) return report;
+    mutationFn: async (request: ReportRequest) => {
       try {
-        return await api.get<ReportPayload>(`/api/v1/documents/${selectedId}/reports/current?focus=${encodeURIComponent(focus)}`);
+        return await api.get<ReportPayload>(
+          `/api/v1/documents/${request.documentId}/reports/current?focus=${encodeURIComponent(request.focus)}`,
+        );
       } catch (error) {
         const status = error instanceof ApiError ? error.status : (error as { status?: number }).status;
         if (status !== 404) throw error;
       }
-      return api.post<ReportPayload>(`/api/v1/documents/${selectedId}/reports`, { focus });
+      return api.post<ReportPayload>(`/api/v1/documents/${request.documentId}/reports`, { focus: request.focus });
     },
-    onSuccess: (data) => {
-      setReportOpen(true);
-      setReport(data);
-      setReportError(null);
+    onMutate: (request) => {
+      setPendingReports((current) => [...current.filter((item) => !sameRequest(item, request)), request]);
+      setReportErrors((current) => current.filter((item) => !sameRequest(item.request, request)));
+    },
+    onSuccess: (data, request) => {
+      queryClient.setQueryData(["report-current", request.documentId, request.focus], data);
+      setPendingReports((current) => current.filter((item) => !sameRequest(item, request)));
+      setReportErrors((current) => current.filter((item) => !sameRequest(item.request, request)));
       if (!data.reused) void refetch();
+      const current = selectionRef.current;
+      if (current.documentId === request.documentId && current.focus === request.focus) {
+        setReport({ request, payload: data });
+        setReportOpen(true);
+      }
     },
-    onError: (error) => setReportError(error instanceof Error ? error.message : "报告生成失败"),
+    onError: (error, request) => {
+      setPendingReports((current) => current.filter((item) => !sameRequest(item, request)));
+      setReportErrors((current) => [
+        ...current.filter((item) => !sameRequest(item.request, request)),
+        { request, message: error instanceof Error ? error.message : "报告生成失败" },
+      ]);
+    },
   });
 
-  // reports are ONLY generated by an explicit user action; opening the dialog
-  // first restores a locally cached report for this focus (GET, no POST).
+  const isGeneratingCurrent = pendingReports.some(
+    (item) => item.documentId === selectedId && item.focus === focus,
+  );
+  const reportMatchesCurrent =
+    report !== null && report.request.documentId === selectedId && report.request.focus === focus;
+
   const restoreReport = useQuery({
     queryKey: ["report-current", selectedId, focus],
     queryFn: () => api.get<ReportPayload>(`/api/v1/documents/${selectedId}/reports/current?focus=${encodeURIComponent(focus)}`),
-    enabled: Boolean(selectedId) && reportOpen && !report && !generateReport.isPending,
+    enabled: Boolean(selectedId) && reportOpen && !reportMatchesCurrent && !isGeneratingCurrent,
     retry: false,
   });
-  useEffect(() => {
-    if (restoreReport.data && !report) setReport(restoreReport.data);
-  }, [restoreReport.data, report]);
+  const displayedReport = reportMatchesCurrent ? report.payload : (restoreReport.data ?? null);
+  const currentReportError =
+    reportErrors.find((item) => item.request.documentId === selectedId && item.request.focus === focus)?.message ?? null;
 
   useEffect(() => {
     setReport(null);
-    setReportError(null);
+    setReportOpen(false);
     setFocus(focusStorageKey ? (localStorage.getItem(focusStorageKey) ?? "") : "");
   }, [focusStorageKey]);
 
   const analysedCount = useMemo(() => documents.filter((document) => document.has_card).length, [documents]);
-  const reportFocusChanged = (report?.focus ?? "") !== focus;
+  const selectedDocument = documents.find((document) => document.id === selectedId);
+  const selectedPaperNo = selectedDocument?.paper_no ?? "该篇";
 
-  // duplicate / version management
   const [mergeOpen, setMergeOpen] = useState(false);
   const [mergeGroups, setMergeGroups] = useState<Array<{ key: string; reason: string; documents: Array<{ id: string; paper_no: string; title: string; year: number | null }> }>>([]);
   const [mergeMasterId, setMergeMasterId] = useState<string | null>(null);
@@ -195,9 +240,10 @@ export function OverviewPage() {
   if (!documents.length) {
     return (
       <div className="empty-state stack" style={{ alignItems: "center" }}>
-        <p>这个项目还没有文献。请先添加 PDF（可一次选择多篇）。</p>
+        <p style={{ margin: 0 }}>这个项目还没有文献。请先添加 PDF（可一次选择多篇）。</p>
         <button type="button" className="btn btn-primary" onClick={() => setImportOpen(true)}>
-          添加 PDF
+          <Icon name="upload" size={14} />
+          <span>添加 PDF</span>
         </button>
         <ImportDialog
           open={importOpen}
@@ -215,7 +261,7 @@ export function OverviewPage() {
   }
 
   return (
-    <div className="stack" style={{ gap: 20 }}>
+    <div className="stack" style={{ gap: 18 }}>
       {analysedCount < documents.length ? (
         <div className="card-quiet row-between">
           <span className="small">
@@ -223,36 +269,44 @@ export function OverviewPage() {
             失败项会显式标注，部分结果不计为完整验收。
           </span>
           <button type="button" className="btn btn-primary btn-sm" onClick={() => analyze.mutate()} disabled={degraded || analyze.isPending}>
-            {analyze.isPending ? "启动中…" : analysedCount ? "继续未完成部分" : "开始六篇精读"}
+            <Icon name="sparkles" size={13} />
+            <span>{analyze.isPending ? "启动中…" : analysedCount ? "继续未完成部分" : "开始六篇精读"}</span>
           </button>
         </div>
       ) : null}
 
       <nav className="paper-tabs" aria-label="选择文章">
         {documents.map((document) => (
-          <Link key={document.id} className={`paper-tab${selectedId === document.id ? " active" : ""}`} to={`/p/${project.id}/overview?doc=${document.id}`} aria-current={selectedId === document.id ? "page" : undefined} title={document.title}>
-            {document.paper_no} · {document.title}
+          <Link
+            key={document.id}
+            className={`paper-tab${selectedId === document.id ? " active" : ""}`}
+            to={`/p/${project.id}/overview?doc=${document.id}`}
+            aria-current={selectedId === document.id ? "page" : undefined}
+            title={document.title}
+          >
+            <span className="paper-no">{document.paper_no}</span>
+            <span className="paper-tab-title">{document.title}</span>
           </Link>
         ))}
         <button
           type="button"
           className="btn btn-sm"
-          style={{ alignSelf: "center", whiteSpace: "nowrap" }}
           onClick={() => setImportOpen(true)}
           disabled={degraded}
           title="继续向当前项目添加 PDF，可一次选择多篇"
         >
-          ＋ 添加 PDF
+          <Icon name="plus" size={13} />
+          <span>添加 PDF</span>
         </button>
       </nav>
 
       {detail.data ? (
-        <article className="stack" aria-label={`${detail.data.paper_no} 精读卡片`}>
-          <header className="stack" style={{ gap: 4 }}>
-            <div className="row">
-              <span className="paper-no">{detail.data.paper_no}</span>
+        <article className="stack" style={{ gap: 18 }} aria-label={`${detail.data.paper_no} 精读卡片`}>
+          <header className="paper-hero">
+            <div className="paper-hero-meta">
+              <span className="badge badge-accent mono">{detail.data.paper_no}</span>
               {detail.data.card_meta ? (
-                <span className="badge badge-accent">
+                <span className="badge">
                   {detail.data.card_meta.provider_mode === "mock" ? "Mock 产物（非真实模型）" : detail.data.card_meta.provider_mode}
                 </span>
               ) : null}
@@ -261,48 +315,55 @@ export function OverviewPage() {
                   待更新（旧版本只读）
                 </span>
               ) : null}
-              <span className="badge">{detail.data.quality}</span>
+              <span className="tiny muted">{detail.data.quality}</span>
             </div>
-            <h2 className="paper-title-serif">{detail.data.title}</h2>
+            <h2 className="paper-title">{detail.data.title}</h2>
             <div className="small muted">
               {detail.data.authors.join("、")} {detail.data.year ? `· ${detail.data.year}` : ""} {detail.data.doi ? `· ${detail.data.doi}` : ""}
             </div>
-            <div className="row" style={{ flexWrap: "wrap" }}>
+            <div className="paper-hero-actions">
               {(() => {
                 const document = documents.find((item) => item.id === detail.data!.id);
                 const page = document?.last_page_index ?? 0;
                 return (
-                  <Link className="btn btn-sm" to={`/p/${project.id}/pdf/${detail.data!.id}?page=${page}`}>
-                    {document?.status === "imported" ? "打开 PDF（尚未解析）" : `继续阅读（第 ${page + 1} 页）`}
+                  <Link className="btn btn-primary btn-sm" to={`/p/${project.id}/pdf/${detail.data!.id}?page=${page}`}>
+                    <Icon name="book" size={13} />
+                    <span>{document?.status === "imported" ? "打开 PDF（尚未解析）" : `继续阅读（第 ${page + 1} 页）`}</span>
                   </Link>
                 );
               })()}
-              <button type="button" className="btn btn-sm" onClick={() => reprocess.mutate({ stage: "parse" })} disabled={degraded || reprocess.isPending}>
-                重试解析
-              </button>
-              <button type="button" className="btn btn-sm" onClick={() => reprocess.mutate({ stage: "card" })} disabled={degraded || reprocess.isPending}>
-                重试精读
-              </button>
-              <button type="button" className="btn btn-sm btn-danger" onClick={() => archive.mutate()} disabled={degraded || archive.isPending}>
-                归档
-              </button>
-              <button type="button" className="btn btn-sm" onClick={() => void openMergeDialog()}>
-                管理重复文献
-              </button>
+              <div className="paper-hero-secondary">
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => reprocess.mutate({ stage: "parse" })} disabled={degraded || reprocess.isPending}>
+                  <Icon name="refresh" size={12} />
+                  <span>重试解析</span>
+                </button>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => reprocess.mutate({ stage: "card" })} disabled={degraded || reprocess.isPending}>
+                  <Icon name="refresh" size={12} />
+                  <span>重试精读</span>
+                </button>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => void openMergeDialog()}>
+                  <Icon name="layers" size={12} />
+                  <span>管理重复文献</span>
+                </button>
+                <button type="button" className="btn btn-danger btn-sm" onClick={() => archive.mutate()} disabled={degraded || archive.isPending}>
+                  <Icon name="archive" size={12} />
+                  <span>归档</span>
+                </button>
+              </div>
             </div>
           </header>
 
           {detail.data.summary.length ? (
-            <section aria-label="五句摘要" className="card">
-              <div className="row-between" style={{ marginBottom: 8 }}>
-                <h3 style={{ fontSize: 15 }}>严格 5 句摘要</h3>
-                <span className="tiny muted">每个句子都绑定本地证据</span>
+            <section aria-label="五句摘要" className="card summary-card">
+              <div className="row-between" style={{ marginBottom: 6 }}>
+                <h3 style={{ fontSize: 14 }}>严格 5 句摘要</h3>
+                <span className="tiny muted">每个句子均绑定本地证据</span>
               </div>
               {detail.data.summary.map((sentence, index) => (
                 <div key={sentence.slot} className="summary-row">
                   <span className="summary-index">{String(index + 1).padStart(2, "0")}</span>
                   <div>
-                    <div className="tiny muted">{SLOT_LABELS[sentence.slot] ?? sentence.slot}</div>
+                    <div className="summary-slot">{SLOT_LABELS[sentence.slot] ?? sentence.slot}</div>
                     <div className="summary-text">{sentence.text}</div>
                     <div className="evidence-row">
                       {(detail.data.card?.summary_sentences[index]?.evidence_ids ?? []).map((evidenceId) => (
@@ -330,25 +391,28 @@ export function OverviewPage() {
                 return (
                   <div key={String(key)} className="field-card">
                     <h4>{label}</h4>
-                    {items.map((item, index) => (
-                      <div key={index} className="stack" style={{ gap: 4 }}>
-                        <span className="small">{item.text}</span>
-                        <div className="evidence-row">
-                          {(item.evidence_ids ?? []).map((evidenceId) => (
-                            <EvidenceChip key={evidenceId} evidenceId={evidenceId} />
-                          ))}
+                    <div className="stack" style={{ gap: 10 }}>
+                      {items.map((item, index) => (
+                        <div key={index} className="stack" style={{ gap: 4 }}>
+                          <span className="small">{item.text}</span>
+                          <div className="evidence-row" style={{ marginTop: 2 }}>
+                            {(item.evidence_ids ?? []).map((evidenceId) => (
+                              <EvidenceChip key={evidenceId} evidenceId={evidenceId} />
+                            ))}
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      ))}
+                    </div>
                   </div>
                 );
               })}
             </section>
           ) : null}
 
-          <div className="row">
+          <div className="report-bar">
             {!reportOpen ? (
               <input
+                className="input input-sm report-focus-input"
                 aria-label="报告焦点"
                 placeholder="报告焦点（可选，如：方法与局限）"
                 value={focus}
@@ -357,43 +421,53 @@ export function OverviewPage() {
                   setFocus(value);
                   if (focusStorageKey) localStorage.setItem(focusStorageKey, value);
                 }}
-                style={{ width: 200 }}
               />
             ) : null}
             <button
               type="button"
               className="btn btn-sm"
-              onClick={() => {
-                // opening the dialog only RESTORES a cached report (GET);
-                // generation has a separate explicit action.
-                setReportOpen(true);
-              }}
+              onClick={() => setReportOpen(true)}
               disabled={degraded || !detail.data.summary.length}
             >
-              打开精读报告
+              <Icon name="file-text" size={13} />
+              <span>打开精读报告</span>
             </button>
-            {!reportOpen && reportError ? <span className="tiny" role="alert" style={{ color: "var(--danger, #b00020)" }}>{reportError} · </span> : null}
+            {!reportOpen && currentReportError ? <span className="tiny" role="alert" style={{ color: "var(--danger)" }}>{currentReportError} · </span> : null}
             {!reportOpen ? (
               <button
                 type="button"
-                className="btn btn-sm"
-                onClick={() => generateReport.mutate()}
-                disabled={degraded || generateReport.isPending || !detail.data.summary.length}
+                className="btn btn-primary btn-sm"
+                onClick={() => selectedId && generateReport.mutate({ documentId: selectedId, focus })}
+                disabled={degraded || isGeneratingCurrent || !detail.data.summary.length}
               >
-                {generateReport.isPending ? "生成中…" : "生成精读报告（按需）"}
+                <Icon name="sparkles" size={13} />
+                <span>{isGeneratingCurrent ? "生成中…" : "生成精读报告（按需）"}</span>
               </button>
             ) : null}
             <span className="tiny muted">报告只在用户主动请求时生成，不占首轮预算；相同焦点自动复用本地结果。</span>
           </div>
         </article>
+      ) : detail.isError ? (
+        <div className="empty-state stack" role="alert" style={{ alignItems: "center" }}>
+          <p style={{ margin: 0 }}>
+            {selectedPaperNo} 文献加载失败
+            {detail.error instanceof Error ? `：${detail.error.message}` : ""}
+          </p>
+          <p className="tiny muted" style={{ margin: 0 }}>自动重试已停止，请检查本地服务后重试该篇文献。</p>
+          <button type="button" className="btn btn-primary btn-sm" onClick={() => void detail.refetch()} disabled={detail.isFetching}>
+            <Icon name="refresh" size={12} />
+            <span>{detail.isFetching ? "重试中…" : "重试加载"}</span>
+          </button>
+        </div>
       ) : (
         <div className="empty-state">正在加载文献…</div>
       )}
 
       <Dialog open={reportOpen} title={`精读报告${focus ? ` · ${focus}` : ""}`} onClose={() => setReportOpen(false)}>
         {reportOpen ? (
-          <div className="row" style={{ gap: 8, marginBottom: 8 }}>
+          <div className="row" style={{ gap: 8, marginBottom: 14, flexWrap: "wrap" }}>
             <input
+              className="input input-sm report-focus-input"
               aria-label="报告焦点"
               placeholder="报告焦点（可选）"
               value={focus}
@@ -402,35 +476,34 @@ export function OverviewPage() {
                 setFocus(value);
                 if (focusStorageKey) localStorage.setItem(focusStorageKey, value);
               }}
-              style={{ width: 220 }}
             />
-            {!report || reportFocusChanged ? (
+            {!displayedReport ? (
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                onClick={() => generateReport.mutate()}
-                disabled={degraded || generateReport.isPending || !detail.data?.summary.length}
+                onClick={() => selectedId && generateReport.mutate({ documentId: selectedId, focus })}
+                disabled={degraded || isGeneratingCurrent || !detail.data?.summary.length}
               >
-                {generateReport.isPending ? "生成中…" : "生成精读报告（按需）"}
+                {isGeneratingCurrent ? "生成中…" : "生成精读报告（按需）"}
               </button>
             ) : null}
           </div>
         ) : null}
-        {reportOpen && reportError ? <p role="alert">{reportError}</p> : null}
-        {generateReport.isPending ? (
-          <p className="muted">正在使用独立预算生成报告…</p>
-        ) : report ? (
-          <div className="stack">
-            {report.content.sections.map((section) => (
-              <section key={section.key} className="stack" style={{ gap: 6 }}>
+        {reportOpen && currentReportError ? <div className="error-block" role="alert">{currentReportError}</div> : null}
+        {isGeneratingCurrent ? (
+          <p className="muted ai-shimmer">正在使用独立预算生成报告…</p>
+        ) : displayedReport ? (
+          <div className="stack" style={{ gap: 14 }}>
+            {displayedReport.content.sections.map((section) => (
+              <section key={section.key} className="card-quiet stack" style={{ gap: 8 }}>
                 <div className="row-between">
-                  <h3 style={{ fontSize: 15 }}>{section.title}</h3>
+                  <h3 style={{ fontSize: 14 }}>{section.title}</h3>
                   <span className="badge">{section.origin === "agent_summary" ? "Agent 归纳" : "原文陈述"}</span>
                 </div>
                 {section.paragraphs.map((paragraph, index) => (
                   <div key={index} className="stack" style={{ gap: 4 }}>
                     <p style={{ margin: 0 }}>{paragraph.text}</p>
-                    <div className="evidence-row">
+                    <div className="evidence-row" style={{ marginTop: 2 }}>
                       {paragraph.evidence_ids.map((evidenceId) => (
                         <EvidenceChip key={evidenceId} evidenceId={evidenceId} />
                       ))}
@@ -440,22 +513,24 @@ export function OverviewPage() {
               </section>
             ))}
           </div>
-        ) : reportOpen && !report ? (
+        ) : reportOpen && restoreReport.isPending ? (
+          <p className="muted">正在读取报告…</p>
+        ) : reportOpen ? (
           <p className="muted">尚未生成报告。</p>
         ) : null}
       </Dialog>
 
       <Dialog open={mergeOpen} title="重复文献与版本" onClose={() => setMergeOpen(false)}>
-        <div className="stack" style={{ gap: 8 }}>
+        <div className="stack" style={{ gap: 12 }}>
           <p className="tiny muted" style={{ margin: 0 }}>
             仅按 DOI 或文件哈希识别候选；标题相似不会自动合并。选择主版本后，阅读进度、疑问与标签并入主版本；批注、证据与矩阵保留在原版本上（可追溯），矩阵标记为需重建，由你决定是否重跑。
           </p>
-          {mergeGroups.length === 0 ? <p className="small">当前没有检测到重复文献。</p> : null}
+          {mergeGroups.length === 0 ? <div className="empty-state" style={{ padding: 20 }}>当前没有检测到重复文献。</div> : null}
           {mergeGroups.map((group) => (
-            <div key={group.key} className="card-quiet stack" style={{ gap: 6 }}>
+            <div key={group.key} className="card-quiet stack" style={{ gap: 8 }}>
               <strong className="small">{group.reason}</strong>
               {group.documents.map((document) => (
-                <label key={document.id} className="row" style={{ gap: 6 }}>
+                <label key={document.id} className="row" style={{ gap: 8, cursor: "pointer" }}>
                   <input
                     type="radio"
                     name="merge-master"
@@ -470,11 +545,11 @@ export function OverviewPage() {
               ))}
             </div>
           ))}
-          {mergeError ? <p className="tiny" role="alert" style={{ color: "var(--danger, #b00020)", margin: 0 }}>{"合并失败：" + mergeError}</p> : null}
+          {mergeError ? <div className="error-block" role="alert">{"合并失败：" + mergeError}</div> : null}
           {mergeResult ? (
-            <p className="small" role="status" style={{ margin: 0 }}>
+            <div className="notice" role="status">
               {mergeResult}
-            </p>
+            </div>
           ) : null}
           <div className="row" style={{ gap: 8 }}>
             <button type="button" className="btn btn-primary btn-sm" onClick={() => void runMerge()} disabled={!mergeMasterId || mergeBusy}>

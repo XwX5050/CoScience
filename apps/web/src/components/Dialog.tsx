@@ -1,4 +1,5 @@
 import { useEffect, useRef, type ReactNode } from "react";
+import { Icon } from "./Icon";
 
 interface Props {
   open: boolean;
@@ -15,13 +16,17 @@ export function Dialog({ open, title, onClose, children, footer }: Props) {
   useEffect(() => {
     const element = ref.current;
     if (!element) return;
-    if (open && !element.open) element.showModal();
+    if (open && !element.open) {
+      element.showModal();
+      element.focus({ preventScroll: true });
+    }
     if (!open && element.open) element.close();
   }, [open]);
 
   return (
     <dialog
       ref={ref}
+      tabIndex={-1}
       aria-label={title}
       onCancel={(event) => {
         event.preventDefault();
@@ -31,8 +36,8 @@ export function Dialog({ open, title, onClose, children, footer }: Props) {
     >
       <div className="dialog-head">
         <h2>{title}</h2>
-        <button type="button" className="btn btn-ghost btn-sm" onClick={onClose} aria-label="关闭">
-          关闭
+        <button type="button" className="btn btn-ghost btn-icon" onClick={onClose} aria-label="关闭">
+          <Icon name="x" size={16} />
         </button>
       </div>
       <div className="dialog-body">{children}</div>

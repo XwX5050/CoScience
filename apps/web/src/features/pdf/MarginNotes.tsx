@@ -158,7 +158,10 @@ export const MarginNotes = memo(function MarginNotes({ paperId, pageIndex, block
               <div className="paragraph-notes" aria-label="段旁批注">
                 {blockNotes.map((note) => (
                   <article className="margin-note" key={note.id} data-note-id={note.id}>
-                    <span className="annotation-marker" aria-label={`笔记 ${noteNumber(note)}`}>{noteNumber(note)}</span>
+                    <div className="margin-note-head">
+                      <span className="annotation-marker" aria-label={`笔记 ${noteNumber(note)}`}>{noteNumber(note)}</span>
+                      <span className="margin-note-label">批注</span>
+                    </div>
                     <p>{note.comment}</p>
                   </article>
                 ))}
@@ -168,8 +171,8 @@ export const MarginNotes = memo(function MarginNotes({ paperId, pageIndex, block
                     <textarea id={`note-input-${block.id}`} value={draft} required autoFocus placeholder="写下对这段内容的理解…" onChange={(event) => setDraft(event.target.value)} />
                     {error ? <span className="error-block" role="alert">{error}</span> : null}
                     <div>
-                      <button className="btn btn-primary btn-sm" type="submit" disabled={saving || !draft.trim()}>{saving ? "保存中…" : "保存"}</button>
                       <button className="btn btn-ghost btn-sm" type="button" onClick={() => { setEditingBlock(null); setDraft(""); setError(null); }}>取消</button>
+                      <button className="btn btn-primary btn-sm" type="submit" disabled={saving || !draft.trim()}>{saving ? "保存中…" : "保存"}</button>
                     </div>
                   </form>
                 ) : null}

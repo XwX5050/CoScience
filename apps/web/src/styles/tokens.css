@@ -1,0 +1,186 @@
+/* CoScience Design System Tokens
+   Blue-White Codex Light Theme & Cool Carbon-Slate Dark Theme
+   Affect UI Clean 0.5px shadow-strokes & crisp typography.
+   100% system-native typography (Tauri CSP compliant). */
+
+:root {
+  color-scheme: light;
+
+  /* Surfaces */
+  --bg-sidebar: #f4f6fa;
+  --bg-canvas: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-subtle: #f6f8fc;
+  --bg-muted: #ecf0f7;
+  --bg-hover: rgba(15, 23, 42, 0.04);
+  --bg-active: rgba(37, 99, 235, 0.085);
+  --bg-active-neutral: rgba(15, 23, 42, 0.06);
+  --bg-user-bubble: #f0f5ff;
+  --bg-reader-stage: #f4f6fa;
+  --bg-reader-sheet: #ffffff;
+  --bg-backdrop: rgba(15, 23, 42, 0.32);
+  --bg-glass: rgba(255, 255, 255, 0.86);
+
+  /* Borders */
+  --border-hairline: rgba(15, 23, 42, 0.06);
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --border-default: rgba(15, 23, 42, 0.12);
+  --border-strong: rgba(15, 23, 42, 0.2);
+
+  /* Ink */
+  --ink-primary: #0f172a;
+  --ink-secondary: #334155;
+  --ink-muted: #64748b;
+  --ink-faint: #94a3b8;
+
+  /* Brand & Actions (Formal Cobalt Blue) */
+  --action-primary: #2563eb;
+  --action-primary-hover: #1d4ed8;
+  --action-primary-ink: #ffffff;
+  --brand-primary: #2563eb;
+  --brand-secondary: #1e40af;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: #eff6ff;
+  --accent-soft-hover: #dbeafe;
+  --accent-border: rgba(37, 99, 235, 0.22);
+  --accent-ring: rgba(37, 99, 235, 0.16);
+
+  /* Status */
+  --ok: #15803d;
+  --ok-soft: rgba(22, 163, 74, 0.09);
+  --ok-border: rgba(22, 163, 74, 0.22);
+  --warn: #b45309;
+  --warn-soft: rgba(217, 119, 6, 0.09);
+  --warn-border: rgba(217, 119, 6, 0.24);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.08);
+  --danger-border: rgba(220, 38, 38, 0.22);
+
+  /* Radii */
+  --radius-xs: 5px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+  --radius-shell: 16px;
+  --radius-pill: 999px;
+
+  /* Spacing */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 48px;
+
+  /* Affect UI 0.5px Shadow-Stroke Elevation */
+  --shadow-xs: 0 0 0 0.5px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-card: 0 0 0 0.5px rgba(15, 23, 42, 0.07), 0 1px 1px -1px rgba(15, 23, 42, 0.08), 0 1px 2px 0 rgba(15, 23, 42, 0.04);
+  --shadow-shell: 0 0 0 0.5px rgba(15, 23, 42, 0.08), 0 2px 8px -2px rgba(15, 23, 42, 0.05);
+  --shadow-sm: 0 0 0 0.5px rgba(15, 23, 42, 0.08), 0 2px 6px -1px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 0 0 0.5px rgba(15, 23, 42, 0.08), 0 8px 24px -6px rgba(15, 23, 42, 0.12), 0 2px 6px -2px rgba(15, 23, 42, 0.05);
+  --shadow-lg: 0 0 0 0.5px rgba(15, 23, 42, 0.1), 0 16px 40px -8px rgba(15, 23, 42, 0.15), 0 4px 12px -2px rgba(15, 23, 42, 0.06);
+  --shadow-composer: 0 0 0 0.5px rgba(15, 23, 42, 0.1), 0 6px 22px -4px rgba(15, 23, 42, 0.07), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --shadow-dialog: 0 0 0 0.5px rgba(15, 23, 42, 0.1), 0 24px 72px -12px rgba(15, 23, 42, 0.24), 0 6px 18px -4px rgba(15, 23, 42, 0.08);
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+
+  /* Shimmer */
+  --shimmer-base: rgba(15, 23, 42, 0.42);
+  --shimmer-shine: rgba(37, 99, 235, 0.92);
+
+  /* Typography */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Segoe UI", "Microsoft YaHei", sans-serif;
+  --font-serif: "Iowan Old Style", "New York", "Songti SC", "Noto Serif SC", Georgia, "Times New Roman", serif;
+  --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Legacy aliases */
+  --bg: var(--bg-canvas);
+  --surface: var(--bg-subtle);
+  --surface-2: var(--bg-muted);
+  --line: var(--border-subtle);
+  --line-strong: var(--border-default);
+  --border: var(--border-default);
+  --ink: var(--ink-primary);
+  --ink-2: var(--ink-secondary);
+  --muted: var(--ink-muted);
+  --muted-2: var(--ink-faint);
+  --radius: var(--radius-md);
+  --shadow: var(--shadow-card);
+  --serif: var(--font-serif);
+  --sans: var(--font-sans);
+  --mono: var(--font-mono);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --bg-sidebar: #14171d;
+  --bg-canvas: #0f1217;
+  --bg-elevated: #171b22;
+  --bg-subtle: #1a1f28;
+  --bg-muted: #222834;
+  --bg-hover: rgba(241, 245, 249, 0.055);
+  --bg-active: rgba(59, 130, 246, 0.14);
+  --bg-active-neutral: rgba(241, 245, 249, 0.09);
+  --bg-user-bubble: #192438;
+  --bg-reader-stage: #0d1015;
+  --bg-reader-sheet: #151921;
+  --bg-backdrop: rgba(4, 6, 10, 0.68);
+  --bg-glass: rgba(15, 18, 23, 0.86);
+
+  /* Borders */
+  --border-hairline: rgba(241, 245, 249, 0.07);
+  --border-subtle: rgba(241, 245, 249, 0.09);
+  --border-default: rgba(241, 245, 249, 0.14);
+  --border-strong: rgba(241, 245, 249, 0.24);
+
+  /* Ink */
+  --ink-primary: #f1f5f9;
+  --ink-secondary: #cbd5e1;
+  --ink-muted: #94a3b8;
+  --ink-faint: #64748b;
+
+  /* Brand & Actions */
+  --action-primary: #3b82f6;
+  --action-primary-hover: #60a5fa;
+  --action-primary-ink: #ffffff;
+  --brand-primary: #3b82f6;
+  --brand-secondary: #60a5fa;
+  --accent: #60a5fa;
+  --accent-hover: #93c5fd;
+  --accent-soft: rgba(59, 130, 246, 0.14);
+  --accent-soft-hover: rgba(59, 130, 246, 0.22);
+  --accent-border: rgba(96, 165, 250, 0.3);
+  --accent-ring: rgba(59, 130, 246, 0.22);
+
+  /* Status */
+  --ok: #4ade80;
+  --ok-soft: rgba(74, 222, 128, 0.12);
+  --ok-border: rgba(74, 222, 128, 0.28);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, 0.12);
+  --warn-border: rgba(251, 191, 36, 0.28);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.13);
+  --danger-border: rgba(248, 113, 113, 0.28);
+
+  /* Shadows */
+  --shadow-xs: 0 0 0 0.5px rgba(255, 255, 255, 0.09), 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-card: 0 0 0 0.5px rgba(255, 255, 255, 0.09), 0 1px 2px rgba(0, 0, 0, 0.36);
+  --shadow-shell: 0 0 0 0.5px rgba(255, 255, 255, 0.09), 0 2px 12px rgba(0, 0, 0, 0.4);
+  --shadow-sm: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 2px 8px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 10px 28px rgba(0, 0, 0, 0.48);
+  --shadow-lg: 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 20px 50px rgba(0, 0, 0, 0.6);
+  --shadow-composer: 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 10px 30px rgba(0, 0, 0, 0.44);
+  --shadow-dialog: 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 28px 80px rgba(0, 0, 0, 0.72);
+
+  /* Shimmer */
+  --shimmer-base: rgba(241, 245, 249, 0.45);
+  --shimmer-shine: rgba(96, 165, 250, 0.98);
+}

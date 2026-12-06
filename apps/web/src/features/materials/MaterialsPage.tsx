@@ -3,6 +3,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../../api/client";
 import { EvidenceChip } from "../../components/EvidenceChip";
+import { Icon } from "../../components/Icon";
 import { useWorkspace } from "../workspace/WorkspaceLayout";
 import { useHealthStore } from "../../stores/health";
 
@@ -78,11 +79,11 @@ export function MaterialsPage() {
   const restored = Boolean(currentQuery.data && result?.artifact_id === currentQuery.data.artifact_id);
 
   return (
-    <div className="stack">
-      <div className="row-between">
+    <div className="stack" style={{ gap: 18 }}>
+      <div className="row-between" style={{ flexWrap: "wrap" }}>
         <div>
-          <h2 style={{ fontSize: 18 }}>研究导向提炼</h2>
-          <p className="tiny muted" style={{ margin: 0 }}>
+          <h2 style={{ fontSize: 16 }}>研究导向提炼</h2>
+          <p className="tiny muted" style={{ margin: "4px 0 0" }}>
             需要研究方向：{project.research_direction || "（未填写）"}{" "}
             <Link to={`/p/${project.id}/settings`}>编辑项目信息</Link>
             {" · "}输出单篇可用内容与跨文献汇总
@@ -90,7 +91,8 @@ export function MaterialsPage() {
           </p>
         </div>
         <button type="button" className="btn btn-primary btn-sm" onClick={() => generate.mutate()} disabled={degraded || generate.isPending}>
-          {generate.isPending ? "提炼中…" : "生成研究材料"}
+          <Icon name="sparkles" size={14} />
+          <span>{generate.isPending ? "提炼中…" : "生成研究材料"}</span>
         </button>
       </div>
 
@@ -98,41 +100,47 @@ export function MaterialsPage() {
       {currentError ? <div className="error-block" role="alert">{currentError instanceof Error ? currentError.message : "本地材料读取失败"}</div> : null}
 
       {result ? (
-        <div className="stack">
-          <div className="card-quiet row-between">
-            <span className="small">{result.content.summary.text}</span>
-            <span className="badge badge-accent">{result.provider_mode === "mock" ? "Mock 产物" : result.provider_mode}</span>
+        <div className="stack" style={{ gap: 16 }}>
+          <div className="card stack" style={{ gap: 10 }}>
+            <div className="row-between" style={{ flexWrap: "wrap" }}>
+              <strong className="small">跨文献汇总</strong>
+              <span className="badge badge-accent">{result.provider_mode === "mock" ? "Mock 产物" : result.provider_mode}</span>
+            </div>
+            <p className="small" style={{ margin: 0, lineHeight: 1.68 }}>{result.content.summary.text}</p>
+            <div className="evidence-row" style={{ marginTop: 2 }}>
+              {result.content.summary.evidence_ids.map((evidenceId) => (
+                <EvidenceChip key={evidenceId} evidenceId={evidenceId} />
+              ))}
+            </div>
           </div>
-          <div className="evidence-row">
-            {result.content.summary.evidence_ids.map((evidenceId) => (
-              <EvidenceChip key={evidenceId} evidenceId={evidenceId} />
-            ))}
-          </div>
+
           <div className="field-grid">
             {result.content.cards.map((card) => {
               const relevance = relevanceMeta(card.relevance_level);
               return (
-                <article key={card.document_id} className="field-card stack" style={{ gap: 8 }}>
-                  <div className="paper-no">{card.paper_no}</div>
-                  <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "baseline" }}>
+                <article key={card.document_id} className="field-card stack" style={{ gap: 10 }}>
+                  <div className="row-between">
+                    <span className="paper-no">{card.paper_no}</span>
                     <span className={relevance.badge} title={relevance.hint}>
                       {relevance.label}
                     </span>
-                    {card.relevance ? <span className="small muted">理由：{card.relevance}</span> : null}
                   </div>
+                  {card.relevance ? <div className="small muted">理由：{card.relevance}</div> : null}
                   {card.usable_content.map((item, index) => (
                     <div key={index} className="stack" style={{ gap: 4 }}>
                       <span className="small">{item.text}</span>
-                      <div className="evidence-row">
+                      <div className="evidence-row" style={{ marginTop: 2 }}>
                         {item.evidence_ids.map((evidenceId) => (
                           <EvidenceChip key={evidenceId} evidenceId={evidenceId} />
                         ))}
                       </div>
                     </div>
                   ))}
-                  <div className="tiny muted">用途：{card.purpose}</div>
-                  <div className="tiny muted">使用边界：{card.boundary}</div>
-                  <div className="tiny muted">深读建议：{card.deep_read}</div>
+                  <div className="stack tiny muted" style={{ gap: 4, paddingTop: 8, borderTop: "1px solid var(--border-subtle)" }}>
+                    <div>用途：{card.purpose}</div>
+                    <div>使用边界：{card.boundary}</div>
+                    <div>深读建议：{card.deep_read}</div>
+                  </div>
                 </article>
               );
             })}

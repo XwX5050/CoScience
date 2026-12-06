@@ -1,8 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
-import { Link, NavLink, Outlet, useLocation, useOutletContext, useParams } from "react-router-dom";
+import { Link, Outlet, useLocation, useOutletContext, useParams } from "react-router-dom";
 import { api } from "../../api/client";
 import type { DocumentSummary, ProjectSummary } from "../../api/types";
+import { Icon } from "../../components/Icon";
 import { useUiStore } from "../../stores/ui";
 import { AgentDrawer } from "../chat/AgentDrawer";
 import { ExportDialog } from "../exports/ExportDialog";
@@ -23,12 +24,15 @@ export function useWorkspace(): WorkspaceContext {
   return useOutletContext<WorkspaceContext>();
 }
 
-const TABS = [
-  { to: "overview", label: "概览" },
-  { to: "matrix", label: "观点矩阵" },
-  { to: "evidence", label: "证据与笔记" },
-  { to: "questions", label: "我的疑问" },
-];
+function getSectionLabel(pathname: string): string {
+  if (pathname.endsWith("/matrix")) return "观点矩阵";
+  if (pathname.endsWith("/evidence")) return "证据与笔记";
+  if (pathname.endsWith("/questions")) return "我的疑问";
+  if (pathname.endsWith("/materials")) return "研究材料";
+  if (pathname.endsWith("/tasks")) return "任务";
+  if (pathname.endsWith("/settings")) return "项目设置";
+  return "概览";
+}
 
 export function WorkspaceLayout() {
   const { projectId = "" } = useParams();
@@ -44,25 +48,35 @@ export function WorkspaceLayout() {
   useProjectEvents(projectId || null);
 
   if (project.isLoading) {
-    return <div className="empty-state">正在打开项目…</div>;
+    return (
+      <div className="workspace-v2">
+        <div className="empty-state">正在打开项目…</div>
+      </div>
+    );
   }
 
   if (project.isError || !project.data) {
     return (
-      <div className="empty-state stack" style={{ alignItems: "center" }}>
-        <p>项目不存在或已被删除。</p>
-        <Link className="btn" to="/home">返回对话首页</Link>
+      <div className="workspace-v2">
+        <div className="empty-state stack" style={{ alignItems: "center" }}>
+          <p>项目不存在或已被删除。</p>
+          <Link className="btn" to="/home">返回对话首页</Link>
+        </div>
       </div>
     );
   }
 
   const detail = project.data;
+  const sectionLabel = getSectionLabel(location.pathname);
   const outlet = <Outlet context={{ project: detail, refetch: () => void project.refetch() } satisfies WorkspaceContext} />;
 
   if (location.pathname.includes("/pdf/")) {
     return (
       <>
-        <div className="reader-workspace"><TaskStatusBar projectId={projectId} />{outlet}</div>
+        <div className="reader-workspace">
+          <TaskStatusBar projectId={projectId} />
+          {outlet}
+        </div>
         <AgentDrawer projectId={projectId} />
       </>
     );
@@ -72,21 +86,28 @@ export function WorkspaceLayout() {
     <>
       <div className="workspace-v2">
         <header className="ws-head">
-          <div>
-            <div className="tiny muted">{detail.name}</div>
-            <h1 style={{ fontSize: 20 }}>{detail.research_question || detail.research_direction || "文献项目"}</h1>
+          <div className="ws-head-title-group">
+            <div className="ws-breadcrumb">
+              <Icon name="folder" size={13} />
+              <span>{detail.name}</span>
+              <span className="ws-breadcrumb-sep" aria-hidden="true">/</span>
+              <span className="ws-breadcrumb-current">{sectionLabel}</span>
+            </div>
+            <h1>{detail.research_question || detail.research_direction || "文献项目"}</h1>
           </div>
-          <div className="row" style={{ flexWrap: "wrap" }}>
-            <nav className="ws-tabs" aria-label="工作区页面">
-              {TABS.map((tab) => (
-                <NavLink key={tab.to} to={tab.to} className={({ isActive }) => `ws-tab${isActive ? " active" : ""}`}>
-                  {tab.label}
-                </NavLink>
-              ))}
-            </nav>
-            <button type="button" className="btn btn-sm" onClick={() => setExportOpen(true)} aria-expanded={exportOpen}>导出</button>
-            <button type="button" className="btn btn-sm" onClick={() => setDrawerOpen(!drawerOpen)} aria-expanded={drawerOpen}>
-              {drawerOpen ? "收起 Agent" : "问 Agent"}
+          <div className="ws-actions">
+            <button type="button" className="btn btn-sm" onClick={() => setExportOpen(true)} aria-expanded={exportOpen}>
+              <Icon name="download" size={13} />
+              <span>导出</span>
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm${drawerOpen ? " btn-primary" : ""}`}
+              onClick={() => setDrawerOpen(!drawerOpen)}
+              aria-expanded={drawerOpen}
+            >
+              <Icon name="message" size={13} />
+              <span>{drawerOpen ? "收起 Agent" : "问 Agent"}</span>
             </button>
           </div>
         </header>
