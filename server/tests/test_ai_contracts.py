@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
+import app.ai.contracts as contracts_module
 from app.ai.contracts import (
     ALLOWED_VERSION_SUFFIXES,
     ANSWER_STATUSES,
@@ -496,3 +499,59 @@ def test_answer_status_enum_matches_design() -> None:
 def test_card_fields_constant_is_complete() -> None:
     assert len(CARD_FIELDS) == 9
     assert [key for group in CARD_FIELD_GROUPS for key in group] == list(CARD_FIELDS)
+
+
+def test_contract_hash_covers_card_standard_field_material(monkeypatch: pytest.MonkeyPatch) -> None:
+    before = contract_hash("paper_card")
+    monkeypatch.setattr(
+        contracts_module,
+        "CARD_FIELD_GROUPS",
+        (
+            ("background_and_problem", "renamed_core"),
+            ("methods", "sample_and_data", "main_results"),
+            ("conclusions", "limitations", "applicability"),
+        ),
+    )
+    assert contract_hash("paper_card") != before
+
+
+def test_contract_hash_covers_each_card_prompt_variant(monkeypatch: pytest.MonkeyPatch) -> None:
+    before = contract_hash("paper_card")
+    contract = get_contract("paper_card")
+
+    def altered(context: ContractContext) -> str:
+        return contract.system_prompt(context) + " (mutated variant prompt)"
+
+    monkeypatch.setitem(
+        contracts_module._CONTRACTS,
+        "paper_card",
+        dataclasses.replace(contract, system_prompt=altered),
+    )
+    assert contract_hash("paper_card") != before
+
+
+def test_contract_hash_covers_report_section_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    before = contract_hash("report")
+    monkeypatch.setattr(
+        contracts_module,
+        "REPORT_SECTION_KEYS",
+        ("research_question", "argument_chain", "method_data", "results", "renamed_limitations"),
+    )
+    assert contract_hash("report") != before
+
+
+def test_contract_hash_ignores_dynamic_alias_and_template_values() -> None:
+    before = contract_hash("paper_card")
+    schema = get_contract("paper_card").build_schema(
+        context(
+            "paper_card",
+            group_kind="template",
+            group_keys=("template_a", "template_b"),
+            alias_map={"E9": "ev9", "E1": "ev1"},
+        )
+    )
+    assert schema["properties"]["template_fields"]["items"]["properties"]["key"]["enum"] == [
+        "template_a",
+        "template_b",
+    ]
+    assert contract_hash("paper_card") == before

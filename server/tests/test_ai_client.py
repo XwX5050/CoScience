@@ -472,6 +472,40 @@ async def test_reconciliation_states(state: str, expected_code: str, outcome: st
     assert len(routes.generate_calls) == 1
 
 
+async def test_failed_reconciliation_uses_top_level_usage_fallback() -> None:
+    chunks = [sse("text_delta", {"request_id": "air_custom_1", "delta": "x"})]
+    routes = Routes()
+    routes.generator = lambda request: httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, stream=ChunkStream(chunks)
+    )
+    routes.reconcile = lambda request: httpx.Response(
+        200,
+        json={
+            "state": "failed",
+            "result": None,
+            "usage": {"input": 44, "output": 3, "total_tokens": 47, "cost_usd": 0.012},
+            "error": {
+                "code": "PROVIDER_REJECTED",
+                "message": "拒绝",
+                "retryable": False,
+                "detail": {},
+                "request_attempted": True,
+                "provider_status": 400,
+                "attempts": 1,
+                "latency_ms": 5,
+            },
+        },
+    )
+    client = client_for(routes)
+    with pytest.raises(AiRuntimeError) as caught:
+        await client.generate(make_request(stream=True, mode="text"), deadline_at=None, cancel_event=None)
+    assert caught.value.code == "PROVIDER_REJECTED"
+    assert caught.value.usage is not None
+    assert caught.value.usage.input == 44
+    assert caught.value.usage.output == 3
+    assert caught.value.usage.cost_usd == pytest.approx(0.012)
+
+
 async def test_connection_refused_is_not_attempted_and_never_reconciles() -> None:
     routes = Routes()
 
@@ -483,6 +517,65 @@ async def test_connection_refused_is_not_attempted_and_never_reconciles() -> Non
     client = client_for(routes)
     with pytest.raises(AiRuntimeError) as caught:
         await client.generate(make_request(), deadline_at=None, cancel_event=None)
+    assert caught.value.code == "SIDECAR_UNAVAILABLE"
+    assert caught.value.request_attempted is False
+    await client.close()
+
+
+async def test_pre_header_reset_is_attempted_and_reconciles_completed() -> None:
+    def reset(request: httpx.Request) -> httpx.Response:
+        raise httpx.RemoteProtocolError("reset before headers", request=request)
+
+    routes = Routes()
+    routes.generator = reset
+    routes.reconcile = lambda request: httpx.Response(
+        200,
+        json={
+            "state": "completed",
+            "result": {"kind": "text", "text": "对账完成", "stop_reason": "stop"},
+            "usage": {"input": 9, "output": 2, "total_tokens": 11},
+            "error": None,
+        },
+    )
+    client = client_for(routes)
+    result = await client.generate(make_request(stream=True, mode="text"), deadline_at=None, cancel_event=None)
+    assert result.text == "对账完成"
+    assert result.reconciled is True
+    assert len(routes.generate_calls) == 1
+    assert len(routes.reconcile_calls) == 1
+    await client.close()
+
+
+async def test_pre_header_reset_is_attempted_and_reconciles_running_as_unknown() -> None:
+    def reset(request: httpx.Request) -> httpx.Response:
+        raise httpx.RemoteProtocolError("reset before headers", request=request)
+
+    routes = Routes()
+    routes.generator = reset
+    routes.reconcile = lambda request: httpx.Response(
+        200, json={"state": "running", "result": None, "usage": None, "error": None}
+    )
+    client = client_for(routes)
+    with pytest.raises(AiRuntimeError) as caught:
+        await client.generate(make_request(stream=True, mode="text"), deadline_at=None, cancel_event=None)
+    assert caught.value.code == "SIDECAR_UNAVAILABLE"
+    assert caught.value.detail["outcome"] == "unknown"
+    assert caught.value.request_attempted is True
+    assert len(routes.generate_calls) == 1
+    assert len(routes.reconcile_calls) == 1
+    await client.close()
+
+
+async def test_streaming_connect_refused_is_still_not_attempted() -> None:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    routes = Routes()
+    routes.generator = refuse
+    routes.reconcile = lambda request: pytest.fail("must not reconcile a connection that never opened")
+    client = client_for(routes)
+    with pytest.raises(AiRuntimeError) as caught:
+        await client.generate(make_request(stream=True, mode="text"), deadline_at=None, cancel_event=None)
     assert caught.value.code == "SIDECAR_UNAVAILABLE"
     assert caught.value.request_attempted is False
     await client.close()

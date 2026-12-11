@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from app.ai.errors import (
@@ -199,3 +201,106 @@ def test_unknown_outcome_and_ledger_states() -> None:
     assert ledger_state_for("DEADLINE_EXCEEDED", request_attempted=False) == "failed"
     assert ledger_state_for("DEADLINE_EXCEEDED", request_attempted=True) == "unknown"
     assert ledger_state_for("MODEL_RATE_LIMITED", request_attempted=True) == "failed"
+
+
+def test_secret_reason_is_replaced_by_the_schema_enum() -> None:
+    mapped = map_runtime_error(
+        AiRuntimeError("INVALID_JSON", detail={"reason": "sk-coscience-canary"}, request_attempted=True)
+    )
+    assert mapped.code == "MODEL_SCHEMA_VIOLATION"
+    assert mapped.detail["reason"] == "invalid_json"
+    assert "canary" not in repr(mapped.to_problem())
+
+
+def test_nested_violation_values_are_recursively_redacted() -> None:
+    mapped = map_runtime_error(
+        AiRuntimeError(
+            "TOOL_ARGUMENTS_INVALID",
+            detail={
+                "violations": [
+                    {
+                        "field": "statements[0].text",
+                        "actual": "prefix sk-coscience-canary",
+                        "nested": {"token": "canary-value", "count": 2},
+                    }
+                ]
+            },
+        )
+    )
+    assert "canary" not in repr(mapped.to_problem())
+    violation = mapped.detail["violations"][0]
+    assert violation["field"] == "statements[0].text"
+    assert violation["actual"] == "[redacted]"
+    assert violation["nested"]["token"] == "[redacted]"
+    assert violation["nested"]["count"] == 2
+
+
+def test_unknown_runtime_code_cannot_leak_a_canary() -> None:
+    mapped = map_runtime_error(
+        AiRuntimeError("sk-coscience-canary", detail={"reason": "sk-coscience-canary"}, request_attempted=True)
+    )
+    assert mapped.code == "INTERNAL_ERROR"
+    assert mapped.detail["runtime_code"] == "INTERNAL"
+    assert mapped.detail["reason"] == "runtime_error"
+    assert "canary" not in repr(mapped.to_problem())
+
+
+def test_malformed_detail_shapes_are_dropped() -> None:
+    mapped = map_runtime_error(
+        AiRuntimeError(
+            "TOOL_ARGUMENTS_INVALID",
+            detail={
+                "violations": "not-a-list",
+                "has_reasoning_content": "yes",
+                "retry_after_ms": True,
+                "provider_status": True,
+                "tool_calls": -1,
+                "outcome": "sk-coscience-canary",
+                "reconciliation": {"not": "a string"},
+            },
+        )
+    )
+    assert "violations" not in mapped.detail
+    assert "has_reasoning_content" not in mapped.detail
+    assert "retry_after_ms" not in mapped.detail
+    assert "provider_status" not in mapped.detail
+    assert "tool_calls" not in mapped.detail
+    assert "outcome" not in mapped.detail
+    assert "reconciliation" not in mapped.detail
+    assert mapped.detail["reason"] == "tool_arguments_invalid"
+
+
+def test_detail_is_bounded_after_recursive_redaction() -> None:
+    huge = "x" * 10_000
+    mapped = map_runtime_error(
+        AiRuntimeError(
+            "INTERNAL",
+            detail={
+                "violations": [
+                    {"field": huge, "actual": {f"key{index}": huge for index in range(20)}}
+                    for _ in range(20)
+                ],
+                "tool_name": huge,
+            },
+        )
+    )
+    serialized = json.dumps(mapped.detail, ensure_ascii=False, sort_keys=True).encode()
+    assert len(serialized) <= 4096
+    assert mapped.detail["truncated"] is True
+    assert "x" * 301 not in serialized.decode()
+
+
+def test_cancel_and_reconciliation_enums_reject_unknown_values() -> None:
+    cancelled = map_runtime_error(AiRuntimeError("ABORTED", detail={"cancel_reason": "sk-coscience-canary"}))
+    assert cancelled.code == "CANCELLED"
+    assert cancelled.detail["cancel_reason"] == "user"
+    unresolved = map_runtime_error(
+        AiRuntimeError(
+            "SIDECAR_UNAVAILABLE",
+            detail={"reconciliation": "canary-state", "outcome": "canary-outcome"},
+            request_attempted=True,
+        )
+    )
+    assert "reconciliation" not in unresolved.detail
+    assert "outcome" not in unresolved.detail
+    assert "canary" not in repr(unresolved.to_problem())

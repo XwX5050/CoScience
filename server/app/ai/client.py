@@ -135,12 +135,14 @@ class AiResult:
             model=str(payload.get("model") or request.model),
             provider=str(payload.get("provider") or request.provider_profile_id),
             provider_request_id=str(payload.get("provider_request_id") or "") or None,
-            provider_status=provider_status if isinstance(provider_status, int) else None,
+            provider_status=provider_status
+            if isinstance(provider_status, int) and not isinstance(provider_status, bool)
+            else None,
             request_attempted=bool(requests) if isinstance(requests, bool) else True,
-            attempts=max(0, int(payload.get("attempts") or 0)),
-            agent_steps=max(0, int(payload.get("agent_steps") or result.get("agent_steps") or 0)),
-            latency_ms=max(0, int(payload.get("latency_ms") or 0)),
-            tool_calls=max(0, int(result.get("tool_calls") or 0)),
+            attempts=_int_or_zero(payload.get("attempts")),
+            agent_steps=_int_or_zero(payload.get("agent_steps") or result.get("agent_steps")),
+            latency_ms=_int_or_zero(payload.get("latency_ms")),
+            tool_calls=_int_or_zero(result.get("tool_calls")),
             reconciled=reconciled,
         )
 
@@ -164,11 +166,30 @@ class AiRuntimeClient(Protocol):
     async def close(self) -> None: ...
 
 
-def _error_from_payload(payload: Mapping[str, Any], *, request_attempted: bool) -> AiRuntimeError:
+def _int_or_zero(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, parsed)
+
+
+def _error_from_payload(
+    payload: Mapping[str, Any],
+    *,
+    request_attempted: bool,
+    usage_fallback: Any = None,
+) -> AiRuntimeError:
     error = payload.get("error")
     error = error if isinstance(error, dict) else {}
     detail = error.get("detail")
     usage_payload = error.get("usage")
+    if not isinstance(usage_payload, dict) and isinstance(usage_fallback, dict):
+        # GET /v1/requests/{id} stores usage at the envelope top level; a failed
+        # state must not lose tokens/cost just because error.usage is absent.
+        usage_payload = usage_fallback
     attempts = error.get("attempts")
     latency = error.get("latency_ms")
     status = error.get("provider_status")
@@ -178,10 +199,10 @@ def _error_from_payload(payload: Mapping[str, Any], *, request_attempted: bool) 
         retryable=bool(error.get("retryable")),
         detail=detail if isinstance(detail, dict) else {},
         request_attempted=bool(error.get("request_attempted", request_attempted)),
-        provider_status=status if isinstance(status, int) else None,
+        provider_status=status if isinstance(status, int) and not isinstance(status, bool) else None,
         usage=AiUsage.from_payload(usage_payload) if isinstance(usage_payload, dict) else None,
-        attempts=max(0, int(attempts or 0)),
-        latency_ms=max(0, int(latency or 0)),
+        attempts=_int_or_zero(attempts),
+        latency_ms=_int_or_zero(latency),
     )
 
 
@@ -328,7 +349,7 @@ class HttpAiRuntimeClient:
                 if request.stream:
                     return await self._stream(request, callbacks, state)
                 return await self._post(request, callbacks, state)
-        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
             raise transport_error(request_attempted=False) from exc
         except (httpx.HTTPError, TimeoutError) as exc:
             if not state["attempted"]:
@@ -385,6 +406,11 @@ class HttpAiRuntimeClient:
         error: AiRuntimeError | None = None
         text_parts: list[str] = []
         degraded: str | None = None
+        # The POST is dispatched before httpx awaits response headers. Mark it
+        # first: a reset while waiting for headers still needs GET
+        # reconciliation. Genuine connect refused/timeouts keep their
+        # not-attempted semantics in _generate_once.
+        state["attempted"] = True
         async with self._http().stream(
             "POST",
             "/v1/generate",
@@ -392,7 +418,6 @@ class HttpAiRuntimeClient:
             json=request.body(),
             timeout=self._request_timeout(request),
         ) as response:
-            state["attempted"] = True
             if response.status_code >= 500 and response.status_code != 503:
                 return await self._reconcile(request)
             if response.status_code >= 400:
@@ -506,7 +531,11 @@ class HttpAiRuntimeClient:
                 usage=usage,
             )
         if state == "failed":
-            raise _error_from_payload({**payload, "ok": False}, request_attempted=True)
+            raise _error_from_payload(
+                {**payload, "ok": False},
+                request_attempted=True,
+                usage_fallback=payload.get("usage"),
+            )
         if state == "cancelled":
             error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
             detail = error.get("detail") if isinstance(error.get("detail"), dict) else {}

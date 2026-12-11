@@ -13,6 +13,7 @@ or the ledger.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -74,6 +75,45 @@ _SAFE_DETAIL_KEYS: frozenset[str] = frozenset(
         "protocol_version",
     }
 )
+
+_SAFE_REASONS: frozenset[str] = frozenset(
+    {
+        "empty_response",
+        "invalid_json",
+        "tool_not_called",
+        "tool_arguments_invalid",
+        "tool_protocol_violation",
+        "runtime_error",
+        "stream_encoding",
+        "stream_frame_too_large",
+        "stream_too_large",
+        "envelope",
+        "sse_data",
+        "contract_schema_too_large",
+        "contract_missing_document_ids",
+        "request_id_mismatch",
+        "ai_group_detail_too_large",
+        "fake_missing_script",
+        "fake_empty_script",
+    }
+)
+_SAFE_CANCEL_REASONS: frozenset[str] = frozenset({"user", "deadline", "shutdown"})
+_SAFE_OUTCOMES: frozenset[str] = frozenset({"unknown", "cancelled"})
+_SAFE_RECONCILIATION: frozenset[str] = frozenset(
+    {"running", "unknown", "completed_no_payload", "completed", "failed", "cancelled", "http_error", "state_lost"}
+)
+_KNOWN_CODES: frozenset[str] = frozenset(RUNTIME_ERROR_CODES) | frozenset(TRANSPORT_ERROR_CODES) | PYTHON_PASSTHROUGH
+_SECRET_MARKERS: tuple[str, ...] = (
+    "sk-",
+    "canary",
+    "bearer",
+    "authorization",
+    "api_key",
+    "x-api-key",
+    "secret",
+)
+_MAX_VIOLATIONS = 8
+_MAX_DETAIL_BYTES = 4096
 
 
 @dataclass(frozen=True)
@@ -201,21 +241,146 @@ _FIXED_RETRYABILITY: dict[str, bool] = {
 }
 
 
+def _raw_detail(exc: AiRuntimeError) -> dict[str, Any]:
+    return exc.detail if isinstance(exc.detail, dict) else {}
+
+
+def _non_negative_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, parsed)
+
+
 def _safe_detail(exc: AiRuntimeError) -> dict[str, Any]:
-    detail = {
-        "runtime_code": exc.code,
-        "request_attempted": exc.request_attempted,
-        "attempts": exc.attempts,
-        "latency_ms": exc.latency_ms,
+    runtime_code = exc.code if exc.code in _KNOWN_CODES else "INTERNAL"
+    detail: dict[str, Any] = {
+        "runtime_code": runtime_code,
+        "request_attempted": bool(exc.request_attempted),
+        "attempts": _non_negative_int(exc.attempts),
+        "latency_ms": _non_negative_int(exc.latency_ms),
     }
-    if exc.provider_status is not None:
+    if isinstance(exc.provider_status, int) and not isinstance(exc.provider_status, bool):
         detail["provider_status"] = exc.provider_status
-    for key, value in exc.detail.items():
-        if key in _SAFE_DETAIL_KEYS:
-            detail[key] = value
+    for key, value in _raw_detail(exc).items():
+        if key not in _SAFE_DETAIL_KEYS or key == "provider_status":
+            continue
+        sanitized = _sanitize_detail_field(key, value)
+        if sanitized is not None:
+            detail[key] = sanitized
     if exc.usage is not None:
         detail["usage"] = exc.usage.as_dict()
     return detail
+
+
+def _sanitize_detail_field(key: str, value: Any) -> Any:
+    """Shape/enum check plus recursive redaction for one whitelisted field."""
+    if key == "reason":
+        text = _redact_text(value)
+        return text if text in _SAFE_REASONS else "runtime_error"
+    if key == "cancel_reason":
+        text = _redact_text(value)
+        return text if text in _SAFE_CANCEL_REASONS else "user"
+    if key == "outcome":
+        text = _redact_text(value)
+        return text if text in _SAFE_OUTCOMES else None
+    if key == "reconciliation":
+        text = _redact_text(value)
+        return text if text in _SAFE_RECONCILIATION else None
+    if key == "violations":
+        return _sanitize_violations(value)
+    if key == "provider_status":
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+    if key in {"retry_after_ms", "tool_calls", "protocol_version"}:
+        if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 600000:
+            return value
+        return None
+    if key == "has_reasoning_content":
+        return value if isinstance(value, bool) else None
+    if key == "tool_name":
+        text = _redact_text(value)
+        return text[:120] if text else None
+    if key == "group_key":
+        text = _redact_text(value)
+        return text[:120] if text else None
+    if key == "finish_reason":
+        return _redact_text(value)
+    return None
+
+
+def _sanitize_violations(value: Any) -> list[dict[str, Any]] | None:
+    if not isinstance(value, list):
+        return None
+    cleaned: list[dict[str, Any]] = []
+    for item in value[:_MAX_VIOLATIONS]:
+        if not isinstance(item, dict):
+            continue
+        entry: dict[str, Any] = {}
+        for index, (key, raw) in enumerate(item.items()):
+            if index >= 16:
+                break
+            safe_key = _redact_text(key) or "field"
+            entry[safe_key] = _sanitize_value(raw)
+        cleaned.append(entry)
+    return cleaned
+
+
+def _sanitize_value(value: Any, depth: int = 0) -> Any:
+    if depth > 4:
+        return "[truncated]"
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return max(-(2**31), min(2**31 - 1, value))
+    if isinstance(value, float):
+        return value if value == value and value not in {float("inf"), float("-inf")} else None
+    if isinstance(value, str):
+        return _redact_text(value)
+    if isinstance(value, list):
+        return [_sanitize_value(item, depth + 1) for item in value[:8]]
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for index, (key, item) in enumerate(value.items()):
+            if index >= 16:
+                break
+            cleaned[_redact_text(str(key)) or "key"] = _sanitize_value(item, depth + 1)
+        return cleaned
+    return "[truncated]"
+
+
+def _redact_text(value: Any) -> str:
+    text = str(value)
+    lowered = text.lower()
+    if any(marker in lowered for marker in _SECRET_MARKERS):
+        return "[redacted]"
+    return text[:300]
+
+
+def _bounded_detail(detail: dict[str, Any]) -> dict[str, Any]:
+    raw = json.dumps(detail, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    if len(raw.encode("utf-8")) <= _MAX_DETAIL_BYTES:
+        return detail
+    keep = {
+        key: detail[key]
+        for key in (
+            "runtime_code",
+            "request_attempted",
+            "attempts",
+            "latency_ms",
+            "provider_status",
+            "reason",
+            "outcome",
+            "reconciliation",
+            "cancel_reason",
+            "deadline_limited",
+        )
+        if key in detail
+    }
+    keep["truncated"] = True
+    return keep
 
 
 def map_runtime_error(exc: AiRuntimeError, *, deadline_limited: bool = False) -> CoScienceError:
@@ -229,7 +394,7 @@ def map_runtime_error(exc: AiRuntimeError, *, deadline_limited: bool = False) ->
         target = "DEADLINE_EXCEEDED" if deadline_limited else "MODEL_TIMEOUT"
         detail["deadline_limited"] = deadline_limited
     elif code == "ABORTED":
-        reason = str(exc.detail.get("cancel_reason") or "")
+        reason = _sanitize_detail_field("cancel_reason", _raw_detail(exc).get("cancel_reason"))
         if reason == "deadline":
             target = "DEADLINE_EXCEEDED"
         elif reason == "shutdown":
@@ -242,27 +407,28 @@ def map_runtime_error(exc: AiRuntimeError, *, deadline_limited: bool = False) ->
         target = "MODEL_TIMEOUT" if status >= 500 else "MODEL_REQUEST_REJECTED"
     else:
         target = _RUNTIME_TARGETS.get(code, "INTERNAL_ERROR")
-        if target == "INTERNAL_ERROR" and code not in {"INVALID_REQUEST", "INTERNAL"}:
-            detail["runtime_code"] = code
 
     if target == "MODEL_SCHEMA_VIOLATION":
-        detail.setdefault("reason", _SCHEMA_VIOLATION_REASONS.get(code, "runtime_error"))
+        # Always override a runtime-supplied reason: an unknown value must not
+        # survive into the user-visible problem.
+        detail["reason"] = _SCHEMA_VIOLATION_REASONS.get(code, "runtime_error")
     retryable = _FIXED_RETRYABILITY.get(target)
     if code in {"INVALID_REQUEST", "PROTOCOL_MISMATCH"}:
         # A request Python built illegally or a protocol mismatch is not
         # transient: retrying cannot help.
         retryable = False
-    return CoScienceError(target, detail=detail, retryable=retryable)
+    return CoScienceError(target, detail=_bounded_detail(detail), retryable=retryable)
 
 
 def is_unknown_outcome(exc: AiRuntimeError) -> bool:
     """True when the runtime may have billed a request but lost the outcome."""
     if not exc.request_attempted:
         return False
-    reconciliation = str(exc.detail.get("reconciliation") or "")
+    raw = _raw_detail(exc)
+    reconciliation = str(raw.get("reconciliation") or "")
     if exc.code == "SIDECAR_UNAVAILABLE":
         return True
-    return exc.detail.get("outcome") == "unknown" or reconciliation in {
+    return raw.get("outcome") == "unknown" or reconciliation in {
         "running",
         "unknown",
         "completed_no_payload",

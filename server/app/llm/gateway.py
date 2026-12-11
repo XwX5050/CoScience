@@ -1151,7 +1151,7 @@ class ModelGateway:
                     stage=contract.stage,
                     call_id=call_id,
                     error_code=mapped.code,
-                    runtime_code=exc.code,
+                    runtime_code=mapped.detail.get("runtime_code", "INTERNAL"),
                     provider_mode=provider_mode,
                 )
                 raise mapped from exc

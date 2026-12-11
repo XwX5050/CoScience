@@ -1187,35 +1187,55 @@ def _skeleton_context(stage: str, *, group_kind: str = "", group_keys: Sequence[
     )
 
 
-def _schema_skeleton(contract: GenerationContract) -> Any:
-    stage = contract.stage
+def _skeleton_variants(stage: str) -> list[tuple[str, ContractContext]]:
+    """Every fixed schema/prompt variant, with only dynamic enums emptied.
+
+    Standard card fields and report section keys are static contract material,
+    so their real keys stay in the hash. Aliases, document ids, template keys
+    and matrix dimensions are request data and stay empty.
+    """
     if stage == "paper_card":
-        return {
-            "summary": contract.build_schema(_skeleton_context(stage, group_kind="summary")),
-            "fields": contract.build_schema(_skeleton_context(stage, group_kind="fields")),
-            "template": contract.build_schema(_skeleton_context(stage, group_kind="template")),
-        }
+        variants: list[tuple[str, ContractContext]] = [
+            ("summary", _skeleton_context(stage, group_kind="summary", group_keys=SUMMARY_SLOTS))
+        ]
+        for index, group in enumerate(CARD_FIELD_GROUPS):
+            variants.append(
+                (f"fields:{index}", _skeleton_context(stage, group_kind="fields", group_keys=group))
+            )
+        variants.append(("template", _skeleton_context(stage, group_kind="template")))
+        variants.append(("deps", _skeleton_context(stage, group_kind="deps")))
+        return variants
     if stage == "matrix":
-        return {
-            "cells": contract.build_schema(_skeleton_context(stage, group_kind="cells")),
-            "diffs": contract.build_schema(_skeleton_context(stage, group_kind="diffs")),
-        }
+        return [
+            ("cells", _skeleton_context(stage, group_kind="cells")),
+            ("diffs", _skeleton_context(stage, group_kind="diffs")),
+        ]
     if stage == "materials":
-        return {
-            "cards": contract.build_schema(_skeleton_context(stage, group_kind="cards")),
-            "summary": contract.build_schema(_skeleton_context(stage, group_kind="summary")),
-        }
+        return [
+            ("cards", _skeleton_context(stage, group_kind="cards")),
+            ("summary", _skeleton_context(stage, group_kind="summary")),
+        ]
     if stage == "report":
-        return {
-            "full": contract.build_schema(_skeleton_context(stage, group_kind="report")),
-            "first": contract.build_schema(
-                _skeleton_context(stage, group_kind="report_first", group_keys=REPORT_SECTION_KEYS[:3])
-            ),
-            "second": contract.build_schema(
-                _skeleton_context(stage, group_kind="report_second", group_keys=REPORT_SECTION_KEYS[3:])
-            ),
-        }
-    return contract.build_schema(_skeleton_context(stage))
+        return [
+            ("full", _skeleton_context(stage, group_kind="report", group_keys=REPORT_SECTION_KEYS)),
+            ("first", _skeleton_context(stage, group_kind="report_first", group_keys=REPORT_SECTION_KEYS[:3])),
+            ("second", _skeleton_context(stage, group_kind="report_second", group_keys=REPORT_SECTION_KEYS[3:])),
+        ]
+    return [("default", _skeleton_context(stage))]
+
+
+def _schema_skeleton(contract: GenerationContract) -> dict[str, Any]:
+    return {
+        name: contract.build_schema(context)
+        for name, context in _skeleton_variants(contract.stage)
+    }
+
+
+def _prompt_skeleton(contract: GenerationContract) -> Any:
+    variants = _skeleton_variants(contract.stage)
+    if len(variants) == 1:
+        return contract.system_prompt(variants[0][1])
+    return {name: contract.system_prompt(context) for name, context in variants}
 
 
 def contract_hash(stage: str, version: str | None = None) -> str:
@@ -1224,7 +1244,7 @@ def contract_hash(stage: str, version: str | None = None) -> str:
         "stage": contract.stage,
         "version": contract.version,
         "tool_names": list(TOOL_NAMES_BY_STAGE[contract.stage]),
-        "system_prompt": contract.system_prompt(_skeleton_context(stage)),
+        "system_prompt": _prompt_skeleton(contract),
         "schema_skeleton": _schema_skeleton(contract),
     }
     return hashlib.sha256(canonical(payload).encode("utf-8")).hexdigest()
@@ -1232,8 +1252,7 @@ def contract_hash(stage: str, version: str | None = None) -> str:
 
 def system_prompt_hash(stage: str, version: str | None = None) -> str:
     contract = get_contract(stage, version)
-    prompt = contract.system_prompt(_skeleton_context(stage))
-    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+    return hashlib.sha256(canonical(_prompt_skeleton(contract)).encode("utf-8")).hexdigest()
 
 
 def stage_fingerprint(stage: str) -> str:

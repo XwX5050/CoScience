@@ -83,19 +83,83 @@ def test_card_budget_splits_standard_groups_to_single_fields() -> None:
     assert all(plan.length_recovery for plan in field_plans)
 
 
-def test_card_dependency_waves_run_after_ready_fields() -> None:
-    fields = template_fields(5, dependents=2)
-    fields[-1]["depends_on"] = ["k3"]
-    plans = plan_card_groups(document_id="doc_1", template_fields=fields)
-    deps = [plan for plan in plans if plan.group_kind == "deps"]
+def test_card_dependency_waits_for_completed_values_then_replans() -> None:
+    fields = [
+        {"key": "base", "source": "body", "depends_on": []},
+        {"key": "dependent", "source": "body", "depends_on": ["base"]},
+        {"key": "second", "source": "methods", "depends_on": ["base"]},
+    ]
+    first = plan_card_groups(document_id="doc_1", template_fields=fields)
+    template_keys = [key for plan in first if plan.group_kind == "template" for key in plan.group_keys]
+    assert template_keys == ["base"]
+    assert [plan for plan in first if plan.group_kind == "deps"] == []
+
+    completed = {"base": {"text": "基础值"}}
+    second = plan_card_groups(document_id="doc_1", template_fields=fields, completed_values=completed)
+    assert [key for plan in second if plan.group_kind == "template" for key in plan.group_keys] == []
+    deps = [plan for plan in second if plan.group_kind == "deps"]
+    assert [key for plan in deps for key in plan.group_keys] == ["dependent", "second"]
+    for plan in deps:
+        for _key, values in plan.depends_on_values.items():
+            assert values == {"base": {"text": "基础值"}}
+            assert all(value is not None for value in values.values())
+
+    completed["dependent"] = {"text": "已完成"}
+    third = plan_card_groups(document_id="doc_1", template_fields=fields, completed_values=completed)
+    third_keys = [key for plan in third for key in plan.group_keys]
+    assert "dependent" not in third_keys
+    assert [key for plan in third if plan.group_kind == "deps" for key in plan.group_keys] == ["second"]
+
+
+def test_card_dependency_wave_executes_after_earlier_group_values_arrive() -> None:
+    fields = [
+        {"key": "base", "source": "body", "depends_on": []},
+        {"key": "dependent", "source": "body", "depends_on": ["base"]},
+    ]
+    completed: dict[str, dict[str, str]] = {}
+    deps = []
+    for _ in range(5):
+        plans = plan_card_groups(document_id="doc_1", template_fields=fields, completed_values=completed)
+        deps = [plan for plan in plans if plan.group_kind == "deps"]
+        if deps:
+            break
+        template_plans = [plan for plan in plans if plan.group_kind == "template"]
+        assert template_plans
+        for plan in template_plans:
+            for key in plan.group_keys:
+                completed[key] = {"text": f"值是 {key}"}
     assert deps
-    levels = sorted({plan.group_key.split(":")[1] for plan in deps})
-    assert levels == ["0", "1"]
-    all_dep_keys = [key for plan in deps for key in plan.group_keys]
-    assert sorted(all_dep_keys) == ["k3", "k4"]
-    assert deps[0].depends_on_values["k3"] == {"k0": None}
-    assert deps[-1].depends_on_values["k4"] == {"k3": None}
-    assert all(plan.group_kind == "deps" for plan in plans[-len(deps) :])
+    assert deps[0].group_keys == ("dependent",)
+    assert deps[0].depends_on_values == {"dependent": {"base": {"text": "值是 base"}}}
+
+
+def test_card_dependent_with_one_missing_dependency_is_not_scheduled() -> None:
+    fields = [
+        {"key": "a", "source": "body", "depends_on": []},
+        {"key": "b", "source": "body", "depends_on": []},
+        {"key": "combo", "source": "body", "depends_on": ["a", "b"]},
+    ]
+    partial = plan_card_groups(
+        document_id="doc_1",
+        template_fields=fields,
+        completed_values={"a": {"text": "A"}},
+    )
+    assert [plan for plan in partial if plan.group_kind == "deps"] == []
+    empty_value = plan_card_groups(
+        document_id="doc_1",
+        template_fields=fields,
+        completed_values={"a": {"text": "A"}, "b": None},
+    )
+    assert [plan for plan in empty_value if plan.group_kind == "deps"] == []
+    full = plan_card_groups(
+        document_id="doc_1",
+        template_fields=fields,
+        completed_values={"a": {"text": "A"}, "b": {"text": "B"}},
+    )
+    deps = [plan for plan in full if plan.group_kind == "deps"]
+    assert deps
+    assert deps[0].group_keys == ("combo",)
+    assert deps[0].depends_on_values == {"combo": {"a": {"text": "A"}, "b": {"text": "B"}}}
 
 
 def test_card_bisection_halves_then_recovers_once() -> None:
