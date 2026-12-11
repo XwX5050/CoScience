@@ -304,3 +304,129 @@ def test_cancel_and_reconciliation_enums_reject_unknown_values() -> None:
     assert "reconciliation" not in unresolved.detail
     assert "outcome" not in unresolved.detail
     assert "canary" not in repr(unresolved.to_problem())
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "apiKey",
+        "API_KEY",
+        "x-api-key",
+        "Authorization",
+        "X-CoScience-Token",
+        "X-CoScience-AI-Token",
+        "token",
+        "access_token",
+        "refreshToken",
+        "password",
+        "clientSecret",
+    ],
+)
+def test_sensitive_key_names_redact_arbitrary_values(key: str) -> None:
+    mapped = map_runtime_error(
+        AiRuntimeError(
+            "TOOL_ARGUMENTS_INVALID",
+            detail={"violations": [{"actual": {key: "plain-value-123"}}]},
+        )
+    )
+    assert "plain-value-123" not in repr(mapped.to_problem())
+
+
+def test_sensitive_key_at_the_violation_entry_level_is_redacted() -> None:
+    mapped = map_runtime_error(
+        AiRuntimeError(
+            "TOOL_ARGUMENTS_INVALID",
+            detail={"violations": [{"apiKey": "plain-direct-value"}]},
+        )
+    )
+    assert "plain-direct-value" not in repr(mapped.to_problem())
+
+
+def test_sensitive_key_redaction_is_recursive_and_covers_assignments() -> None:
+    mapped = map_runtime_error(
+        AiRuntimeError(
+            "TOOL_ARGUMENTS_INVALID",
+            detail={
+                "violations": [
+                    {
+                        "actual": {
+                            "outer": [
+                                {"apiKey": "plain-value-a"},
+                                {"nested": {"X-CoScience-Token": "plain-value-b"}},
+                            ]
+                        }
+                    },
+                    {"field": "apiKey=plain-value-c"},
+                    {"field": "token: plain-value-d"},
+                    {"field": "Authorization=Basic plain-value-e"},
+                ]
+            },
+        )
+    )
+    text = repr(mapped.to_problem())
+    for value in ("plain-value-a", "plain-value-b", "plain-value-c", "plain-value-d", "plain-value-e"):
+        assert value not in text
+
+
+def test_numeric_fields_are_bounded_and_final_detail_is_hard_capped() -> None:
+    huge = int("9" * 4000)
+    oversized = {
+        "violations": [
+            {"actual": {f"key{index}": "x" * 300 for index in range(16)}}
+            for _ in range(8)
+        ]
+    }
+    mapped = map_runtime_error(
+        AiRuntimeError(
+            "INTERNAL",
+            detail=oversized,
+            request_attempted=True,
+            attempts=huge,
+            latency_ms=huge,
+            provider_status=huge,
+            usage=AiUsage(input=huge, output=huge, total_tokens=huge, cost_usd=huge),
+        )
+    )
+    serialized = json.dumps(mapped.detail, ensure_ascii=False, sort_keys=True, default=str).encode()
+    assert len(serialized) <= 4096
+    assert mapped.detail["truncated"] is True
+    assert mapped.detail["attempts"] == 1_000_000
+    assert mapped.detail["latency_ms"] == 1_000_000
+    assert "provider_status" not in mapped.detail
+    assert "9" * 100 not in serialized.decode()
+
+
+def test_provider_status_outside_http_range_is_dropped() -> None:
+    assert "provider_status" not in map_runtime_error(AiRuntimeError("INTERNAL", provider_status=99)).detail
+    assert "provider_status" not in map_runtime_error(AiRuntimeError("INTERNAL", provider_status=600)).detail
+    assert map_runtime_error(AiRuntimeError("INTERNAL", provider_status=503)).detail["provider_status"] == 503
+
+
+def test_non_finite_numeric_fields_are_zeroed() -> None:
+    mapped = map_runtime_error(
+        AiRuntimeError(
+            "INTERNAL",
+            attempts=float("inf"),
+            latency_ms=float("nan"),
+            usage=AiUsage(input=float("inf"), cost_usd=float("inf")),
+        )
+    )
+    assert mapped.detail["attempts"] == 0
+    assert mapped.detail["latency_ms"] == 0
+    assert mapped.detail["usage"]["input"] == 0
+    assert mapped.detail["usage"]["cost_usd"] is None
+
+
+def test_oversized_integer_digits_do_not_break_sanitization() -> None:
+    huge = 10**5000
+    mapped = map_runtime_error(
+        AiRuntimeError(
+            "INTERNAL",
+            detail={"violations": [{"actual": {huge: "plain", "value": huge}}]},
+            attempts=huge,
+            provider_status=huge,
+        )
+    )
+    serialized = json.dumps(mapped.detail, ensure_ascii=False, sort_keys=True, default=str).encode()
+    assert len(serialized) <= 4096
+    assert "9" * 100 not in serialized.decode()

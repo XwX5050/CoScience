@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy import select
 
 from app.ai.checkpoints import CheckpointStore
+from app.ai.grouping import plan_card_groups
 from app.config import Settings
 from app.db import Database
 from app.errors import CoScienceError
@@ -265,3 +266,47 @@ def test_stage_meta_merge_does_not_clobber_groups(tmp_path) -> None:
     with db.session() as session:
         steps = list(session.execute(select(TaskStep)).scalars())
     assert len(steps) == 1
+
+
+def test_multi_level_dependency_checkpoints_keep_every_depth(tmp_path) -> None:
+    store, db = make_store(tmp_path)
+    fields = [
+        {"key": "a", "source": "body", "depends_on": []},
+        {"key": "b", "source": "body", "depends_on": ["a"]},
+        {"key": "c", "source": "body", "depends_on": ["b"]},
+    ]
+    completed: dict[str, dict[str, str]] = {}
+    recorded: list[str] = []
+    for _ in range(6):
+        plans = plan_card_groups(
+            document_id="doc_1",
+            template_fields=fields,
+            completed_values=completed,
+        )
+        deps = [plan for plan in plans if plan.group_kind == "deps"]
+        if deps:
+            plan = deps[0]
+            store.record_success(
+                "paper_card",
+                plan.group_key,
+                group_hash=f"hash-{plan.group_key}",
+                result={"document_id": "doc_1", "fields": {key: [] for key in plan.group_keys}},
+                contract_version="paper_card.tool_v1",
+                model_id="m1",
+            )
+            recorded.append(plan.group_key)
+            for key in plan.group_keys:
+                completed[key] = {"text": key}
+            continue
+        templates = [plan for plan in plans if plan.group_kind == "template"]
+        if not templates:
+            break
+        for plan in templates:
+            for key in plan.group_keys:
+                completed[key] = {"text": key}
+    assert recorded == ["deps:1:0", "deps:2:0"]
+    resumed = CheckpointStore(db, "s1")
+    assert resumed.group("paper_card", "deps:1:0") is not None
+    assert resumed.group("paper_card", "deps:2:0") is not None
+    assert resumed.reusable("paper_card", "deps:1:0", expected_hash="hash-deps:1:0") is not None
+    assert resumed.reusable("paper_card", "deps:2:0", expected_hash="hash-deps:2:0") is not None

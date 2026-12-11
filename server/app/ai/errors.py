@@ -14,6 +14,7 @@ or the ledger.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -114,6 +115,39 @@ _SECRET_MARKERS: tuple[str, ...] = (
 )
 _MAX_VIOLATIONS = 8
 _MAX_DETAIL_BYTES = 4096
+_MAX_COUNTER = 1_000_000
+_MAX_COST_USD = 1_000_000.0
+_MAX_STATUS = 599
+
+# Key-aware credential lookup: remove separators and lowercase, so ``apiKey``,
+# ``API_KEY``, ``x-api-key`` and ``X-CoScience-Token`` all match.
+_SENSITIVE_KEYS: frozenset[str] = frozenset(
+    {
+        "apikey",
+        "xapikey",
+        "authorization",
+        "xcosciencetoken",
+        "xcoscienceaitoken",
+        "token",
+        "accesstoken",
+        "refreshtoken",
+        "secret",
+        "clientsecret",
+        "apisecret",
+        "password",
+        "passwd",
+        "privatekey",
+        "credential",
+        "credentials",
+    }
+)
+_KEY_SEPARATORS = re.compile(r"[^a-z0-9]+")
+# Credential assignments embedded in free text: ``apiKey=plain``,
+# ``token: plain``, ``Authorization: Bearer ...``.
+_CREDENTIAL_ASSIGNMENT = re.compile(
+    r"(?i)(api[_-]?key|x[_-]?api[_-]?key|authorization|x[_-]?coscience[a-z_-]*token|"
+    r"access[_-]?token|refresh[_-]?token|token|secret|password)\s*[:=]\s*\S+"
+)
 
 
 @dataclass(frozen=True)
@@ -250,7 +284,7 @@ def _non_negative_int(value: Any) -> int:
         return 0
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
     return max(0, parsed)
 
@@ -260,55 +294,82 @@ def _safe_detail(exc: AiRuntimeError) -> dict[str, Any]:
     detail: dict[str, Any] = {
         "runtime_code": runtime_code,
         "request_attempted": bool(exc.request_attempted),
-        "attempts": _non_negative_int(exc.attempts),
-        "latency_ms": _non_negative_int(exc.latency_ms),
+        "attempts": _bounded_int(exc.attempts),
+        "latency_ms": _bounded_int(exc.latency_ms),
     }
-    if isinstance(exc.provider_status, int) and not isinstance(exc.provider_status, bool):
-        detail["provider_status"] = exc.provider_status
+    provider_status = _safe_provider_status(exc.provider_status)
+    if provider_status is not None:
+        detail["provider_status"] = provider_status
     for key, value in _raw_detail(exc).items():
         if key not in _SAFE_DETAIL_KEYS or key == "provider_status":
             continue
         sanitized = _sanitize_detail_field(key, value)
         if sanitized is not None:
             detail[key] = sanitized
-    if exc.usage is not None:
-        detail["usage"] = exc.usage.as_dict()
+    if isinstance(exc.usage, AiUsage):
+        detail["usage"] = _safe_usage(exc.usage)
     return detail
+
+
+def _text_field(value: Any) -> str | None:
+    """Only a real string is a diagnostic text; objects must not be stringified."""
+    return _redact_text(value) if isinstance(value, str) else None
 
 
 def _sanitize_detail_field(key: str, value: Any) -> Any:
     """Shape/enum check plus recursive redaction for one whitelisted field."""
     if key == "reason":
-        text = _redact_text(value)
+        text = _text_field(value)
         return text if text in _SAFE_REASONS else "runtime_error"
     if key == "cancel_reason":
-        text = _redact_text(value)
+        text = _text_field(value)
         return text if text in _SAFE_CANCEL_REASONS else "user"
     if key == "outcome":
-        text = _redact_text(value)
+        text = _text_field(value)
         return text if text in _SAFE_OUTCOMES else None
     if key == "reconciliation":
-        text = _redact_text(value)
+        text = _text_field(value)
         return text if text in _SAFE_RECONCILIATION else None
     if key == "violations":
         return _sanitize_violations(value)
     if key == "provider_status":
-        return value if isinstance(value, int) and not isinstance(value, bool) else None
+        return _safe_provider_status(value)
     if key in {"retry_after_ms", "tool_calls", "protocol_version"}:
-        if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 600000:
-            return value
-        return None
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 600000:
+            return None
+        return value
     if key == "has_reasoning_content":
         return value if isinstance(value, bool) else None
     if key == "tool_name":
-        text = _redact_text(value)
+        text = _text_field(value)
         return text[:120] if text else None
     if key == "group_key":
-        text = _redact_text(value)
+        text = _text_field(value)
         return text[:120] if text else None
     if key == "finish_reason":
-        return _redact_text(value)
+        return _text_field(value)
     return None
+
+
+def _stringify(value: Any) -> str:
+    try:
+        return str(value)
+    except (ValueError, OverflowError):
+        return "[truncated]"
+
+
+def _normalized_key(key: Any) -> str:
+    return _KEY_SEPARATORS.sub("", _stringify(key).lower())
+
+
+def _is_sensitive_key(key: Any) -> bool:
+    return _normalized_key(key) in _SENSITIVE_KEYS
+
+
+def _sanitize_keyed_value(key: Any, value: Any, depth: int = 0) -> Any:
+    if _is_sensitive_key(key):
+        return "[redacted]"
+    return _sanitize_value(value, depth)
 
 
 def _sanitize_violations(value: Any) -> list[dict[str, Any]] | None:
@@ -323,7 +384,7 @@ def _sanitize_violations(value: Any) -> list[dict[str, Any]] | None:
             if index >= 16:
                 break
             safe_key = _redact_text(key) or "field"
-            entry[safe_key] = _sanitize_value(raw)
+            entry[safe_key] = _sanitize_keyed_value(key, raw)
         cleaned.append(entry)
     return cleaned
 
@@ -346,22 +407,63 @@ def _sanitize_value(value: Any, depth: int = 0) -> Any:
         for index, (key, item) in enumerate(value.items()):
             if index >= 16:
                 break
-            cleaned[_redact_text(str(key)) or "key"] = _sanitize_value(item, depth + 1)
+            safe_key = _redact_text(key) or "key"
+            cleaned[safe_key] = _sanitize_keyed_value(key, item, depth + 1)
         return cleaned
     return "[truncated]"
 
 
 def _redact_text(value: Any) -> str:
-    text = str(value)
+    text = _stringify(value)
     lowered = text.lower()
+    if _CREDENTIAL_ASSIGNMENT.search(text):
+        return "[redacted]"
     if any(marker in lowered for marker in _SECRET_MARKERS):
         return "[redacted]"
     return text[:300]
 
 
+def _bounded_int(value: Any, *, maximum: int = _MAX_COUNTER) -> int:
+    parsed = _non_negative_int(value)
+    return min(parsed, maximum)
+
+
+def _safe_provider_status(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 100 <= value <= _MAX_STATUS else None
+
+
+def _safe_cost(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        cost = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if cost != cost or cost < 0 or cost > _MAX_COST_USD:
+        return None
+    return cost
+
+
+def _safe_usage(usage: Any) -> dict[str, Any]:
+    return {
+        "input": _bounded_int(usage.input),
+        "output": _bounded_int(usage.output),
+        "cache_read": _bounded_int(usage.cache_read),
+        "cache_write": _bounded_int(usage.cache_write),
+        "reasoning": _bounded_int(usage.reasoning),
+        "total_tokens": _bounded_int(usage.total_tokens),
+        "cost_usd": _safe_cost(usage.cost_usd),
+    }
+
+
+def _serialize_detail(detail: dict[str, Any]) -> bytes:
+    return json.dumps(detail, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+
+
 def _bounded_detail(detail: dict[str, Any]) -> dict[str, Any]:
-    raw = json.dumps(detail, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
-    if len(raw.encode("utf-8")) <= _MAX_DETAIL_BYTES:
+    if len(_serialize_detail(detail)) <= _MAX_DETAIL_BYTES:
         return detail
     keep = {
         key: detail[key]
@@ -380,6 +482,24 @@ def _bounded_detail(detail: dict[str, Any]) -> dict[str, Any]:
         if key in detail
     }
     keep["truncated"] = True
+    for optional in (
+        "provider_status",
+        "reason",
+        "outcome",
+        "reconciliation",
+        "cancel_reason",
+        "deadline_limited",
+    ):
+        if len(_serialize_detail(keep)) <= _MAX_DETAIL_BYTES:
+            return keep
+        keep.pop(optional, None)
+    if len(_serialize_detail(keep)) > _MAX_DETAIL_BYTES:
+        # Last-resort minimal shape; every value is small and bounded.
+        keep = {
+            "runtime_code": str(keep.get("runtime_code") or "INTERNAL")[:20],
+            "request_attempted": bool(keep.get("request_attempted")),
+            "truncated": True,
+        }
     return keep
 
 
@@ -403,7 +523,7 @@ def map_runtime_error(exc: AiRuntimeError, *, deadline_limited: bool = False) ->
             target = "CANCELLED"
         detail["cancel_reason"] = reason or "user"
     elif code == "PROVIDER_REJECTED":
-        status = exc.provider_status or 0
+        status = _safe_provider_status(exc.provider_status) or 0
         target = "MODEL_TIMEOUT" if status >= 500 else "MODEL_REQUEST_REJECTED"
     else:
         target = _RUNTIME_TARGETS.get(code, "INTERNAL_ERROR")

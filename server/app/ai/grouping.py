@@ -177,37 +177,58 @@ def plan_card_groups(
     # Only fields whose every dependency already has a concrete value may be
     # dispatched. A dependency produced by this same planning pass is not in
     # ``completed`` yet, so the dependent field waits for the re-plan.
-    dependent = [
-        field
+    #
+    # The group key uses the depth in the full template dependency graph
+    # (``deps:<depth>:<n>``), not the current ready set: a -> b -> c must keep
+    # b's checkpoint when c is planned on the next pass.
+    depths = _dependency_depths(ordered)
+    deps_by_key = {
+        str(field.get("key") or ""): _depends_on(field)
         for field in ordered
-        if str(field.get("key") or "") not in carried
-        and _depends_on(field)
-        and all(completed.get(dependency) is not None for dependency in _depends_on(field))
-    ]
-    dependency_index = 0
-    for source in _ordered_sources(dependent):
-        keys = [str(field["key"]) for field in dependent if _source(field) == source and field.get("key")]
-        if not keys:
+        if field.get("key")
+    }
+    depth_groups: dict[int, list[Mapping[str, Any]]] = {}
+    for item in ordered:
+        key = str(item.get("key") or "")
+        if key and _depends_on(item):
+            depth_groups.setdefault(depths.get(key, 0), []).append(item)
+    pending_chunks: list[tuple[int, int, tuple[str, ...]]] = []
+    for depth in sorted(depth_groups):
+        dependency_index = 0
+        fields = depth_groups[depth]
+        for source in _ordered_sources(fields):
+            keys = [str(field["key"]) for field in fields if _source(field) == source and field.get("key")]
+            if not keys:
+                continue
+            for chunk in _bounded_chunks(keys, PER_TEMPLATE_FIELD_TOKENS, budget, max_items=MAX_TEMPLATE_FIELDS_PER_GROUP):
+                pending_chunks.append((depth, dependency_index, chunk))
+                dependency_index += 1
+    for depth, index, chunk in pending_chunks:
+        pending = [key for key in chunk if key not in carried]
+        if not pending:
             continue
-        for chunk in _bounded_chunks(keys, PER_TEMPLATE_FIELD_TOKENS, budget, max_items=MAX_TEMPLATE_FIELDS_PER_GROUP):
-            dependency_values = {
-                str(field["key"]): {dependency: completed[dependency] for dependency in _depends_on(field)}
-                for field in dependent
-                if str(field.get("key") or "") in chunk
-            }
-            plans.append(
-                GroupPlan(
-                    stage="paper_card",
-                    group_key=f"deps:0:{dependency_index}",
-                    group_kind="deps",
-                    tool_name="submit_card_group",
-                    document_ids=(document_id,),
-                    group_keys=chunk,
-                    length_recovery=len(chunk) == 1,
-                    depends_on_values=dependency_values,
-                )
+        if not all(
+            completed.get(dependency) is not None
+            for key in pending
+            for dependency in deps_by_key.get(key, [])
+        ):
+            continue
+        dependency_values = {
+            key: {dependency: completed[dependency] for dependency in deps_by_key.get(key, [])}
+            for key in pending
+        }
+        plans.append(
+            GroupPlan(
+                stage="paper_card",
+                group_key=f"deps:{depth}:{index}",
+                group_kind="deps",
+                tool_name="submit_card_group",
+                document_ids=(document_id,),
+                group_keys=tuple(pending),
+                length_recovery=len(pending) == 1,
+                depends_on_values=dependency_values,
             )
-            dependency_index += 1
+        )
     return plans
 
 
@@ -229,6 +250,41 @@ def _depends_on(field: Mapping[str, Any]) -> list[str]:
     if not isinstance(value, list):
         return []
     return [str(item) for item in value if isinstance(item, str)]
+
+
+def _dependency_depths(fields: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """Depth of every template field in the full dependency graph.
+
+    A field with no in-template dependency is depth 0; each dependent field is
+    one more than its deepest dependency. The graph is independent of
+    ``completed_values``, so re-planning never renumbers an existing
+    checkpoint key. A malformed cycle falls back to depth 0 instead of hanging.
+    """
+    keys = {str(field.get("key") or "") for field in fields if field.get("key")}
+    deps_by_key = {
+        str(field.get("key") or ""): [dep for dep in _depends_on(field) if dep in keys]
+        for field in fields
+        if field.get("key")
+    }
+    depths: dict[str, int] = {}
+    visiting: set[str] = set()
+
+    def visit(key: str) -> int:
+        if key in depths:
+            return depths[key]
+        if key in visiting:
+            return 0
+        visiting.add(key)
+        depth = 0
+        for dependency in deps_by_key.get(key, []):
+            depth = max(depth, 1 + visit(dependency))
+        visiting.discard(key)
+        depths[key] = depth
+        return depth
+
+    for key in keys:
+        visit(key)
+    return depths
 
 
 def bisect_card_group(plan: GroupPlan) -> list[GroupPlan]:

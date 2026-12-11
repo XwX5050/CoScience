@@ -129,8 +129,39 @@ def test_card_dependency_wave_executes_after_earlier_group_values_arrive() -> No
             for key in plan.group_keys:
                 completed[key] = {"text": f"值是 {key}"}
     assert deps
+    assert deps[0].group_key == "deps:1:0"
     assert deps[0].group_keys == ("dependent",)
     assert deps[0].depends_on_values == {"dependent": {"base": {"text": "值是 base"}}}
+
+
+def test_card_multi_level_dependency_keys_follow_template_depth() -> None:
+    fields = [
+        {"key": "a", "source": "body", "depends_on": []},
+        {"key": "b", "source": "body", "depends_on": ["a"]},
+        {"key": "c", "source": "body", "depends_on": ["b"]},
+    ]
+    first = plan_card_groups(document_id="doc_1", template_fields=fields)
+    assert [plan.group_key for plan in first if plan.group_kind == "template"] == ["template:0"]
+    assert [plan for plan in first if plan.group_kind == "deps"] == []
+
+    second = plan_card_groups(
+        document_id="doc_1",
+        template_fields=fields,
+        completed_values={"a": {"text": "A"}},
+    )
+    assert [plan.group_key for plan in second if plan.group_kind == "deps"] == ["deps:1:0"]
+    assert [plan.group_keys for plan in second if plan.group_kind == "deps"] == [("b",)]
+
+    third = plan_card_groups(
+        document_id="doc_1",
+        template_fields=fields,
+        completed_values={"a": {"text": "A"}, "b": {"text": "B"}},
+    )
+    assert [plan.group_key for plan in third if plan.group_kind == "deps"] == ["deps:2:0"]
+    assert [plan.group_keys for plan in third if plan.group_kind == "deps"] == [("c",)]
+    assert [plan.group_key for plan in third if plan.group_kind == "deps"] != [
+        plan.group_key for plan in second if plan.group_kind == "deps"
+    ]
 
 
 def test_card_dependent_with_one_missing_dependency_is_not_scheduled() -> None:
