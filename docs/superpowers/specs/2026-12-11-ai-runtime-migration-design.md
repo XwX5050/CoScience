@@ -1,15 +1,15 @@
-# AI 生成内核统一迁移设计（Pi Runtime，AISPEC12）
+# AI 生成内核一次性统一切换设计（Pi Runtime，AISPEC12）
 
 | 项 | 值 |
 |---|---|
-| 状态 | 已定稿，可实施 |
-| 日期 | 2026-12-11 |
+| 状态 | 已定稿，可实施（一次性完整切换） |
+| 日期 | 2026-12-11（初版）；2026-12-12（按审阅意见改为一次性完整切换） |
 | 依赖 | M11《AIRUNTIME11 generation kernel survey》 |
 | 目标版本 | CoScience 0.2.0 |
 | 范围 | 所有线上 AI 生成路径、独立 AI runtime、Python 集成、打包、迁移与验收 |
 | 唯一需要修改的交付物 | `docs/superpowers/specs/2026-12-11-ai-runtime-migration-design.md` |
 
-本文是实现契约，不是候选方案比较。所有架构选择已经确定；实现者不得再选择 provider 传输层、Agent 循环、结构化输出机制、密钥位置或迁移顺序。
+本文是实现契约，不是候选方案比较。所有架构选择已经确定；实现者不得再选择 provider 传输层、Agent 循环、结构化输出机制、密钥位置或实施拆分。
 
 ## 0. 决策摘要
 
@@ -22,9 +22,10 @@
 | D5 | 结构化生成统一用 Pi Tool + `constrainedSampling: {type:"json_schema", strict:"prefer"}`，Python 做领域校验 | 不再用提示词 + 手写 JSON 解析作为唯一契约；`strict:"require"` 只在能力已声明时使用 |
 | D6 | 卡片、矩阵、材料改为预分组 + 组级检查点；不再依赖一次大输出 | 首次调用即分组；截断时递归二分；组失败不污染整张卡片/矩阵 |
 | D7 | 密钥只进入 AI runtime 进程内存；Python、SQLite、日志、事件、导出、WebView 均不持有 | Tauri 启动 runtime 后用 admin token 通过 loopback 注入配置；Python 只拿到请求 token |
-| D8 | 迁移分两层：先原子切换全部线上 provider I/O 到 runtime（保留旧契约），再逐阶段切换 Tool 契约 | 每个阶段可独立回退到 `legacy_json`，但回退仍走 runtime，不需要把密钥交回 Python |
+| D8 | 一次性完整切换：所有线上生成路径直接使用 Pi runtime 与新 GenerationContract；不保留 `legacy_json`、旧 provider HTTP/SSE 传输、Python 自研 Agent/恢复路径作为生产回退 | 开发可按任务拆分，但合并/发布以“全部 7 阶段已切换且旧内核已删除”为唯一交付门；没有后续清理阶段，也没有阶段级生产开关 |
 | D9 | `ModelCall` 保留 intent-before-dispatch，并增加 runtime/usage/group 的可加字段 | 账本仍是计费与崩溃恢复的唯一权威 |
 | D10 | 不在本迁移中让模型自主调用检索工具（M11 的 3b） | 聊天仍由 Python 预检索；Agent 的工具体只用于提交最终结构，避免新增 Python→runtime 回调与副作用面 |
+| D11 | 语言边界固定：AI 生成内核用 TypeScript/Pi + Bun；Tauri shell 保持 Rust；文献/PDF/MinerU/docvortex/fastembed 等业务与本地 ML 留 Python | 不整层重写 Rust；这些 Python 依赖即使套 Rust 外壳仍需 Python worker，不属于本轮目标 |
 
 ### 0.1 非目标
 
@@ -38,8 +39,10 @@
 ### 0.2 已排除方案
 
 - **DeepSeek Harness 不作为底座**：M11 已核对官方 SDK/JSON-RPC，缺少 per-prompt cancel、session close 和 per-prompt result；0.3.0-alpha.1 为 developer preview；DSH_HOME 会话存储与 SQLite 形成第二套持久化；完整 profile 的文件/shell/浏览器/沙箱工具面过大。若未来要采用，必须同时补上 SDK 级取消/关闭、稳定 1.0、可裁剪最小 research profile 和与 SQLite 的明确边界，另立设计。
-- **不保留 Python 自研 provider 内核**：`adapters/transport/streaming/cancellation` 的 provider 部分在 P1 停止使用、P7 删除；不得以“兼容/回退”为名继续维护第二套传输。
+- **不保留 Python 自研 provider 内核**：`adapters/transport/streaming/cancellation` 的 provider 部分在本次交付中停止使用并删除；不得以“兼容/回退”为名继续维护第二套传输。
+- **不保留 `legacy_json` 或旧恢复路径**：所有生成路径从合并起就使用 `tool_v1/agent_v1/text_v1`；旧 prompt/旧 JSON 契约/旧 Agent 调度不属于生产代码，也不设阶段开关。
 - **不自写替代 Agent 循环**：任何 turn 计划、消息累积、工具结果回填、并行工具调度都不允许在 runtime 或 Python 重写；需要多轮时只用 `pi-agent-core` 的 `Agent`。
+- **不整层重写 Rust**：Tauri shell 保持 Rust；PDF/MinerU/docvortex/fastembed/文献业务继续 Python。整层 Rust 化仍会留下 Python worker，不在本轮范围。
 
 ## 1. 不变量
 
@@ -75,7 +78,7 @@ M11 已确认全仓 11 个 `complete_json/complete_text` 引用（gateway 内 2 
 
 非生成型本地 AI（MinerU 解析、BGE 向量）不在本迁移范围。
 
-### 2.2 现有缺口（迁移必须修复）
+### 2.2 现有缺口（本次交付必须修复）
 
 - 矩阵一次请求承载 6×8=48 个 cell，默认输出预算 4000；缺 cell 只标 `partial + MATRIX_INCOMPLETE`，没有恢复路径（`server/app/llm/gateway.py:177`、`server/app/services/matrices.py:668`）。
 - 卡片先尝试整卡，截断后才分组；大模板会先支付一次必然失败的调用（`paper_cards.py:768` → `:581`）。
@@ -93,6 +96,21 @@ M11 已确认全仓 11 个 `complete_json/complete_text` 引用（gateway 内 2 
 - 产品行为：桌面仅 `live`；mock/replay 只用于测试。
 
 ## 3. 目标架构
+
+### 3.0 语言边界
+
+| 层 | 语言/技术 | 本轮职责 |
+|---|---|---|
+| AI 生成内核 | TypeScript + `@earendil-works/pi-ai` + `@earendil-works/pi-agent-core`，Bun 编译 | provider 传输、流式、usage、retry、abort、Agent 循环、工具参数结构校验 |
+| Tauri shell | Rust（现状） | 钥匙串、两个 sidecar 生命周期、端口/token、启动顺序、打包/签名 |
+| 业务与本地 ML | Python（现状） | 文献/PDF 解析、MinerU、docvortex、fastembed/BGE、检索、证据、SQLite 任务/账本、引用校验、缓存 identity、最终持久化 |
+| 前端 | TypeScript/React（现状） | 只访问 Python HTTP/SSE，不直连 runtime |
+
+澄清：
+
+- 本轮不整层重写 Rust。`MinerU`、`docvortex`、`fastembed`/BGE 以及现有 Python 文献业务即使套上 Rust 外壳，仍需要 Python worker；把 Tauri shell 之外的所有层重写一遍不会消除这些依赖，只会增加双语言进程和打包面。
+- **Kimi Code CLI 官方当前文档明确是 TypeScript/Node.js，不是 Rust**；它不是本项目的运行时、不是架构依据，也不因本轮 Pi 选型而被引入。
+- 新增的 Rust 代码仅限 Tauri 生命周期/配置注入；AI runtime 和 Python 业务代码不使用 Rust。
 
 ### 3.1 进程与职责
 
@@ -166,7 +184,7 @@ apps/ai-runtime/
 server/app/ai/
   __init__.py
   client.py                    # AiRuntimeClient / FakeAiRuntimeClient
-  contracts.py                 # GenerationContract 注册表与阶段开关
+  contracts.py                 # GenerationContract 注册表
   schemas.py                   # JSON Schema 构建器（无 $ref/oneOf）
   errors.py                    # runtime code -> CoScienceError
   grouping.py                  # 卡片/矩阵/材料预分组算法
@@ -419,7 +437,7 @@ Python 侧 `redact_provider_text` 保留为第二道防线；即使 runtime 已�
 |---|---|---|---|
 | `mode` | enum | 是 | `structured`/`agent`/`text`/`json_text` |
 | `tools` | array | `structured`/`agent` 必填 | 1–8 个；每个 `name` 唯一；本设计只允许终止工具（`execute` 由 runtime 捕获，无副作用）。`mode=json_text/text` 时必须为空 |
-| `json_schema` | object | `json_text` 通常必填 | 用于 tool_v1 能力降级的 JSON 输出提示；≤64 KiB。`legacy_json` 允许 `null`（旧 prompt 已含格式要求）；`structured` 用 `tools[].parameters`，不使用此字段 |
+| `json_schema` | object | `mode=json_text` 必填 | 用于 provider 不支持 tools 时的 JSON 输出提示；≤64 KiB。`structured` 用 `tools[].parameters`，不使用此字段 |
 | `tool.constrained_sampling` | object/false | 否 | `{type:"json_schema",strict:"prefer"|"require"}`；默认 `prefer` |
 | `messages` | array | 是 | 本设计所有阶段恰好一条 `user` 文本消息；不得传 `assistant`、`toolResult`、图片或系统消息。历史已压缩进 content。runtime 补 `timestamp` |
 | `system_prompt` | string | 是 | 与 messages 分离；runtime 不添加任何领域提示 |
@@ -860,22 +878,22 @@ await agent.waitForIdle();
 
 ### 6.5 `text` / `json_text` 模式
 
-- `text`：无 tools；`models.completeSimple` 或 `streamSimple`；返回文本。用于 smalltalk；也是 `legacy` 聊天之外的普通文本路径。
+- `text`：无 tools；`models.completeSimple` 或 `streamSimple`；返回文本。用于 smalltalk 等纯文本阶段。
 - `json_text`：无 tools；system prompt 末尾追加：
   ```
   【输出格式】不要调用工具。只输出一个 JSON 对象，不要 Markdown 代码块、解释或前后缀。
   必须严格符合以下 JSON Schema：{schema}
   ```
-  - `schema` 来自请求的 `json_schema`；若 `mode=structured` 且 provider 不支持 tools，则取唯一 `tools[0].parameters`。tool_v1 降级时必填（≤64 KiB），`legacy_json` 允许 `null`（旧 prompt 已含格式要求）。runtime 只把 schema 作为提示，不做领域校验。
-  - 用于 `legacy_json` 迁移期，以及 provider `supports_tools=false` 时的结构化降级。
+  - `schema` 来自请求的 `json_schema`；若 `mode=structured` 且 provider 不支持 tools，则取唯一 `tools[0].parameters`。`mode=json_text` 必填（≤64 KiB）；runtime 只把 schema 作为提示，不做领域校验。
+  - 只用于 provider `supports_tools=false` 时的同一 GenerationContract 降级；不承载旧契约、旧 prompt 或旧解析。
 - `json_text` 的 `repair.enabled=true` 且 `stream=false` 时，runtime 用 `JSON.parse` 做一次通用语法检查；失败则发一次纠正请求：
   ```
   上面的输出不是合法 JSON 对象。错误：{error}
   请只输出一个合法 JSON 对象，不要任何其他文字。
   ```
-  仍失败则返回文本并置 `result.json_valid=false`（非流式）。流式 `json_text` 不做 runtime 语法修复，始终以 `done` 返回原始文本；由 Python 的旧解析/修复逻辑决定，避免在流末尾丢失 partial。
+  仍失败则返回文本并置 `result.json_valid=false`（非流式）。流式 `json_text` 不做 runtime 语法修复，始终以 `done` 返回原始文本；由 Python 当前 contract 的文本解析器/结构校验决定，避免在流末尾丢失 partial。
 - `json_text` 不做领域字段/枚举校验；schema 只用于提示，最终由 Python 校验。
-- `legacy_json` 是迁移期的契约名，不是独立 mode：Python 使用 `mode=json_text` + 旧 prompt + `json_schema`（可为空）+ 旧解析。runtime 不知道 `legacy` 的业务含义。
+- Python 不再保留旧 `SYSTEM_PROMPT`/旧 JSON 解析/旧修复逻辑作为生成路径；`json_text` 的 `result.text` 只由当前 GenerationContract 的 `validate` 处理，失败即 `MODEL_SCHEMA_VIOLATION`，由组级重试/二分处理。
 
 ### 6.6 流式映射与输出上限
 
@@ -1000,9 +1018,9 @@ class GenerationContract:
 ```
 
 - `ContractContext` 包含：`stage`、`project_id`、`document_id(s)`、`alias_map`、`allowed_document_ids`、`payload`、`group_key`、`template`、`evidence_index`、`prior_group_values`。
-- 注册表按 `(stage, version)` 查找；`settings.ai_contract_overrides` 可按 stage 覆盖版本，仅允许 §8 表中定义的 `tool_v1/agent_v1/text_v1` 与 `legacy_json`；不得使用其他别名。
-- `contract_hash(stage) = sha256(canonical({stage, version, tool_names, system_prompt, schema_skeleton}))`；`schema_skeleton` 是把所有动态 enum（`ALIASES/DOC_IDS/...`）替换为空数组后的 canonical JSON。P5/P6 的 `stage_fingerprint` 使用该 hash；不要把实际证据 alias 混入缓存 identity。
-- 每个 stage 默认版本在迁移阶段由配置决定；phase 7 后只保留 `tool_v1`，未知版本启动失败。
+- 注册表按 `(stage, version)` 查找；生产只允许 §8 表中定义的 `tool_v1/agent_v1/text_v1` 版本。没有 `legacy_json`、没有按 stage 覆盖到旧契约的开关；未知版本启动失败。
+- `contract_hash(stage) = sha256(canonical({stage, version, tool_names, system_prompt, schema_skeleton}))`；`schema_skeleton` 是把所有动态 enum（`ALIASES/DOC_IDS/...`）替换为空数组后的 canonical JSON。`stage_fingerprint` 使用该 hash；不要把实际证据 alias 混入缓存 identity。
+- 所有阶段从合并起就使用新 contract；不存在“先旧契约、后逐阶段切换”的中间生产状态。
 
 ### 7.2 JSON Schema 构建规则
 
@@ -1041,7 +1059,9 @@ def string(*, min_length: int = 0, max_length: int) -> dict
 7. 更新账本（成功/失败/取消/unknown）。
 8. 返回 `ValidatedResult`（含 `data`、`meta`、`usage`、`model_call_id`、`degraded`）。
 
-`complete_text` 用于 smalltalk/legacy text；`run_agent` 用于 chat/understanding；三者共享账本与取消/期限逻辑。
+`json_text` 降级结果由新的纯语法解析器 `parse_json_object(text)` 处理（只接受单个 JSON 对象，允许 Markdown fence 剥离）；解析失败直接 `MODEL_SCHEMA_VIOLATION`，不做旧式二次提示；runtime 侧可选的 `repair` 已在上游处理一次。
+
+`complete_text` 用于 smalltalk；`run_agent` 用于 chat/understanding；三者共享账本与取消/期限逻辑。
 
 ### 7.4 provider 能力与降级矩阵
 
@@ -1050,7 +1070,7 @@ def string(*, min_length: int = 0, max_length: int) -> dict
 | `supports_tools=true`, `supports_strict_schema=true` | Pi strict | Pi strict | 工具调用；参数结构校验 |
 | `supports_tools=true`, `supports_strict_schema=false` | 普通 tool calling | 拒绝：`STRICT_SCHEMA_UNSUPPORTED` | 普通工具调用 + 一次纠错 |
 | `supports_tools=false` | `json_text` 降级 | 拒绝：`STRICT_SCHEMA_UNSUPPORTED` | 无工具；schema 写入提示；Python 解析 |
-| provider 运行时忽略 strict | 由 Pi/供应商回退 | 无法保证 | runtime 仍用 `validateToolCall` 校验，失败纠错 |
+| provider 运行时忽略 strict | 由 Pi/供应商降级 | 无法保证 | runtime 仍用 `validateToolCall` 校验，失败纠错 |
 
 - `degraded="json_text"` 必须随结果返回；Python 在账本/日志记录 `degraded`，但不得因此改变缓存 identity。
 - 若 `json_text` 的 schema 超过 64 KiB，直接 `INVALID_REQUEST`；Python 拆组后重试。
@@ -1080,13 +1100,11 @@ def string(*, min_length: int = 0, max_length: int) -> dict
 
 runtime 不导入任何 Python 领域规则，也不知道 evidence alias 的真实含义；它只看到字符串 enum。
 
-### 7.7 legacy_json 迁移契约
+### 7.7 无旧契约路径
 
-- `legacy_json` 不是“旧 Python adapter”；它是 runtime 的 `mode=json_text` + Python 旧 prompt/解析。
-- Python 保留旧 `SYSTEM_PROMPT`、各 stage `extra_system`、旧 `_parse_json`/一次修复逻辑，直到 phase 7。
-- legacy 请求的 `json_schema` 为空，`repair.enabled=false`；JSON 解析与一次修复仍由 Python 旧逻辑负责，避免 runtime 与 Python 各修一次造成重复请求。`json_text` 能力降级（tool_v1 使用）可设 `repair.enabled=true`，因为 Python 只解析、不再发第二次请求。
-- legacy 的 `ModelCall.contract_version="legacy_json"`；验收统计中不允许出现于默认配置。
-- 阶段开关示例：`COSCIENCE_AI_CONTRACT_PAPER_CARD=paper_card.tool_v1|legacy_json`；默认值按迁移阶段设定，phase 7 删除 legacy 选项。smalltalk 用 `chat_text.text_v1`，chat 用 `chat.agent_v1`，understanding 用 `understanding.agent_v1`。
+- 生产代码不包含 `legacy_json`/旧 `SYSTEM_PROMPT`/旧 `_parse_json` 修复路径；所有阶段只走 §8 的 tool/agent/text contract。
+- provider 不支持 tools 时，runtime 在**同一 contract** 内降级为 `json_text`，`degraded="json_text"`；Python 仍用该 contract 的 `validate` 做结构/领域校验，不存在“旧 prompt + 旧解析”的第二条路径。
+- 旧 prompt/schema 常量、旧 gateway JSON 修复、旧 provider adapter 不进入交付；mock/replay 的 fixture 只用于测试，不是生产回退。
 
 ## 8. 各生成阶段契约
 
@@ -1094,18 +1112,18 @@ runtime 不导入任何 Python 领域规则，也不知道 evidence alias 的真
 
 固定的 `contract_version` 字符串：
 
-| 阶段 | tool/agent 版本 | legacy 版本 |
-|---|---|---|
-| `query_rewrite` | `query_rewrite.tool_v1` | `legacy_json` |
-| `chat_text` | `chat_text.text_v1` | `legacy_json` |
-| `chat` | `chat.agent_v1` | `legacy_json` |
-| `understanding` | `understanding.agent_v1` | `legacy_json` |
-| `paper_card` | `paper_card.tool_v1` | `legacy_json` |
-| `matrix` | `matrix.tool_v1` | `legacy_json` |
-| `materials` | `materials.tool_v1` | `legacy_json` |
-| `report` | `report.tool_v1` | `legacy_json` |
+| 阶段 | contract_version |
+|---|---|
+| `query_rewrite` | `query_rewrite.tool_v1` |
+| `chat_text` | `chat_text.text_v1` |
+| `chat` | `chat.agent_v1` |
+| `understanding` | `understanding.agent_v1` |
+| `paper_card` | `paper_card.tool_v1` |
+| `matrix` | `matrix.tool_v1` |
+| `materials` | `materials.tool_v1` |
+| `report` | `report.tool_v1` |
 
-这些字符串写入 `ModelCall.contract_version` 和 runtime 请求的 `contract_version`；不得在阶段开关里使用其他别名。
+这些字符串写入 `ModelCall.contract_version` 和 runtime 请求的 `contract_version`；不得使用其他别名，也不得提供旧契约版本。
 
 ### 8.1 query_rewrite
 
@@ -1128,7 +1146,7 @@ runtime 不导入任何 Python 领域规则，也不知道 evidence alias 的真
 - **Python 校验**：`sanitize_model_keywords`；2–6 个、去重、排除页码/证据 ID/答案数字；与本地 `expand_local` 合并，保留前 6 个。
 - **失败/降级**：任何非 `CANCELLED` 的 runtime 错误 → `RewriteResult(local, "local_fallback", reason)`；不重试、不阻塞检索。取消必须向上抛。
 - **持久化**：仅 `ModelCall`（stage=`query_rewrite`）。
-- **验收**：关键词与旧路径 parity；runtime 不可用时本地 fallback；strict 不支持时仍产出；取消不产生 fallback 继续。
+- **验收**：关键词与现有行为 parity；runtime 不可用时本地 fallback；strict 不支持时仍产出；取消不产生 fallback 继续。
 
 ### 8.2 smalltalk（chat_text）
 
@@ -1176,7 +1194,7 @@ runtime 不导入任何 Python 领域规则，也不知道 evidence alias 的真
 
 #### 8.5.1 模式与工具
 
-- **模式**：`structured`，`stream=false`，`max_tokens=4000`，`temperature=0`，`reasoning="low"`（沿用旧 matrix/card 强制 low），`timeout=90s`，`strict=prefer`，`repair=1`。
+- **模式**：`structured`，`stream=false`，`max_tokens=4000`，`temperature=0`，`reasoning="low"`（沿用现有 matrix/card 的 low 配置），`timeout=90s`，`strict=prefer`，`repair=1`。
 - **长度恢复**：默认 `length_recovery=false`；只有 `summary` 组和“已二分到单字段”的请求设为 `true`（均无流式可见输出）。
 - **工具**：`submit_card_summary`、`submit_card_group`。每个请求只带一个工具，schema 只含当前组字段。
 - **预分组**：从第一次调用起就分组；**不存在整卡请求**。
@@ -1276,14 +1294,14 @@ MAX_TEMPLATE_FIELDS_PER_GROUP = 8
 - 合并所有组；`validate_summary_sentences` 仍要求 5 个唯一 slot；9 个字段数组齐全（缺失组即失败，不默认填充）。
 - `clean_template_phase_entries`、`clean_and_validate`、跨论文/同论文归属、`Claim/EvidenceLink` 写入保持现有逻辑。
 - 只有全部组成功且最终校验通过才写 `PaperCard`；旧卡片在成功写入时 demote，不提前删除。
-- **缓存失效**：phase 5 将 `STAGE_LOGIC_VERSIONS["paper_card"]="2"`，`stage_fingerprint` 改用 `paper_card.tool_v1` 的 prompt+schema 哈希；旧卡仍可读，但不再被复用。`EXTRACTION_SEMANTICS_VERSION` 不变。
+- **缓存失效**：交付时一次性将 `STAGE_LOGIC_VERSIONS["paper_card"]="2"`，`stage_fingerprint` 改用 `paper_card.tool_v1` 的 prompt+schema 哈希；旧卡仍可读，但不再被复用。`EXTRACTION_SEMANTICS_VERSION` 不变。
 
 #### 8.5.6 验收
 
 - 默认模板首次调用不是整卡；组数与算法一致（summary 1 + fields 3 + template 1–2 + deps）。
 - 5 句/9 字段/`template_fields` 全覆盖；`depends_on` 值正确。
 - 大模板（24 字段）按预算拆组，单组不超 64 KiB；组内截断二分；单字段失败只失败该组且不发布卡片。
-- 任务重试复用成功组，不重复计费；证据/Claim 结果与旧路径一致。
+- 任务重试复用成功组，不重复计费；证据/Claim 结果与现有行为一致。
 - 旧卡在切换后不被复用，且不被删除。
 
 ### 8.6 matrix
@@ -1441,7 +1459,7 @@ OUTPUT_SAFETY_RATIO = 0.6
 - 6 篇 × 8 维：单元组 + 差异组的调用次数符合算法；没有任何单次响应包含全部 48 cell。
 - 48 cell 全覆盖、每篇每维恰好一次；无 `MATRIX_INCOMPLETE`。
 - faux provider 1000-token 截断下，维度/文档二分可完成；单 cell 仍截断时任务失败且不发布。
-- 差异组双侧/证据/降级规则与旧路径一致；checkpoint 重试不重复计费。
+- 差异组双侧/证据/降级规则与现有行为一致；checkpoint 重试不重复计费。
 - README:125 的“1 次矩阵调用”必须改为分组调用口径，并同步 `fixtures/expected/acceptance.json`/manifest 中的期望。
 
 ### 8.7 materials
@@ -1457,7 +1475,7 @@ OUTPUT_SAFETY_RATIO = 0.6
   - summary：`{text,evidence_ids}`；challenges：`[{text,evidence_ids}]`。
 - **Python 校验/持久化**：`materials_shape_violations`、`validate_materials_payload`、`clean_and_validate`；每卡证据必须属于本卡论文（现有 `EVIDENCE_OUT_OF_SCOPE` 规则）；`relevance_level=""` → `unrated`；最终 `write_artifact` 原子写，失败删除临时文件。
 - **取消/期限**：从 API 路由把 `cancel_event/deadline_at` 传入；失败不写 artifact；取消/超时不得留下 `is_current` 产物。
-- **缓存**：phase 3 将 `MATERIALS_LOGIC_VERSION="2"`、新 prompt hash；`materials_identity` 公式不变。旧 artifact 不再被 `current_materials` 命中，但保留可读。
+- **缓存**：交付时一次性将 `MATERIALS_LOGIC_VERSION="2"`、使用新 contract 的 prompt hash；`materials_identity` 公式不变。旧 artifact 不再被 `current_materials` 命中，但保留可读。
 - **验收**：全部文档恰好一张卡；同文档证据；summary/challenges；取消/超时无 artifact；同输入第二次复用；relevance 过滤不影响存储值。
 
 ### 8.8 report
@@ -1471,7 +1489,7 @@ OUTPUT_SAFETY_RATIO = 0.6
 - **分组**：默认一次调用；`LENGTH` 时拆两组：前 3 个 section、后 2 个 section + key_quotes；两组成功后合并；每组单独校验。拆分时 Python 必须生成组专用 schema（`minItems=maxItems=3` 或 `2`，`key` enum 为对应子集），不能沿用固定 5 项的 schema。内存中记录组状态；不跨请求恢复。
 - **Python 校验/持久化**：`validate_report_payload`、`clean_and_validate`；section key 齐全且唯一；无证据段落允许但标记？保持现有：段落 text 必填；最终 `Report.status=ready` + `Artifact` 原子写；失败 `Report.status=failed`、无 ready artifact。
 - **取消/期限**：路由传入 cancel/deadline；取消后不写 ready；现有 `Report` running → failed 逻辑保留。
-- **缓存**：phase 3 将 `REPORT_LOGIC_VERSION="2"`、新 prompt hash；identity 公式不变；旧报告不再复用。
+- **缓存**：交付时一次性将 `REPORT_LOGIC_VERSION="2"`、使用新 contract 的 prompt hash；identity 公式不变；旧报告不再复用。
 - **验收**：5 个 section；证据归属；取消/超时无 ready；失败可重试；同输入复用；旧报告可读但不命中。
 
 ## 9. Python 集成
@@ -1582,18 +1600,20 @@ class AiRuntimeClient(Protocol):
 
 `server/app/llm/gateway.py` 保留 `ModelGateway` 名称与 `complete_json/complete_text` 签名，避免大面积改服务；内部替换：
 
-- 移除 `resolve_target`、`_call_with_cancel`、`_request`、adapter 导入、`SYSTEM_PROMPT` 的传输角色（迁移期 legacy 仍用 prompt 常量）。
+- 移除 `resolve_target`、`_call_with_cancel`、`_request`、adapter 导入、旧 `SYSTEM_PROMPT` 的传输/解析角色；旧 prompt 常量、旧 `_parse_json` 修复和 adapter 不再保留。
 - 新增：
   - `complete_structured(contract, payload, *, alias_map, project_id, run_id, task_step_id, group_key, deadline_at, cancel_event, on_text_delta=None) -> dict`
   - `run_agent(contract, payload, *, alias_map, ..., stream, on_tool_delta, on_reset) -> dict`
   - `complete_text_contract(...)`
-- `complete_json` 根据 stage 的 contract version 委托：
-  - `tool_v1` → `complete_structured`；
-  - `legacy_json` → `mode=json_text`，旧 prompt + 旧解析/一次修复；
-- `complete_text` → `mode=text`（仅 smalltalk）；legacy 研究问答仍走 `complete_json` 的 `json_text`。
+- `complete_json` 只按 contract 的 `mode` 委托：
+  - `structured` → `complete_structured`；
+  - `agent` → `run_agent`；
+  - `text`/`json_text` → `complete_text_contract`。
+- `complete_text` → `mode=text`（仅 smalltalk）；所有阶段都使用新 contract，没有旧解析兜底。
 - 保留全局 `asyncio.Semaphore(settings.llm_max_concurrency)`、期限检查、信号量可取消等待、账本写入/完成。
+- `server/app/llm/adapters.py`、`transport.py`、provider streaming 分支在本次交付中删除，不作为回退保留。
 - `settings` 仍用于 `llm_model`、`llm_max_output_tokens`、`llm_temperature`、`llm_timeout_seconds` 等非密钥参数；AI runtime 配置由 Tauri 提供，Gateway 不读取 key/headers。
-- `ModelGateway` 不再 import `adapters`、`transport`；phase 7 删除这些模块。
+- `ModelGateway` 不再 import `adapters`、`transport`；这些模块在本次交付中删除。
 - 所有 `complete_*`/`run_agent` 返回的 dict 保留现有 `_meta`（additive 字段允许增加）：`model_call_id`、`model_id`、`provider_mode`、`endpoint_mock`、`prompt_hash`、`request_hash`、`tokens_in`、`tokens_out`、`latency_ms`、`attempts`、`contract_version`、`config_revision`、`degraded`。服务层现有 `raw.pop("_meta")` 逻辑不变；不得把 `_meta` 合并进业务字段。
 
 服务层改动最小化：
@@ -1637,7 +1657,7 @@ Python 侧固定顺序：
 
 | 列 | 类型 | 默认 | 用途 |
 |---|---|---|---|
-| `contract_version` | String(40) | `""` | `paper_card.tool_v1` / `legacy_json` |
+| `contract_version` | String(40) | `""` | `paper_card.tool_v1` 等固定契约版本 |
 | `group_key` | String(120) | `""` | `summary/fields:0/cells:0:0/diffs:0` |
 | `config_revision` | String(40) | `""` | runtime 配置 revision |
 | `ai_request_id` | String(64) | `""` | 对账键，索引 |
@@ -1675,14 +1695,13 @@ Python 侧固定顺序：
 `server/app/config.py` 变更：
 
 - 保留非密钥字段：`llm_model`、`llm_base_url`、`llm_protocol`、`llm_provider`、`llm_reasoning_effort`、`llm_timeout_seconds`、`llm_max_concurrency`、`llm_temperature`、`llm_max_output_tokens`。
-- 删除/停用：`llm_api_key`、`llm_headers`。迁移期字段可保留但必须恒为空；任何读取用于 provider 请求的代码视为缺陷。phase 7 删除。
+- 删除/停用：`llm_api_key`、`llm_headers`。本次交付即删除字段与所有读取；任何读取用于 provider 请求的代码视为缺陷。
 - 新增：
   ```python
   ai_runtime_base_url: str = ""
   ai_runtime_token: str = ""
   ai_runtime_config_revision: str = ""
   ai_runtime_required: bool = True
-  ai_contract_overrides: dict[str, str] = {}
   ```
 - `live_configured` 改为：`ai_runtime_base_url`、`ai_runtime_token`、`llm_model` 非空；不再检查 key。
 - `is_mock_endpoint` 仅用于拒绝产品 live 指向 mock；runtime 配置也做同样校验。
@@ -1722,15 +1741,17 @@ Python 侧固定顺序：
 
 - `ModelCall`/`Artifact`/`Report` 表只加列，不重命名/删除。
 - `provider_mode` 仍为 `live`；新增 `degraded` 只用于账本/日志，不进入 validity key。
-- card/matrix/materials/report 的 identity/validity 公式不改；只通过 logic/stage version 升级：
-  - phase 3：`MATERIALS_LOGIC_VERSION="2"`、`REPORT_LOGIC_VERSION="2"`；
-  - phase 5：`STAGE_LOGIC_VERSIONS["paper_card"]="2"`；
-  - phase 6：`STAGE_LOGIC_VERSIONS["matrix"]="2"`。
+- card/matrix/materials/report 的 identity/validity 公式不改；本次交付一次性升级版本：
+  - `MATERIALS_LOGIC_VERSION="2"`、`REPORT_LOGIC_VERSION="2"`；
+  - `STAGE_LOGIC_VERSIONS["paper_card"]="2"`；
+  - `STAGE_LOGIC_VERSIONS["matrix"]="2"`。
 - 旧产物不删除、不改写；新 generation 成功时按现有 `demote_current` 替换。旧报告/材料在 identity 不匹配时表现为 `NOT_FOUND`，由前端提示重新生成。
-- `stage_fingerprint` 在 P5/P6 改为对 `contracts.contract_hash(stage)`（system prompt + 规范化 schema + contract_version）取哈希，不再 import `gateway.SYSTEM_PROMPT`。`materials_identity`/`report_identity` 的 `SYSTEM_PROMPT_HASH` 在 P3 改为对应 Tool contract 的 prompt hash。
+- `stage_fingerprint` 改为对 `contracts.contract_hash(stage)`（system prompt + 规范化 schema + contract_version）取哈希，不再 import `gateway.SYSTEM_PROMPT`。`materials_identity`/`report_identity` 的 `SYSTEM_PROMPT_HASH` 改为对应新 contract 的 prompt hash。
 - 不允许把 runtime 版本、`config_revision`、临时 prompt 文本或 `degraded` 混入旧 validity key；contract hash 是唯一的 prompt/schema 身份，必须通过显式 logic/stage version 升级。
 
 ## 10. 流式与前端兼容
+
+前端 API 路径、请求/响应字段、SSE 事件名与 payload、错误码 catalog 保持现有契约；只允许 `/api/v1/settings`/`get_sidecar_status` 增加可选的 `ai_runtime` 状态字段。WebView 继续只连 Python，不新增 runtime 入口。
 
 ### 10.1 事件映射
 
@@ -1765,7 +1786,7 @@ POST /conversations/{id}/turns (Python)
 ```
 
 - 若 Python 在 `done` 后校验失败：发 `message.completed` 失败状态/错误事件，行为与现有 `_fail_turn` 一致；不得把未校验的 arguments 发给前端。
-- 若 runtime 返回 `degraded=json_text`：Python 用旧 `_parse_json`/结构校验；聊天契约在能力降级时，`start.effective_mode="json_text"`，Python 用 `text_delta` 的原始 JSON 文本喂 `_ProvisionalAnswer.feed`（json_mode=True），而不是 `tool_call_delta`。实现必须按 `start.effective_mode` 选择回调通道，不能同时喂两路。
+- 若 runtime 返回 `degraded=json_text`：Python 用当前 contract 的文本解析器（例如 `parse_json_object`）和结构校验；聊天契约在能力降级时，`start.effective_mode="json_text"`，Python 用 `text_delta` 的原始 JSON 文本喂 `_ProvisionalAnswer.feed`（json_mode=True），而不是 `tool_call_delta`。实现必须按 `start.effective_mode` 选择回调通道，不能同时喂两路。
 - 前端无需修改；`/api/v1/settings` 新增字段是 additive。
 
 ### 10.3 错误展示
@@ -1821,6 +1842,7 @@ POST /conversations/{id}/turns (Python)
 - `get_sidecar_status` 增加 `ai_runtime` 字段（additive）；前端可显示“AI 内核未就绪”。
 - `restart_sidecar` 改为“重启 runtime + Python”，顺序同启动；`retry_sidecar` 同样。
 - 关闭时先停 Python 再停 runtime；Windows 用 Job Object。
+- Rust 改动仅限 Tauri 生命周期/配置注入/资源打包；业务/PDF/ML 层不重写 Rust，原因见 §3.0。
 
 ### 11.3 热切换与失败回滚
 
@@ -1836,7 +1858,7 @@ POST /conversations/{id}/turns (Python)
 
 - 步骤 2 被 runtime 拒绝（400/409）：不写钥匙串/settings，返回具体错误；旧配置仍有效。
 - 步骤 2 网络失败：重启 runtime + Python，重新应用当前 settings/key；若仍失败，返回 degraded。
-- 步骤 3 失败：尝试用旧配置 `PUT /v1/config` 回滚到旧 revision；返回错误；旧 Python 元数据未变。
+- 步骤 3 失败：尝试用原配置 `PUT /v1/config` 回滚到原 revision；返回错误；原 Python 元数据未变。
 - 步骤 4 失败：重启 Python（用新 revision）或重试一次；runtime 已切新配置，Python 不能长期停在旧 revision。
 - 删除活动 provider：先选下一个可用 profile，`PUT /v1/config` 成功后再删除钥匙串/settings，最后更新 Python 元数据。
 - 旧 revision 保留 10 分钟，保证在途请求完成；新请求使用新 revision。
@@ -1846,6 +1868,7 @@ POST /conversations/{id}/turns (Python)
 - `scripts/dev.py`：
   - `--mode mock/replay`：不启动 runtime，Python 用 `FakeAiRuntimeClient`；保持当前开发体验。
   - `--mode live`：`dev.py` 不支持；live 开发使用桌面 Tauri（它负责钥匙串、启动 runtime、注入配置）。`dev.py` 永不读取、传递或打印 key。
+- 不做整层 Rust 重写；Tauri 之外的 AI 生成/SQLite/文献/ML 仍按 §3.0 分工。
 - `scripts/build_release.py`：新增 `build_ai_runtime()`，在 `build_sidecar()`/`build_app()` 之前；`--skip-ai-runtime` 必须与 `provenance` 指纹一致，否则拒绝跳过。
 - `scripts/provenance.py`：新增 `AI_RUNTIME_GLOBS = ["apps/ai-runtime/**", "pnpm-lock.yaml", "dist-ai/**"]`；记录 `ai_runtime` 的 fingerprint/sha256/version/protocol/pi versions；`verify_fingerprint` 同时校验 runtime 与 sidecar。
 - `scripts/preflight.py`：检查 `dist-ai/coscience-ai-runtime` 存在、可执行、`--self-check` 退出 0；检查 `protocol_version=1`。
@@ -1861,126 +1884,60 @@ POST /conversations/{id}/turns (Python)
 - runtime 不打开文件选择器、不上报 telemetry、不访问网络 except provider base URL（以及自定义 base URL）。禁止在 runtime 中发起任何非 provider 的 HTTP。
 - Python 的 `SIDECAR_UNAVAILABLE` 横幅文案区分“AI 内核未启动/正在切换/超载”，但统一 code。
 
-## 12. 迁移计划
+## 12. 实施计划（一次性完整交付）
 
-迁移分两层，顺序不可颠倒：
+本设计不设“旧契约生产回退”，也不设后续清理阶段。开发可以拆成多个任务、PR 和测试批次；但合并到 main 与发布必须一次性满足：7 个生成阶段全部使用新 GenerationContract，旧 provider HTTP/SSE transport、旧 Agent 调度、旧 JSON 恢复路径已删除。生产不存在“先旧后新”“逐阶段开启”或“以后再清理”的中间状态。
 
-- **第 1 层（transport cutover）**：所有线上生成阶段一次性改走 AI runtime；仍使用旧 prompt/旧 JSON 契约（`legacy_json`）。这一层完成后，Python 不再持有 key，也不再直接访问 provider。
-- **第 2 层（contract migration）**：按阶段把旧 JSON 契约换成 Pi Tool/Agent 契约，并启用卡片/矩阵预分组。每阶段有独立开关，可回退到 `legacy_json`；回退仍走 runtime。
+### 12.1 交付原则
 
-### 12.1 阶段表
+- **单一生产路径**：所有 `live` 生成只经过 `coscience-ai-runtime`；Python 不构造 provider URL/Authorization，不解析 provider SSE，不保留旧 adapter/transport。
+- **无生产开关**：不存在 `COSCIENCE_AI_CONTRACT_*` 之类的阶段开关，也不存在 `legacy_json` 代码路径。所有阶段固定使用 §8 表中的 `tool_v1/agent_v1/text_v1`。
+- **测试替身不是回退**：mock/replay 的 `FakeAiRuntimeClient` 只用于离线单测/E2E/benchmark；`live` 模式禁止 fallback 到 mock、replay 或 Python 自研内核。
+- **开发可拆分，合并不可拆分**：工作包可以并行开发、分批测试；合并/发布门要求全部工作包完成，不能只合并聊天或只合并卡片。
+- **回滚只回退版本**：新构建内没有旧内核开关；严重问题只能回退上一版 app（旧版本自身持有旧路径），不能在新构建中把 key 交回 Python 或重新启用旧 transport。
+- **数据失效一次性发生**：logic/stage version 在本次交付统一升级；旧产物保留可读，但不被新路径复用。
 
-| 阶段 | 内容 | 发布门 | 退出条件 |
-|---|---|---|---|
-| P0 | runtime 骨架、协议、配置、faux 测试、Python client/fake、账本迁移、contract registry | 仅开发，不发布 | runtime contract tests 全绿；Python fake 全绿；迁移可回滚 |
-| P1 | **transport cutover**：7 阶段全部走 runtime `legacy_json/text`；Tauri 不再向 Python 传 key/headers；打包 runtime | 发布门 | 现有后端/前端/E2E/benchmark 全绿；live 基准；canary；取消/期限 parity |
-| P2 | query_rewrite + smalltalk 切 `tool_v1/text` | 可独立发布 | 关键词/闲聊 parity；fallback；流式/取消 |
-| P3 | report + materials 切 `tool_v1`；补 deadline/cancel；materials 分批 | 可独立发布 | 报告/材料结构、证据、缓存、取消/期限 |
-| P4 | chat + understanding 切 `agent` + `submit_answer/submit_understanding` | 可独立发布 | 流式先于完成、引用/错误码 parity、取消 1s |
-| P5 | paper_card 预分组 + 检查点 | 可独立发布 | 首次不整卡、组二分、检查点恢复、旧卡失效可解释 |
-| P6 | matrix 预分组 + 检查点 + 覆盖校验；删除 `MATRIX_INCOMPLETE` 新路径 | 可独立发布 | 6×8 全覆盖、无单次全量响应、faux 截断恢复 |
-| P7 | legacy 清理、打包/发行加固、全量验收 | 最终发布 | §14 退出标准全部满足 |
+### 12.2 工作包（可并行，不是生产阶段）
 
-### 12.2 P0：runtime 骨架
-
-交付：
-
-- `apps/ai-runtime` 包、`/health`、`PUT/GET /v1/config`、`POST /v1/generate`（text/json_text/structured/agent 骨架）、cancel/GET、SSE 编码、限额、日志脱敏。
-- Python `AiRuntimeClient`/`FakeAiRuntimeClient`、`GenerationContract` 注册表、`schemas.py`、`grouping.py` 骨架、`checkpoints.py`。
-- Alembic `0007_ai_runtime_ledger`。
-- 所有阶段仍走旧 Python 路径；contract registry 预置 `legacy_json` 默认值，P1 才启用 runtime 路由。
-- runtime faux provider 测试：工具调用、无工具、非法参数、长度、取消、429/500、strict 降级。
-
-退出：runtime contract tests、Python fake tests、迁移 up/down 测试、`--self-check` 全绿。P0 不发布；旧路径只在开发机运行。发布版从 P1 起不再向 Python 注入 key。
-
-### 12.3 P1：transport cutover（关键发布）
-
-改动：
-
-- `ModelGateway` 内部改为 `AiRuntimeClient`；`complete_json/complete_text` 用 `legacy_json`/`text` contract，把旧 `SYSTEM_PROMPT` + 旧 user JSON envelope 原样传给 runtime；Python 保留旧解析/一次修复。
-- 删除/停用 Python provider adapter 路径（`adapters.py`、`transport.py`、provider streaming、`OpenAICompat/Anthropic/Responses` 分支）；`StatementTextStream` 移到领域模块。
-- Tauri：
-  - 先启动 runtime，`PUT /v1/config` 注入 key/headers；
-  - Python 环境删除 `COSCIENCE_LLM_API_KEY`/`COSCIENCE_LLM_HEADERS`；
-  - 传 `COSCIENCE_AI_BASE_URL/TOKEN/CONFIG_REVISION`；
-  - provider 保存先切 runtime，再更新 Python 非密钥元数据。
-- `Settings.live_configured` 改为 runtime 配置；`key_configured` 从 runtime health 读取。
-- `build_release.py`/`preflight.py`/`provenance.py` 纳入 runtime 二进制。
-
-验收：
-
-- 7 阶段全部 live 走 runtime（账本 `contract_version=legacy_json`，`provider_mode=live`，`ai_request_id` 非空）。
-- 现有 `test_*`、前端单测/构建、E2E、Tauri cargo test 全绿；mock/replay 仍离线。Python 直接测 provider HTTP 的用例（`test_model_protocols.py`、`test_model01_http.py` 的 provider 部分）在 P1 迁移为 runtime contract tests，不保留为“必须有 Python adapter”的理由。
-- live benchmark：同一 fixture 与旧版本对比输出/错误码/耗时；允许质量差异需记录。
-- 取消/期限：turn cancel 1s 内停；task cancel/deadline 不再继续计费。
-- canary key 扫描通过；Python 环境无 key/headers。
-- 打包：macOS app 能启动 runtime + Python；`--self-check`/`/health`/`/ready` 正常。
-
-回滚：发布前保留上一版 app；发布后若 runtime 不可用，用户可回退上一版（旧版仍持有 key 的 Python 路径）。P1 之后不再提供“Python 直连 provider”的回退。
-
-### 12.4 P2：query_rewrite + smalltalk
-
-- `query_rewrite` 切 `submit_keywords`；保留本地 fallback；错误不阻塞检索。
-- `chat_text` 切 `text` mode（`chat_text.text_v1`）；保持 system prompt、流式、截断提示。
-- 开关：`COSCIENCE_AI_CONTRACT_QUERY_REWRITE=query_rewrite.tool_v1|legacy_json`、`..._CHAT_TEXT=chat_text.text_v1|legacy_json`。
-
-验收：关键词 parity、fallback、闲聊首 token/取消/截断；账本 stage/usage 正确；不产生 evidence 调用。
-
-### 12.5 P3：report + materials
-
-- `report` 切 `submit_report`；截断拆 section；deadline/cancel 从路由传入；失败不写 ready artifact。
-- `materials` 切 `submit_materials_cards`（分批）+ `submit_materials_summary`；同文档证据、relevance、summary；deadline/cancel。
-- `MATERIALS_LOGIC_VERSION`/`REPORT_LOGIC_VERSION` 升 2；旧产物保留但不复用。
-
-验收：结构/证据/缓存/取消/期限；组失败不写 artifact；同输入复用；旧产物可读。
-
-### 12.6 P4：chat + understanding
-
-- `chat`/`understanding` 切 Agent + `submit_answer`/`submit_understanding`；`finishTurn`/`prepareNextTurn` 处理无工具。
-- 保留 Python 预检索、alias 白名单、`StatementTextStream` provisional、`_build_*_content`、引用校验。
-- 开关：`COSCIENCE_AI_CONTRACT_CHAT=chat.agent_v1|legacy_json`、`..._UNDERSTANDING=understanding.agent_v1|legacy_json`。
-
-验收：
-
-- 首段可见文本早于 `done`；`submit_answer` 恰好一次；无工具/非法参数有一次有界纠正；假 alias/跨论文被拒。
-- 取消 1s 内停、partial 持久化、cancelled 不被晚到结果覆盖。
-- 错误码/引用/`answer_status`/understanding 输出 parity。
-- 长对话 context 截断由现有 `build_conversation_context` 控制，不由 runtime 做对话裁剪。
-
-### 12.7 P5：paper_card
-
-- 实现 §8.5 的预分组/检查点；删除“整卡 + 截断后分组”。
-- `STAGE_LOGIC_VERSIONS["paper_card"]="2"`；`stage_fingerprint` 使用 tool contract hash；旧卡 demote 但保留。
-- `TaskStep.detail_json.ai.paper_card` 检查点；任务重试复用成功组。
-
-验收：默认/大模板、5+9+template、依赖字段、组截断二分、单字段失败不发布、重试不重复计费、证据/Claim parity。
-
-### 12.8 P6：matrix
-
-- 实现 §8.6 的 cell/diff 预分组/检查点；删除单次大 JSON；矩阵缺 cell 直接失败，不再 `MATRIX_INCOMPLETE`。
-- `STAGE_LOGIC_VERSIONS["matrix"]="2"`；旧矩阵 demote 但保留。
-- README:125、`fixtures/expected/acceptance.json`、manifest 的“1 次矩阵调用/48 cell”与“6 次单篇调用”口径更新为：每篇卡片多次分组调用、矩阵多次 cell/差异组调用、48 cell 全覆盖。
-
-验收：6×8 全覆盖；无单次全量；faux 1000-token 截断递归；差异组；检查点恢复；无 `MATRIX_INCOMPLETE`。
-
-### 12.9 P7：清理与发行
-
-- 删除 `legacy_json` 模式、旧 prompt 常量、旧解析/修复、`llm_api_key`/`llm_headers` 字段、Python provider adapter 残留。
-- 删除 runtime 中 legacy/迁移分支；只保留 `tool_v1` + `json_text` 能力降级。
-- 全量回归、live benchmark、canary、打包 smoke、macOS 嵌套签名、Windows 进程组。
-- 更新 README、验收文档、manifest；发布 0.2.0。
-
-### 12.10 回退策略
-
-| 时点 | 回退方式 | 密钥影响 |
+| 工作包 | 内容 | 完成条件 |
 |---|---|---|
-| P0 | 删除 runtime 分支；旧 Python 路径仍在 | 无（未发布） |
-| P1-P6 | stage 开关切回 `legacy_json`（runtime 仍接管传输） | 无；key 始终只在 runtime |
-| P1-P6 runtime 崩溃 | 重启 runtime + Python；重试当前任务 | 无 |
-| 发布后严重问题 | 回退上一版 app（旧架构） | 旧版 Python 持有 key，仅回退版本存在 |
-| P7 后 | 只能回退上一版 app；没有 legacy_json | 旧版持有 key，仅回退版本存在 |
+| W0 runtime 基础 | `apps/ai-runtime`、协议/health/config/generate/cancel、SSE、限额、错误分类、日志脱敏、`--self-check` | runtime contract tests 全绿；faux provider 覆盖 structured/agent/cancel/retry |
+| W1 Python 契约与客户端 | `AiRuntimeClient`/fake、`contracts.py`/`schemas.py`/`errors.py`、账本迁移、7 阶段新 contract、分组/检查点 | 7 阶段 fake client 测试全绿；schema 符合 §7.2；账本/错误映射通过 |
+| W2 服务与任务集成 | query_rewrite、smalltalk、chat、understanding、paper_card、matrix、materials、report 全部改走新 client；卡片/矩阵预分组与 `TaskStep.detail_json.ai` 检查点 | 7 阶段集成测试全绿；无旧 prompt/旧解析路径 |
+| W3 Tauri 与打包 | 双 sidecar 生命周期、key/header 只注入 runtime、Python 无 key、Bun 构建、resources、provenance/preflight、签名 | macOS arm64 + Windows x64 的 app 能启动两进程；canary 零命中 |
+| W4 旧内核删除 | 删除 adapters/transport/provider streaming、旧 `SYSTEM_PROMPT`/旧 `_parse_json`、`llm_api_key/llm_headers`、旧 settings/路由分支 | `rg` 审计零生产命中；全量测试只依赖新路径 |
+| W5 全量验收与单次发布 | 后端/前端/E2E/打包/安全/性能全量；更新 README 与 acceptance fixture；发布 0.2.0 | §14 的交付完成标准全部满足；一次发布 |
 
-禁止在 P1-P6 把 key 重新注入 Python 作为“快速修复”；这违反 I3，且 canary 测试会失败。
+工作包之间可以有依赖和并行，但 W5 之前不允许把任何阶段单独发布到生产。若某个工作包未完成，整个交付保持未合并/未发布状态，其他工作包可以继续测试但不能以 feature flag 形式进入用户版本。
+
+### 12.3 合并门（一次性 Definition of Done）
+
+合并到 main 前必须同时满足：
+
+1. 8 个生成入口（7 阶段，chat/understanding 分开）全部走新 contract；账本 `contract_version` 只出现 §8 表中的版本。
+2. `server/app/llm/adapters.py`、`transport.py`、provider streaming 分支、旧 `SYSTEM_PROMPT`、旧 `_parse_json` 修复、旧 Agent/恢复路径已删除；`rg -n "legacy_json|COSCIENCE_AI_CONTRACT_|llm_api_key|llm_headers|COSCIENCE_LLM_API_KEY|COSCIENCE_LLM_HEADERS" server apps` 无生产命中。
+3. 现有后端/前端/E2E/Tauri 测试全绿；provider 协议断言已迁移到 runtime contract tests；mock/replay 仍离线可用。
+4. 卡片/矩阵/材料/报告在 faux 截断、无工具、非法参数、strict 不支持、reasoning-only 下均有明确结果；矩阵无 `MATRIX_INCOMPLETE` 新行。
+5. canary key/header 扫描零命中；Python 进程环境无 key；runtime 只监听 loopback。
+6. macOS arm64 + Windows x64 的 app 包含可执行 runtime；`--self-check`、启动/健康/重启/退出、provenance/manifest 通过。
+7. 旧产物可读、不被复用、不被删除；新生成按现有 `demote_current` 替换。
+8. 代码审查确认 runtime 中没有第二套 Agent/工具调度；Python 分组只是数据分片。
+
+任何一项未满足，不合并、不发布；不允许先合并“已完成阶段”再补其余阶段。
+
+### 12.4 失败处理与版本回退
+
+- **provider 配置热切换失败**：保留旧 runtime `config_revision`（同一个新内核），不改变生成路径；Tauri 返回可操作错误。这里的“旧 revision”只是 provider 配置，不是旧内核。
+- **runtime 不可用/崩溃**：Tauri 重启 runtime + Python；当前请求失败并按现有任务/账本语义处理；不回退 Python 直连 provider。
+- **模型/任务失败**：按 §6/§8 的错误和组级重试处理；不回退旧 JSON 契约或旧 Agent。
+- **发布后严重问题**：回退上一版 app；新构建内没有旧内核开关。不得通过把 key 重新注入 Python 来“快速修复”。
+- **数据问题**：旧 artifacts 保留可读；重新生成时按新 logic/stage version 替换，不删除历史。
+
+### 12.5 缓存与一次性失效
+
+- 交付时统一设置 `MATERIALS_LOGIC_VERSION="2"`、`REPORT_LOGIC_VERSION="2"`、`STAGE_LOGIC_VERSIONS["paper_card"]="2"`、`STAGE_LOGIC_VERSIONS["matrix"]="2"`。
+- 旧卡/矩阵/材料/报告仍可读；新路径的 validity/identity 不匹配时表现为需要重新生成，不静默复用旧结果。
+- 不把 runtime 版本、`config_revision`、临时 prompt 或 `degraded` 混入旧 key；contract hash 是唯一 prompt/schema 身份。
 
 ## 13. 验证与验收
 
@@ -2024,7 +1981,7 @@ POST /conversations/{id}/turns (Python)
 - `test_ai_error_mapping.py`：附录 B 每一行；`request_attempted`/state/retryable。
 - `test_ai_ledger.py`：intent 先行、agent 聚合、group 行、cost/usage、unknown 恢复、不写 prompt/key。
 - `test_ai_client.py`：fake/HTTP 响应解析、SSE、cancel 对账、传输中断、`config_revision` 传递。
-- 现有 `test_model01_*`、`test_stream08_*`、`test_quality_*`、`test_refactor_*`、`test_faults_and_recovery.py`、`test_materials_report_persistence.py` 全量保留并适配 fake/真实 runtime 两种模式；`test_model_protocols.py`/`test_model01_http.py` 的 provider HTTP 断言在 P1 迁移到 runtime contract tests。
+- 现有 `test_model01_*`、`test_stream08_*`、`test_quality_*`、`test_refactor_*`、`test_faults_and_recovery.py`、`test_materials_report_persistence.py` 全量保留并适配 fake/真实 runtime 两种模式；`test_model_protocols.py`/`test_model01_http.py` 的 provider HTTP 断言在交付前迁移到 runtime contract tests，不保留 Python adapter。
 - `test_ai_runtime_binary.py`：设置 `AI_RUNTIME_BIN` 时启动真实二进制；否则 `pytest.skip`；CI 必须设置。
 
 ### 13.4 阶段验收矩阵
@@ -2046,7 +2003,7 @@ POST /conversations/{id}/turns (Python)
 | 类别 | 注入 |
 |---|---|
 | HTTP | 401/403、429 + Retry-After（秒/日期/毫秒）、408、500/502/503、连接拒绝、DNS 失败、连接中途重置 |
-| SSE | 半帧、无终止帧、非法 UTF-8、超大事件、慢 drip、错误 Content-Type、纯 JSON 回退 |
+| SSE | 半帧、无终止帧、非法 UTF-8、超大事件、慢 drip、错误 Content-Type、`json_text` 降级 |
 | 模型输出 | 空响应、reasoning-only、length（有/无 partial）、非法 JSON、字段名错误、假 alias、缺字段、重复 cell、跨论文证据、多工具、无工具 |
 | 取消 | 用户取消、任务取消、deadline、Python kill、runtime kill、Tauri 退出、客户端断开 |
 | 配置 | strict require 不支持、tools 不支持、config revision stale、admin token 错误、key 缺失、header 含 canary |
@@ -2066,8 +2023,8 @@ POST /conversations/{id}/turns (Python)
 ### 13.7 性能/容量验收
 
 - 记录基线：6 篇 mock 任务总时长、chat 首 token、单次 card/matrix 调用数、runtime 冷启动、二进制大小。
-- P1 后：transport 引入的额外延迟（本地 loopback）<50ms P95；首 token 不晚于旧路径 +100ms。
-- P5/P6 后：卡片调用数约为每篇 5–7 次（默认模板），矩阵 6 篇约 6–8 次；记录实际 token/成本；若总时长 >1.5× 基线，需在发布说明中解释并考虑调大 `max_tokens`/合并组。
+- 交付后：transport 引入的额外延迟（本地 loopback）<50ms P95；首 token 不晚于现有版本 +100ms。
+- 本次交付后：卡片调用数约为每篇 5–7 次（默认模板），矩阵 6 篇约 6–8 次；记录实际 token/成本；若总时长 >1.5× 基线，需在发布说明中解释并考虑调大 `max_tokens`/合并组。
 - runtime 常驻内存 <200MB（不含 Bun 运行时开销）；空闲 CPU 接近 0；无请求泄漏。
 - 并发 4 个 chat + 1 个 matrix 不触发 429；8 个以上按协议 429。
 
@@ -2095,31 +2052,31 @@ python3 scripts/build_release.py
 python3 scripts/preflight.py
 python3 scripts/verify_bundle.py
 python3 scripts/benchmark.py --fixture fixtures/expected/acceptance.json --mode mock --runs 3
-python3 scripts/run_logged.py --phase A --name backend-tests -- bash -lc "cd server && uv run pytest -q"
+python3 scripts/run_logged.py --phase acceptance --name backend-tests -- bash -lc "cd server && uv run pytest -q"
 ```
 
 所有验收命令通过 `scripts/run_logged.py` 记录；manifest 只能由原始日志生成。新增阶段名：`ai-runtime-typecheck`、`ai-runtime-tests`、`ai-runtime-build`、`ai-runtime-smoke`。
 
-## 14. 旧内核退出标准
+## 14. 交付完成标准（一次性切换，旧内核已删除）
 
-只有同时满足以下条件，才允许删除 Python 自研 provider 内核与 `legacy_json`：
+本交付没有“先保留、后删除”的过渡状态。合并到 main 与发布时，以下条件必须全部为真：
 
-1. **入口覆盖**：7 个阶段全部默认 `tool_v1/agent_v1/text_v1`（smalltalk 为 `chat_text.text_v1`）；全量验收运行中 `ModelCall.contract_version` 不含 `legacy_json`。
+1. **入口覆盖**：7 个阶段全部使用 `tool_v1/agent_v1/text_v1`（smalltalk 为 `chat_text.text_v1`）；全量验收运行中 `ModelCall.contract_version` 只出现这些版本。
 2. **代码清除**：
    - 删除 `server/app/llm/adapters.py`、`transport.py`、provider streaming（`SSEDecoder` 保留并迁移）、`OpenAICompat/Responses/Anthropic` 分支、`ModelGateway._request/_call_with_cancel/resolve_target`。
    - 删除 `Settings.llm_api_key`、`llm_headers` 及所有读取；`rg -n "llm_api_key|llm_headers|COSCIENCE_LLM_API_KEY|COSCIENCE_LLM_HEADERS" server apps` 无生产命中。
-   - 删除 runtime `legacy_json` 分支；只保留 `tool_v1` + `json_text` 能力降级。
-   - 删除旧 prompt/schema 常量与旧 JSON 修复；`stage_fingerprint` 只引用新 contract hash。
-3. **行为 parity**：现有后端/前端/E2E/benchmark 全绿；9 个原有错误码路径有测试；取消/期限/unknown 账本语义不变。
+   - 删除 runtime 的旧 prompt/旧 JSON 分支；只保留新 contract + `json_text` 能力降级。
+   - 删除旧 prompt/schema 常量、旧 JSON 解析/修复、旧 Agent/恢复路径；`stage_fingerprint` 只引用新 contract hash。
+3. **行为 parity**：现有后端/前端/E2E/benchmark 全绿；原有错误码路径有测试；取消/期限/unknown 账本语义不变。
 4. **结构化可靠性**：卡片/矩阵/材料/报告在 faux 1000-token 截断、无工具、参数非法、strict 不支持、reasoning-only 下均有明确结果；无 `MATRIX_INCOMPLETE` 新行。
 5. **数据迁移**：logic/stage version 已升；旧 artifacts 可读、不被复用、不被删除；回归证明新生成会 demote 旧产物。
 6. **安全**：canary 零命中；Python 环境无 key/headers；runtime 只监听 loopback；错误脱敏测试通过。
 7. **打包**：macOS arm64 + Windows x64 的 app 包含可执行 runtime；`--self-check`、启动顺序、健康、重启、退出、签名（macOS）通过；`preflight/provenance/manifest` 覆盖 runtime。
 8. **文档/验收**：README:125 的矩阵口径已更新；验收 fixture/manifest 期望调用数已更新；本文与实现无偏差。
 9. **无自写循环**：代码审查清单 §6.11 通过；runtime 中不存在第二套 Agent/工具调度。
-10. **回退说明**：发布说明明确“P7 后只能回退上一版 app”；不再保留 Python 直连 provider 的运行时开关。
+10. **发布回退说明**：新构建内没有 Python 直连 provider 的运行时开关，也没有 `legacy_json`；严重问题只能回退上一版 app。发布说明必须写明这一点。
 
-任何一项未满足，保留 `legacy_json` 作为迁移期兼容层；不得以“测试通过”为由提前删除。
+任何一项未满足，就不合并、不发布；修正后重新走同一交付门。不得保留 `legacy_json` 兼容层，也不得把未完成阶段单独发布。
 
 ## 15. 风险、假设与自审
 
@@ -2138,8 +2095,8 @@ python3 scripts/run_logged.py --phase A --name backend-tests -- bash -lc "cd ser
 | Windows 进程/签名 | 残留进程/安装包 | Job Object；macOS 深签；Windows 签名列入后续；CI smoke |
 | 旧产物一次性失效 | 用户看到需重新生成 | 保留旧产物可读；只在成功新生成时 demote；发布说明 |
 | runtime 内存中的 key | 进程 dump/内存读取 | 不写文件/日志；不启用 debug payload；OS 进程隔离；退出清理 |
-| 无 `response_format` | json_text 依赖提示 | 结构化最终用工具；json_text 只作降级/legacy；Python 解析/校验 |
-| 迁移期双契约 | 维护成本 | P1 后所有 transport 已统一；P7 删除 legacy；每阶段独立开关 |
+| 无 `response_format` | json_text 依赖提示 | 结构化最终用工具；json_text 只作 provider 不支持 tools 时的能力降级；Python 解析/校验 |
+| 一次性切换回归面大 | 所有阶段同时改路径，问题定位成本高 | 工作包并行开发 + 单一合并门 + 全量阶段验收；不允许部分发布；失败即修正后再走同一门 |
 
 ### 15.2 假设
 
@@ -2153,15 +2110,16 @@ python3 scripts/run_logged.py --phase A --name backend-tests -- bash -lc "cd ser
 
 ### 15.3 自审结果
 
-- 架构决策无候选式分支：provider/loop/结构化/密钥/迁移顺序均已定。
+- 架构决策无候选式分支：provider/loop/结构化/密钥/语言边界/实施顺序均已定。
 - 协议字段均有类型、必填性、限额或错误码；7 个阶段均有模式/工具/schema/分组/校验/持久化/验收。
 - 密钥路径唯一：Tauri 钥匙串 → runtime 内存；Python 只拿 request token；canary 验收明确。
 - 无自写 Agent 循环：唯一多轮循环是 `pi-agent-core`；structured 的纠错循环固定 ≤2 次；Python 分组是数据分片。
-- 迁移与回退自洽：P1 原子 transport cutover；P2-P6 阶段开关可回退到 runtime `legacy_json`；P7 删除。
+- 一次性完整切换自洽：无 `legacy_json`、无阶段开关、无后续清理阶段；工作包可拆分开发，但合并门要求全部阶段完成并删除旧内核。
 - 兼容面明确：前端事件/错误码/账本/缓存公式保持不变；一次性失效通过 logic/stage version 解释。
+- 语言边界明确：AI 生成内核 TypeScript/Pi+Bun；Tauri Rust；文献/PDF/MinerU/docvortex/fastembed 等继续 Python；Kimi Code CLI 为 TypeScript/Node.js，不是 Rust。
 - 范围受控：只改本文；未把解析/检索/导出/前端迁入 runtime。
 - 未发现常见占位词（用 `T[B]D|TO[D]O|待[定]|暂[定]|二选[一]|可选方[案]` 扫描）；附录 A 的动态 enum 符号 `ALIASES/DOC_IDS/DIMENSION_KEYS/TEMPLATE_KEYS/GROUP_SIZE/CELL_COUNT` 均在第 A.0 节定义。
-- 交叉引用检查：§5 协议字段与 §9 client、§11 Tauri、§13 测试一致；§8 分组常量与 §12 验收一致。
+- 交叉引用检查：§5 协议字段与 §9 client、§11 Tauri、§13 测试一致；§8 分组常量与 §12 工作包/§14 交付门一致。
 
 ## 附录 A：工具 JSON Schema
 
@@ -2542,47 +2500,47 @@ python3 scripts/run_logged.py --phase A --name backend-tests -- bash -lc "cd ser
 
 ### C.1 新增
 
-| 路径 | 阶段 | 用途 |
+| 路径 | 工作包 | 用途 |
 |---|---|---|
-| `apps/ai-runtime/package.json`、`tsconfig.json`、`src/**`、`test/**` | P0 | Bun runtime |
-| `server/app/ai/client.py` | P0 | HTTP/fake client |
-| `server/app/ai/contracts.py`、`schemas.py`、`errors.py` | P0/P2+ | 契约/映射 |
-| `server/app/ai/grouping.py`、`checkpoints.py` | P3/P5/P6 | 分组/检查点 |
-| `server/app/services/streaming_text.py`、`server/app/services/sse.py` | P1 | `StatementTextStream` 与 `SSEDecoder` 新家 |
-| `server/alembic/versions/0007_ai_runtime_ledger.py` | P0 | 账本列 |
-| `scripts/build_ai_runtime.py`、`scripts/security_canary.py` | P0/P1 | 构建/安全 |
-| `server/tests/test_ai_*.py` | P0+ | 测试 |
+| `apps/ai-runtime/package.json`、`tsconfig.json`、`src/**`、`test/**` | W0 | Bun runtime |
+| `server/app/ai/client.py` | W1 | HTTP/fake client |
+| `server/app/ai/contracts.py`、`schemas.py`、`errors.py` | W1 | 契约/映射 |
+| `server/app/ai/grouping.py`、`checkpoints.py` | W2 | 分组/检查点 |
+| `server/app/services/streaming_text.py`、`server/app/services/sse.py` | W2 | `StatementTextStream` 与 `SSEDecoder` 新家 |
+| `server/alembic/versions/0007_ai_runtime_ledger.py` | W1 | 账本列 |
+| `scripts/build_ai_runtime.py`、`scripts/security_canary.py` | W0/W3 | 构建/安全 |
+| `server/tests/test_ai_*.py` | W1/W2 | 测试 |
 
 ### C.2 修改
 
-| 路径 | 阶段 | 改动 |
+| 路径 | 工作包 | 改动 |
 |---|---|---|
-| `server/app/llm/gateway.py` | P0/P1 | facade + client + 账本；删除 provider 传输 |
-| `server/app/services/query_rewrite.py` | P2 | tool contract |
-| `server/app/services/chat.py` | P4 | agent + provisional 通道 |
-| `server/app/services/paper_cards.py` | P5 | 预分组/检查点 |
-| `server/app/services/matrices.py` | P6 | cell/diff 分组 |
-| `server/app/services/materials_reports/materials_generation.py`、`report_generation.py` | P3 | 分批 + deadline/cancel |
-| `server/app/services/tasks.py` | P5/P6 | 检查点、矩阵错误 |
-| `server/app/models.py` | P0 | `ModelCall` 新列 |
-| `server/app/config.py` | P1 | AI runtime 配置；删除 key/headers |
-| `server/app/services/settings_store.py`、`server/app/api/v1/userdata.py` | P1 | 非密钥元数据 |
-| `server/app/main.py` | P1 | client 生命周期、`/ready` |
-| `server/app/services/validity.py`、`materials_reports/identity.py` | P3/P5/P6 | logic/stage version |
-| `apps/desktop/src-tauri/src/lib.rs`、`tauri.conf.json` | P1 | runtime 生命周期/资源/环境 |
-| `scripts/build_release.py`、`preflight.py`、`provenance.py`、`manifest.py`、`verify_logs.py`、`verify_bundle.py` | P1/P7 | 构建/记录 |
-| `README.md:125`、`fixtures/expected/acceptance.json` | P6 | 矩阵验收口径 |
-| `package.json`、`pnpm-workspace.yaml`、`pnpm-lock.yaml` | P0 | 增加 `apps/ai-runtime` 工作区与锁定依赖 |
-| `apps/web/src/api/types.ts` | P1 | 可选：`SidecarStatus.ai_runtime` additive 类型 |
+| `server/app/llm/gateway.py` | W1/W2 | facade + client + 账本；删除 provider 传输 |
+| `server/app/services/query_rewrite.py` | W2 | tool contract |
+| `server/app/services/chat.py` | W2 | agent + provisional 通道 |
+| `server/app/services/paper_cards.py` | W2 | 预分组/检查点 |
+| `server/app/services/matrices.py` | W2 | cell/diff 分组 |
+| `server/app/services/materials_reports/materials_generation.py`、`report_generation.py` | W2 | 分批 + deadline/cancel |
+| `server/app/services/tasks.py` | W2 | 检查点、矩阵错误 |
+| `server/app/models.py` | W1 | `ModelCall` 新列 |
+| `server/app/config.py` | W2 | AI runtime 配置；删除 key/headers |
+| `server/app/services/settings_store.py`、`server/app/api/v1/userdata.py` | W2 | 非密钥元数据 |
+| `server/app/main.py` | W2 | client 生命周期、`/ready` |
+| `server/app/services/validity.py`、`materials_reports/identity.py` | W2 | logic/stage version |
+| `apps/desktop/src-tauri/src/lib.rs`、`tauri.conf.json` | W3 | runtime 生命周期/资源/环境 |
+| `scripts/build_release.py`、`preflight.py`、`provenance.py`、`manifest.py`、`verify_logs.py`、`verify_bundle.py` | W3 | 构建/记录 |
+| `README.md:125`、`fixtures/expected/acceptance.json` | W2/W5 | 矩阵/卡片验收口径 |
+| `package.json`、`pnpm-workspace.yaml`、`pnpm-lock.yaml` | W0 | 增加 `apps/ai-runtime` 工作区与锁定依赖 |
+| `apps/web/src/api/types.ts` | W3 | 可选：`SidecarStatus.ai_runtime` additive 类型 |
 
-### C.3 删除（P7）
+### C.3 删除（本次交付）
 
 - `server/app/llm/adapters.py`
 - `server/app/llm/transport.py`
 - `server/app/llm/streaming.py` 的 provider 部分（`SSEDecoder` 迁出后删除）
 - `ModelGateway` 的 `_request/_call_with_cancel/resolve_target` 与 adapter imports
 - `Settings.llm_api_key`、`llm_headers`
-- runtime `legacy_json` 分支与旧 prompt/解析
+- 旧 prompt/schema 常量、旧 JSON 解析/修复、旧 Agent/恢复路径
 - 旧 `MATRIX_INCOMPLETE` 生成路径（错误码保留用于历史行）
 
 ## 附录 D：协议示例
@@ -2629,9 +2587,11 @@ data: {"request_id":"air_demo","ok":true,"result":{"kind":"structured","argument
 | 检查 | 命令/方法 | 结果 |
 |---|---|---|
 | 占位符 | `rg -n "T[B]D|TO[D]O|待[定]|暂[定]|二选[一]|可选方[案]"` | 通过：零命中（不含本表命令自身） |
+| 一次性切换 | 扫描 `legacy_json`/后续清理/阶段开关 | 通过：旧契约只以“禁止/删除”出现；生产计划为 W0–W5 工作包，无阶段开关/无延后清理 |
+| 语言边界 | 对照 §3.0/D11/§11.2 | 通过：AI 内核 TS/Pi+Bun、Tauri Rust、PDF/MinerU/docvortex/fastembed/文献留 Python；Kimi Code CLI 明确为 TypeScript/Node.js |
 | 协议字段闭环 | 手工对照 §5.5/§5.6/§5.7/§9.1/§11.2 | 通过：请求字段均有类型/必填/限额；响应/SSE/客户端一一对应 |
 | 阶段覆盖 | 对照 §2.1 的 7 阶段与 §8 的 8 个小节 | 通过：query_rewrite/smalltalk/chat/understanding/card/matrix/materials/report 全覆盖 |
 | 错误映射 | 对照 §5.10/附录 B/`ERROR_CATALOG` | 通过：20 个 runtime code、传输失败、401/426 均映射到现有 code/HTTP/retryable |
 | 密钥边界 | 对照 §4/§9.5/§11.4/§13.6 | 通过：key/header 只进 runtime；Python 只拿 request token；canary 验收明确 |
 | 范围 | `git diff --name-only main...HEAD` | 通过：仅 `docs/superpowers/specs/2026-12-11-ai-runtime-migration-design.md` |
-| 交叉引用 | 手工检查章节号/路径/常量 | 通过：§5↔§9↔§11↔§13 一致；分组常量与验收一致；无 `$ref`/`$same` 进入 provider schema |
+| 交叉引用 | 手工检查章节号/路径/常量 | 通过：§5↔§9↔§11↔§13↔§14 一致；分组常量与工作包/交付门一致；无 `$ref`/`$same` 进入 provider schema |
