@@ -85,6 +85,10 @@ class _MinerUCorrupted(Exception):
     pass
 
 
+class _ImplementationError(RuntimeError):
+    """A parser-range/type error that retrying another tier cannot fix."""
+
+
 @dataclass
 class AdapterRecord:
     native_type: str
@@ -121,6 +125,11 @@ class _PageState:
 class _GroupResult:
     pages: dict[int, dict[str, Any]]
     chunk_id: str
+    tier: str
+    parse_mode: str
+    requested_pages: tuple[int, ...]
+    whole_document: bool = False
+    fallback: bool = False
 
 
 def _configure_mineru_home() -> None:
@@ -355,11 +364,13 @@ def _page_rotation(page: Any) -> int:
 
 
 def _document_year(document: Mapping[str, Any], metadata: Mapping[str, Any]) -> int | None:
+    # Original file metadata wins; MinerU's document timestamps only fill gaps
+    # (design §4.1/§8.8).
     for value in (
-        document.get("created_at"),
-        document.get("modified_at"),
         metadata.get("/CreationDate"),
         metadata.get("/ModDate"),
+        document.get("created_at"),
+        document.get("modified_at"),
     ):
         match = re.search(r"(19|20)\d{2}", str(value or ""))
         if match:
@@ -445,7 +456,7 @@ class _TierExecutor:
             if code == "file_corrupted":
                 raise _MinerUCorrupted(str(exc)) from exc
             if code in {"page_range_invalid", "file_type_unsupported"}:
-                raise RuntimeError(str(exc)) from exc
+                raise _ImplementationError(str(exc)) from exc
             raise
         duration_ms = int((time.perf_counter() - started) * 1000)
         middle = result.to_dict()
@@ -468,7 +479,13 @@ class _TierExecutor:
             if page_index in parsed:
                 raise RuntimeError(f"duplicate page_idx {page_index} in MinerU result")
             parsed[page_index] = page
-        return _GroupResult(parsed, chunk_id)
+        return _GroupResult(
+            pages=parsed,
+            chunk_id=chunk_id,
+            tier=tier,
+            parse_mode=parse_mode,
+            requested_pages=tuple(pages),
+        )
 
     def run_group(
         self,
@@ -484,7 +501,7 @@ class _TierExecutor:
             return self._call(tier, parse_mode, ordered, image_analysis=image_analysis)
         except PermissionError:
             raise
-        except RuntimeError:
+        except _ImplementationError:
             raise
         except Exception:
             if (tier, parse_mode) == ("standard", "auto"):
@@ -493,21 +510,29 @@ class _TierExecutor:
 
     def _retry_standard(self, pages: Sequence[int], all_pages: Sequence[int]) -> _GroupResult:
         try:
-            return self._call("standard", "auto", pages)
+            result = self._call("standard", "auto", pages)
+            result.fallback = True
+            return result
         except PermissionError:
             raise
-        except RuntimeError:
+        except _ImplementationError:
             raise
         except _MinerUCorrupted as exc:
             if set(pages) != set(all_pages):
                 try:
-                    return self._call("standard", "auto", list(all_pages))
+                    result = self._call("standard", "auto", list(all_pages))
                 except _MinerUCorrupted as retry_exc:
                     raise ValueError(f"corrupted: {retry_exc}") from retry_exc
+                result.fallback = True
+                result.whole_document = True
+                return result
             raise ValueError(f"corrupted: {exc}") from exc
         except Exception:
             if set(pages) != set(all_pages):
-                return self._call("standard", "auto", list(all_pages))
+                result = self._call("standard", "auto", list(all_pages))
+                result.fallback = True
+                result.whole_document = True
+                return result
             raise
 
     def close(self) -> None:
@@ -648,6 +673,30 @@ def _unverified_reasons(triggers: Iterable[str]) -> list[str]:
     return reasons
 
 
+_TRANSIENT_REASONS = frozenset(
+    {
+        "escalation_failed",
+        "empty_equation_unverified",
+        "table_unverified",
+        "order_unverified",
+        "bbox_unverified",
+        "recall_warn",
+    }
+)
+
+
+def _reconcile_final_reasons(state: _PageState) -> None:
+    """Make reasons/quality match the finally accepted page, not an old candidate."""
+    state.reasons = [reason for reason in state.reasons if reason not in _TRANSIENT_REASONS]
+    if state.evaluation:
+        _merge_reasons(state, state.evaluation.reasons)
+        if state.evaluation.triggers:
+            _merge_reasons(state, _unverified_reasons(state.evaluation.triggers))
+            return
+    if state.arbitration == "escalation_failed":
+        state.arbitration = "kept_lower"
+
+
 def _trim_chunks(chunks: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     if len(chunks) <= 32:
         return list(chunks)
@@ -698,8 +747,22 @@ def _parse_tiered(
         warnings = {}
     raw_by_page: dict[int, dict[str, Any]] = {}
     chunk_ids: dict[int, str] = {}
+    actual_tier: dict[int, str] = {}
+    fallback_pages: set[int] = set()
     for group in plan.groups:
         result = executor.run_group(group.tier, group.parse_mode, list(group.pages), all_pages)
+        if result.whole_document:
+            # The engine already recovered the whole document with standard/auto.
+            # Accept it atomically, keep any earlier per-group results, and stop
+            # the remaining initial groups so no page is parsed or merged twice.
+            for page_index, raw in result.pages.items():
+                if page_index not in all_pages or page_index in raw_by_page:
+                    continue
+                raw_by_page[page_index] = raw
+                chunk_ids[page_index] = result.chunk_id
+                actual_tier[page_index] = result.tier
+                fallback_pages.add(page_index)
+            break
         for page_index, raw in result.pages.items():
             if page_index not in all_pages:
                 continue
@@ -707,22 +770,29 @@ def _parse_tiered(
                 raise RuntimeError(f"page {page_index} parsed twice in one document")
             raw_by_page[page_index] = raw
             chunk_ids[page_index] = result.chunk_id
+            actual_tier[page_index] = result.tier
+            if result.fallback:
+                fallback_pages.add(page_index)
 
-    routes = list(plan.page_routes)
+    routes = list(plan.page_routes) if plan.page_routes else ["native"] * page_count
     tier_by_page: dict[int, str] = {}
     for group in plan.groups:
         for page_index in group.pages:
             tier_by_page[page_index] = group.tier
             if group.tier == "basic" and routes[page_index] == "native":
                 routes[page_index] = "structured"
-    if not routes:
-        routes = ["native"] * page_count
+    for page_index, tier in actual_tier.items():
+        tier_by_page[page_index] = tier
+        if tier == "standard":
+            routes[page_index] = "standard"
 
     proceed = dict(raw_by_page)
     records = _records_snapshot(proceed, page_sizes, all_pages)
     states: dict[int, _PageState] = {}
     for page_index in all_pages:
         reason_list = list(plan.reasons.get(page_index, ()))
+        if page_index in fallback_pages:
+            reason_list.append("chunk_retry")
         if routes[page_index] == "unavailable":
             states[page_index] = _PageState(
                 page_index, None, "", "unavailable", None, None, reason_list, [], None, None, None
@@ -862,7 +932,7 @@ def _parse_tiered(
 
     standard_pages: list[int] = []
     for state in states.values():
-        if state.raw is None:
+        if state.raw is None or state.tier == "standard":
             continue
         triggers = set(state.evaluation.triggers) if state.evaluation else set()
         if triggers or "escalation_failed" in state.reasons:
@@ -945,20 +1015,26 @@ def _parse_tiered(
             state.chunk_id = result.chunk_id
             _merge_reasons(state, ["chunk_retry"])
 
+    # Re-evaluate every accepted page from the final candidates and reconcile
+    # transient reasons (a later tier that fully resolves a gate must not keep
+    # escalation_failed; a gate that still fails must surface *_unverified).
+    chosen_raw = {
+        page_index: state.raw
+        for page_index, state in states.items()
+        if state.raw is not None
+    }
+    final_records = _records_snapshot(chosen_raw, page_sizes, all_pages)
+    for state in states.values():
+        if state.raw is None:
+            continue
+        _evaluate_state(state, final_records, probes, plan if probes else None)
+        _reconcile_final_reasons(state)
+
     # Final adaptation and page-level readability adjustments.
-    final_records: dict[int, list[AdapterRecord]] = {}
     final_routes: dict[int, str] = {}
     for page_index in all_pages:
         state = states[page_index]
-        raw = state.raw
-        if raw is None:
-            final_records[page_index] = []
-            final_routes[page_index] = "unavailable"
-            continue
-        final_records[page_index] = records_from_middle_page(
-            raw, page_index, *page_sizes[page_index]
-        )
-        final_routes[page_index] = state.route
+        final_routes[page_index] = state.route if state.raw is not None else "unavailable"
 
     pages, adapt_warnings = adapt_pages(
         final_records,

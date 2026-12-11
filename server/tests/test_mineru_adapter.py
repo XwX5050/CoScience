@@ -3,6 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from mineru.errors import InvalidRequestError
 
 from app.parsing.mineru_adapter import adapt_pages, parse_pdf_file, records_from_middle_page
 from app.parsing.pdf_probe import PageProbe
@@ -379,3 +380,259 @@ def test_author_fallback_rejects_sentence_body(runtime) -> None:
 
     assert result["authors"] == ["Suzete Chiviacowsky", "Ricardo Drews"]
     assert all("空间推理" not in author for author in result["authors"])
+
+
+def _equation_block(text: str, index: int) -> dict:
+    top = 0.30 + index * 0.06
+    return {"type": "equation", "bbox": [0.1, top, 0.6, top + 0.04], "content": text}
+
+
+def _equation_middle(equations: list[str]) -> dict:
+    data = _middle()
+    data["pages"][0]["blocks"] = [
+        {
+            "type": "text",
+            "bbox": [0.1, 0.1, 0.9, 0.22],
+            "content": [_span("Body text for the accepted page with enough content to remain readable.")],
+        },
+        *[_equation_block(text, index) for index, text in enumerate(equations)],
+    ]
+    data["pages"][1]["blocks"] = [
+        {
+            "type": "text",
+            "bbox": [0.1, 0.1, 0.9, 0.3],
+            "content": [_span("Second page body text with enough words to remain readable content.")],
+        }
+    ]
+    return data
+
+
+class _ScriptedParser:
+    def __init__(self, tier: str, parse_mode: str, script, calls: list[tuple[str, str, str]]) -> None:
+        self.tier = tier
+        self.parse_mode = parse_mode
+        self.script = script
+        self.calls = calls
+
+    def parse(self, path, page_range: str = ""):
+        self.calls.append((self.tier, self.parse_mode, page_range))
+        outcome = self.script(self.tier, self.parse_mode, page_range)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return SimpleNamespace(to_dict=lambda: outcome)
+
+    def close(self) -> None:
+        return None
+
+
+def _install_script(monkeypatch, script) -> list[tuple[str, str, str]]:
+    calls: list[tuple[str, str, str]] = []
+
+    def factory(**kwargs):
+        return _ScriptedParser(kwargs["tier"], kwargs["parse_mode"], script, calls)
+
+    monkeypatch.setattr("app.parsing.mineru_adapter.MinerUParser", factory)
+    return calls
+
+
+def test_partially_recovered_equations_stay_unverified_and_partial(runtime, monkeypatch) -> None:
+    pdf, _ = runtime
+
+    def script(tier: str, parse_mode: str, page_range: str) -> dict | Exception:
+        if tier == "flash":
+            return _equation_middle(["", ""])
+        if (tier, parse_mode) == ("basic", "txt"):
+            return _equation_middle(["", "x = 1"])
+        if (tier, parse_mode) == ("standard", "auto"):
+            return _equation_middle(["", "x = 1", "y = 2"])
+        raise AssertionError((tier, parse_mode, page_range))
+
+    _install_script(monkeypatch, script)
+
+    result = parse_pdf_file(str(pdf))
+
+    page_zero = result["pages"][0]
+    route = next(entry for entry in result["routing"]["pages"] if entry["page_index"] == 0)
+    assert page_zero["text_source"] == "mineru_standard"
+    assert route["route"] == "standard"
+    assert "empty_equation_unverified" in route["reasons"]
+    assert result["quality"] == "partial"
+    assert sum(1 for block in page_zero["blocks"] if block["block_type"] == "equation" and not block["text"].strip()) == 1
+
+
+def test_standard_success_clears_transient_escalation_failure(runtime, monkeypatch) -> None:
+    pdf, _ = runtime
+
+    def script(tier: str, parse_mode: str, page_range: str) -> dict | Exception:
+        if tier == "flash":
+            return _equation_middle([""])
+        if (tier, parse_mode) == ("basic", "txt"):
+            return _equation_middle([""])
+        if (tier, parse_mode) == ("standard", "auto"):
+            return _equation_middle(["x = 1"])
+        raise AssertionError((tier, parse_mode, page_range))
+
+    _install_script(monkeypatch, script)
+
+    result = parse_pdf_file(str(pdf))
+
+    page_zero = result["pages"][0]
+    route = next(entry for entry in result["routing"]["pages"] if entry["page_index"] == 0)
+    assert page_zero["text_source"] == "mineru_standard"
+    assert route["route"] == "standard"
+    assert "escalation_failed" not in route["reasons"]
+    assert not any(reason.endswith("_unverified") for reason in route["reasons"])
+    assert result["quality"] == "good"
+
+
+def test_single_group_standard_retry_reports_standard_source(runtime, monkeypatch) -> None:
+    pdf, _ = runtime
+    calls = _install_script(
+        monkeypatch,
+        lambda tier, parse_mode, page_range: (
+            RuntimeError("flash engine failed") if tier == "flash" else _middle()
+        ),
+    )
+
+    result = parse_pdf_file(str(pdf))
+
+    assert result["routing"]["page_routes"] == ["standard", "standard"]
+    assert [page["text_source"] for page in result["pages"]] == ["mineru_standard", "mineru_standard"]
+    assert all(entry["route"] == "standard" for entry in result["routing"]["pages"])
+    assert all("chunk_retry" in entry["reasons"] for entry in result["routing"]["pages"])
+    assert result["routing"]["chunks"][0]["tier"] == "standard"
+    assert result["quality"] == "good"
+    assert any(call[:2] == ("standard", "auto") for call in calls)
+
+
+def test_whole_document_standard_fallback_stops_remaining_groups(runtime, monkeypatch) -> None:
+    pdf, _ = runtime
+    monkeypatch.setattr(
+        "app.parsing.mineru_adapter.probe_pdf",
+        lambda path: [
+            PageProbe(0, 612.0, 792.0, 0, 200, 0.0, 0, ""),
+            PageProbe(1, 612.0, 792.0, 0, 0, 0.92, 1, ""),
+        ],
+    )
+
+    def fallback_middle() -> dict:
+        data = _middle()
+        data["pages"][0]["blocks"] = [
+            {
+                "type": "text",
+                "bbox": [0.1, 0.1, 0.9, 0.3],
+                "content": [_span("Recovered page zero body text with enough words to stay readable.")],
+            }
+        ]
+        data["pages"][1]["blocks"] = [
+            {
+                "type": "text",
+                "bbox": [0.1, 0.1, 0.9, 0.3],
+                "content": [_span("Recovered page one body text with enough words to stay readable.")],
+            }
+        ]
+        return data
+
+    def script(tier: str, parse_mode: str, page_range: str) -> dict | Exception:
+        if tier == "flash":
+            return InvalidRequestError("file_corrupted", "flash group corrupted")
+        if (tier, parse_mode) == ("standard", "auto"):
+            if page_range == "1":
+                return InvalidRequestError("file_corrupted", "single-page retry corrupted")
+            if page_range == "1-2":
+                return fallback_middle()
+        raise AssertionError((tier, parse_mode, page_range))
+
+    calls = _install_script(monkeypatch, script)
+
+    result = parse_pdf_file(str(pdf))
+
+    assert result["routing"]["page_routes"] == ["standard", "standard"]
+    assert [page["text_source"] for page in result["pages"]] == ["mineru_standard", "mineru_standard"]
+    assert result["quality"] == "good"
+    assert not any(call[:2] == ("basic", "auto") for call in calls), calls
+    assert any(call == ("standard", "auto", "1-2") for call in calls)
+
+
+def test_document_year_prefers_pdf_metadata_over_mineru(runtime, monkeypatch) -> None:
+    pdf, _ = runtime
+    reader = _FakeReader()
+    reader.metadata = {
+        "/Title": "Filename looking title",
+        "/CreationDate": "D:20200101000000Z",
+        "/ModDate": "D:20210101000000Z",
+    }
+    monkeypatch.setattr("app.parsing.mineru_adapter.PdfReader", lambda path: reader)
+
+    result = parse_pdf_file(str(pdf))
+
+    assert result["year"] == 2020
+
+
+def test_document_year_falls_back_to_mineru_when_pdf_metadata_is_missing(runtime, monkeypatch) -> None:
+    pdf, _ = runtime
+    reader = _FakeReader()
+    reader.metadata = {"/Title": "Filename looking title"}
+    monkeypatch.setattr("app.parsing.mineru_adapter.PdfReader", lambda path: reader)
+
+    result = parse_pdf_file(str(pdf))
+
+    assert result["year"] == 2025
+
+
+def _table_gate_middle(*, has_table: bool) -> dict:
+    data = _middle()
+    blocks = [
+        {
+            "type": "text",
+            "bbox": [0.1, 0.1, 0.9, 0.22],
+            "content": [_span("Body text around the table with enough readable words for this page.")],
+        }
+    ]
+    if has_table:
+        blocks.append(
+            {
+                "type": "table",
+                "bbox": [0.1, 0.4, 0.9, 0.6],
+                "content": [
+                    {"type": "table_body", "bbox": [0.1, 0.4, 0.9, 0.58], "content": ""},
+                    {"type": "table_caption", "bbox": [0.1, 0.58, 0.9, 0.6], "content": [_span("Table 1: Counts")]},
+                ],
+            }
+        )
+    else:
+        blocks.append(
+            {"type": "table_caption", "bbox": [0.1, 0.4, 0.9, 0.42], "content": [_span("Table 1: Counts")]}
+        )
+    data["pages"][0]["blocks"] = blocks
+    data["pages"][1]["blocks"] = [
+        {
+            "type": "text",
+            "bbox": [0.1, 0.1, 0.9, 0.3],
+            "content": [_span("Second page body text with enough words to remain readable content.")],
+        }
+    ]
+    return data
+
+
+def test_unresolved_table_gate_is_reported_as_table_unverified(runtime, monkeypatch) -> None:
+    pdf, _ = runtime
+
+    def script(tier: str, parse_mode: str, page_range: str) -> dict | Exception:
+        if tier == "flash":
+            return _table_gate_middle(has_table=False)
+        if (tier, parse_mode) in {("basic", "txt"), ("standard", "auto")}:
+            return _table_gate_middle(has_table=True)
+        raise AssertionError((tier, parse_mode, page_range))
+
+    _install_script(monkeypatch, script)
+
+    result = parse_pdf_file(str(pdf))
+
+    page_zero = result["pages"][0]
+    route = next(entry for entry in result["routing"]["pages"] if entry["page_index"] == 0)
+    assert route["route"] == "native"
+    assert page_zero["text_source"] == "mineru_native"
+    assert "table_unverified" in route["reasons"]
+    assert not any(block["block_type"] == "table" and block["text"].strip() for block in page_zero["blocks"])
+    assert result["quality"] == "partial"
