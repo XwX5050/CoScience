@@ -123,7 +123,7 @@ export class AiRuntimeError extends Error {
       code: this.code,
       message: this.message,
       retryable: this.retryable,
-      detail: this.detail,
+      detail: sanitizeDetailValue(this.detail) as Record<string, unknown>,
       request_attempted: this.requestAttempted,
       provider_status: this.providerStatus,
       usage: this.usage,
@@ -162,7 +162,7 @@ export class TransportError extends Error {
         code: this.code,
         message: this.message,
         retryable: TRANSPORT_RETRYABLE[this.code],
-        detail: this.detail,
+        detail: sanitizeDetailValue(this.detail) as Record<string, unknown>,
       },
     };
   }
@@ -224,12 +224,50 @@ function normalizeKey(key: string): string {
   return key.toLowerCase().replace(/[-_\s.]/g, "");
 }
 
+function isSecretKey(key: string): boolean {
+  return SECRET_KEY_NAMES.has(normalizeKey(key));
+}
+
+/**
+ * Matches a JSON key/value pair for a secret-looking key, including quoted
+ * and escaped-quoted keys (`"api_key"`, `\"x_api_key\"`) and custom
+ * separators (`x-api-key`, `x.api.key`, `API-KEY`). The key prefix is
+ * preserved; the value is replaced.
+ */
+const SECRET_KEY_PAIR_PATTERN =
+  /(\\?"(?:api[._-]?key|x[._-]?api[._-]?key|authorization|x[._-]?coscience[._-]?(?:ai[._-]?token|admin[._-]?token|token))\\?"\s*:\s*)(\\?"(?:[^"\\]|\\.)*\\?"|[^,}\]]+)/gi;
+
+function redactJsonSecretPairs(value: string): string {
+  return value.replace(
+    SECRET_KEY_PAIR_PATTERN,
+    (_match, keyPrefix: string) => {
+      const quote = keyPrefix.startsWith('\\"') ? '\\"' : '"';
+      return `${keyPrefix}${quote}${REDACTED}${quote}`;
+    },
+  );
+}
+
+function redactWholeJsonDocument(value: string): string {
+  const trimmed = value.trim();
+  const isObject = trimmed.startsWith("{") && trimmed.endsWith("}");
+  const isArray = trimmed.startsWith("[") && trimmed.endsWith("]");
+  if (!isObject && !isArray) return value;
+  try {
+    return JSON.stringify(redactSecretsInJson(JSON.parse(trimmed)));
+  } catch {
+    return value;
+  }
+}
+
 /**
  * Redacts provider text before it can reach a log line or a protocol response.
- * Masks bearer/authorization/api-key patterns and truncates to 500 characters.
+ * Handles plain-text bearer/authorization/api-key patterns, JSON keys with
+ * custom separators (api_key, x_api_key, x-api-key, x.api.key, authorization)
+ * and escaped JSON-in-JSON strings, and truncates to 500 characters.
  */
 export function redact(text: string): string {
-  let value = String(text);
+  let value = redactWholeJsonDocument(String(text));
+  value = redactJsonSecretPairs(value);
   value = value.replace(/(authorization\s*[:=]\s*)([^\s,;]+)/gi, `$1${REDACTED}`);
   value = value.replace(/(bearer\s+)[A-Za-z0-9._~+/=-]+/gi, `$1${REDACTED}`);
   value = value.replace(/(x-api-key\s*[:=]\s*)([^\s,;]+)/gi, `$1${REDACTED}`);
@@ -246,9 +284,28 @@ export function redactSecretsInJson(value: unknown): unknown {
   if (value && typeof value === "object") {
     const result: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      result[key] = SECRET_KEY_NAMES.has(normalizeKey(key))
+      result[key] = isSecretKey(key)
         ? REDACTED
         : redactSecretsInJson(item);
+    }
+    return result;
+  }
+  return value;
+}
+
+/**
+ * JSON-aware recursive sanitizer for error detail objects and log fields.
+ * Secret-looking keys are replaced and every string value passes through
+ * `redact()` so JSON-embedded or plain-text provider secrets cannot escape.
+ */
+export function sanitizeDetailValue(value: unknown): unknown {
+  if (typeof value === "string") return redact(value);
+  if (Array.isArray(value)) return value.map((item) => sanitizeDetailValue(item));
+  if (value && typeof value === "object") {
+    const redacted = redactSecretsInJson(value) as Record<string, unknown>;
+    const result: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(redacted)) {
+      result[key] = sanitizeDetailValue(item);
     }
     return result;
   }

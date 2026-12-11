@@ -7,7 +7,13 @@ import {
 import { resolveTimeouts } from "./generation.ts";
 import type { RuntimeConfig, InstalledConfig } from "./config.ts";
 import { ConfigError, ConfigStore } from "./config.ts";
-import { AiRuntimeError, PayloadLimitError, TransportError } from "./errors.ts";
+import {
+  AiRuntimeError,
+  PayloadLimitError,
+  redact,
+  sanitizeDetailValue,
+  TransportError,
+} from "./errors.ts";
 import {
   byteLength,
   MAX_SSE_EVENT_BYTES,
@@ -108,7 +114,7 @@ export function startServer(options: ServerOptions): RunningServer {
                 code: error.code,
                 message: error.message,
                 retryable: false,
-                detail: error.detail,
+                detail: sanitizeDetailValue(error.detail),
               },
             },
             requestIdOf(request.url),
@@ -229,7 +235,7 @@ export function startServer(options: ServerOptions): RunningServer {
             code: error.code,
             message: error.message,
             retryable: false,
-            detail: error.detail,
+            detail: sanitizeDetailValue(error.detail),
           },
         });
       }
@@ -1148,7 +1154,9 @@ export function createStderrLogger(level: "info" | "error" | "silent"): Logger {
         level: eventLevel,
       };
       for (const [key, value] of Object.entries(fields)) {
-        if (allowedKeys.has(key)) output[key] = value;
+        if (allowedKeys.has(key)) {
+          output[key] = typeof value === "string" ? redact(value) : value;
+        }
       }
       process.stderr.write(`${JSON.stringify(output)}\n`);
     },

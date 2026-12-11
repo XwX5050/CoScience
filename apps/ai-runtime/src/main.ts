@@ -2,6 +2,7 @@ import { Agent } from "@earendil-works/pi-agent-core";
 import { fauxProvider } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createStderrLogger, startServer } from "./server.ts";
+import { redact } from "./errors.ts";
 import { GENERATE_ERROR_CODES, PROTOCOL_VERSION, RUNTIME_VERSION } from "./types.ts";
 
 const SELF_CHECK_MODEL_ID = "self-check";
@@ -126,7 +127,7 @@ if (import.meta.main) {
         ts: new Date().toISOString(),
         level: "error",
         event: "ai_runtime_fatal",
-        error: error instanceof Error ? error.message : String(error),
+        error: redact(error instanceof Error ? error.message : String(error)),
       })}\n`,
     );
     process.exit(1);

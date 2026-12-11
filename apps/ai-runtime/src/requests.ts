@@ -1,4 +1,4 @@
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, FetchFunction } from "@earendil-works/pi-ai";
 import { AiRuntimeError, PayloadLimitError, redact, TransportError } from "./errors.ts";
 import type {
   AiErrorPayload,
@@ -132,6 +132,7 @@ export class RequestState {
   payloadAttempts = 0;
   dispatchCount = 0;
   responseCount = 0;
+  fetchCount = 0;
   agentSteps = 0;
   providerStatus: number | null = null;
   providerRequestId: string | null = null;
@@ -167,8 +168,30 @@ export class RequestState {
     return this.controller.signal;
   }
 
+  /**
+   * Provider request boundary. Passed to Pi as `options.fetch`; every real
+   * HTTP attempt (including retries with no response) increments the count.
+   */
+  readonly fetch: FetchFunction = Object.assign(
+    (input: Parameters<FetchFunction>[0], init?: Parameters<FetchFunction>[1]) => {
+      this.fetchCount += 1;
+      this.requestAttempted = true;
+      return globalThis.fetch(input, init);
+    },
+    {
+      preconnect: (...args: Parameters<typeof globalThis.fetch.preconnect>) => {
+        globalThis.fetch.preconnect?.(...args);
+      },
+    },
+  ) as FetchFunction;
+
   get attempts(): number {
-    return Math.max(this.dispatchCount, this.payloadAttempts, this.responseCount);
+    return Math.max(
+      this.fetchCount,
+      this.dispatchCount,
+      this.payloadAttempts,
+      this.responseCount,
+    );
   }
 
   latencyMs(): number {
@@ -422,6 +445,9 @@ export class RequestState {
     error.providerStatus = error.providerStatus ?? this.providerStatus;
     if (this.usage.messages > 0 || error.usage.total_tokens === 0) {
       error.usage = this.usageSnapshot();
+    }
+    if (this.clamped && error.detail.clamped === undefined) {
+      error.detail.clamped = true;
     }
     error.attempts = Math.max(error.attempts, this.attempts);
     error.latencyMs = this.latencyMs();

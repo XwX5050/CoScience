@@ -223,6 +223,37 @@ describe("real Pi provider HTTP contract (loopback)", () => {
     expect(mock.requests.length).toBe(1);
   });
 
+  test("never leaks JSON-form secrets from a real Pi 401 response", async () => {
+    mock.requests.length = 0;
+    mock.responses.length = 0;
+    const canaries = [
+      "jsonSecretCanary123",
+      "headerSecretCanary456",
+      "authSecretCanary789",
+      "customSeparatorCanary000",
+      "nestedCanary111",
+    ];
+    mock.responses.push(() =>
+      Response.json(
+        {
+          error: {
+            message:
+              'invalid api key {"api_key":"jsonSecretCanary123","x_api_key":"headerSecretCanary456","authorization":"authSecretCanary789","x.api.key":"customSeparatorCanary000","nested":{"API-KEY":"nestedCanary111"}}',
+            type: "authentication_error",
+          },
+        },
+        { status: 401, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const outcome = await run();
+    expect(outcome.error?.code).toBe("AUTH_FAILED");
+    const payload = JSON.stringify(outcome.error?.toPayload());
+    for (const canary of canaries) {
+      expect(payload).not.toContain(canary);
+    }
+  });
+
   test("retries a 500 and surfaces PROVIDER_REJECTED after exhaustion", async () => {
     mock.requests.length = 0;
     mock.responses.length = 0;

@@ -747,6 +747,51 @@ describe("loopback HTTP protocol", () => {
     }
   });
 
+  test("clamped request timeout reports detail.clamped and stops at the config ceiling", async () => {
+    const server = startTestServer({
+      config: {
+        timeouts: {
+          request_ms: 300,
+          idle_timeout_ms: 5_000,
+          max_retries: 0,
+          max_retry_delay_ms: 0,
+        },
+      },
+    });
+    try {
+      const config = server.store.active!;
+      const body = structuredRequest(config, {
+        request_id: "air_clamped_timeout",
+        mode: "text",
+        stage: "chat_text",
+        contract_version: "chat_text.text_v1",
+        tools: [],
+        system_prompt: "你是助手。",
+        messages: [{ role: "user", content: "你好" }],
+        timeout_ms: 5_000,
+        idle_timeout_ms: 5_000,
+      });
+      server.faux.setResponses([
+        async () => {
+          await delay(2_000);
+          return fauxAssistantMessage("迟到的回答");
+        },
+      ]);
+      const started = Date.now();
+      const response = await postGenerate(server, body);
+      const elapsed = Date.now() - started;
+
+      expect(response.status).toBe(200);
+      expect(response.body.ok).toBe(false);
+      expect(response.body.error.code).toBe("TIMEOUT");
+      expect(response.body.error.detail.reason).toBe("deadline");
+      expect(response.body.error.detail.clamped).toBe(true);
+      expect(elapsed).toBeLessThan(1_500);
+    } finally {
+      await server.running.stop();
+    }
+  }, 10_000);
+
   test("client disconnect cancels the provider request", async () => {
     const server = startTestServer({ tokensPerSecond: 30 });
     try {

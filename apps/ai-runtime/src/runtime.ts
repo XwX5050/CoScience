@@ -146,6 +146,7 @@ async function callOnce(options: CallOnceOptions): Promise<AssistantMessage> {
     temperature: typeof req.temperature === "number" ? req.temperature : 0,
     reasoning: toPiThinking(options.reasoning),
     signal: state.signal,
+    fetch: state.fetch,
     maxRetries: timeouts.maxRetries,
     maxRetryDelayMs: timeouts.maxRetryDelayMs,
     timeoutMs: Math.max(1, state.remainingMs()),

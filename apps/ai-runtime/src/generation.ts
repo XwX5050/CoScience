@@ -331,7 +331,7 @@ export function classifyErrorText(text: string, state: RequestState): AiRuntimeE
       }),
     );
   }
-  if (/timeout|timed out|etimedout|econnreset|econnrefused|socket hang up|network error/i.test(text)) {
+  if (/timeout|timed out|etimedout|econnreset|econnrefused|socket hang up|socket closed|other side closed|fetch failed|premature close|network error/i.test(text)) {
     return state.decorateError(
       new AiRuntimeError("TIMEOUT", undefined, {
         detail: { reason: "transport", provider_message: redact(text) },
@@ -375,24 +375,41 @@ export function classifyThrown(
       }),
     );
   }
-  if (error instanceof Error) {
-    const mapped = classifyErrorText(error.message, state);
-    if (mapped) return mapped;
-    return state.decorateError(
-      new AiRuntimeError("INTERNAL", undefined, {
-        detail: { message: redact(error.message), ...state.partialDetail() },
-        cause: error,
-      }),
-    );
-  }
-  const text = String(error);
+  const text = errorChainText(error);
   const mapped = classifyErrorText(text, state);
   if (mapped) return mapped;
   return state.decorateError(
     new AiRuntimeError("INTERNAL", undefined, {
       detail: { message: redact(text), ...state.partialDetail() },
+      cause: error,
     }),
   );
+}
+
+/**
+ * Flattens an error and its `cause` chain (for example undici's
+ * `TypeError: fetch failed` -> `SocketError: other side closed`) so transport
+ * classification does not depend on the outer wrapper message alone.
+ */
+function errorChainText(error: unknown): string {
+  const parts: string[] = [];
+  let current: unknown = error;
+  for (let depth = 0; depth < 5 && current !== undefined && current !== null; depth += 1) {
+    if (typeof current === "object") {
+      const record = current as Record<string, unknown>;
+      if (typeof record.message === "string" && record.message.length > 0) {
+        parts.push(record.message);
+      }
+      if (typeof record.code === "string" || typeof record.code === "number") {
+        parts.push(String(record.code));
+      }
+      current = record.cause;
+    } else {
+      parts.push(String(current));
+      break;
+    }
+  }
+  return parts.join(" | ");
 }
 
 export function lengthError(state: RequestState): AiRuntimeError {
