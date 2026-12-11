@@ -112,3 +112,105 @@ if __name__ == "__main__":
     target = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "fixtures/papers")
     for p in build_corpus(target):
         print(p)
+
+
+SENTENCE = "Feedback and practice shape durable learning in realistic classroom settings."
+
+
+def _text_page_pdf(path: pathlib.Path, pages: int = 2) -> pathlib.Path:
+    c = canvas.Canvas(str(path), pagesize=A4, invariant=1)
+    width, height = A4
+    for page in range(pages):
+        c.setFont("Helvetica", 14)
+        c.drawString(60, height - 70, "Synthetic probe corpus")
+        c.setFont("Helvetica", 10.5)
+        y = height - 100
+        for line in range(22):
+            c.drawString(60, y, f"{SENTENCE} Page {page + 1} line {line + 1}.")
+            y -= 14
+        c.showPage()
+    c.save()
+    return path
+
+
+def _rasterised_page_pdf(source: pathlib.Path, page_index: int, path: pathlib.Path, dpi: int = 200) -> pathlib.Path:
+    import io
+
+    import pypdfium2 as pdfium
+    from pypdf import PdfReader, PdfWriter
+
+    document = pdfium.PdfDocument(str(source))
+    try:
+        image = document[page_index].render(scale=dpi / 72.0).to_pil()
+    finally:
+        document.close()
+    buffer = io.BytesIO()
+    image.save(buffer, format="PDF", resolution=dpi)
+    reader = PdfReader(io.BytesIO(buffer.getvalue()))
+    writer = PdfWriter()
+    writer.add_page(reader.pages[0])
+    with path.open("wb") as handle:
+        writer.write(handle)
+    return path
+
+
+def build_mixed_text_scan_blank_pdf(directory: pathlib.Path | None = None) -> pathlib.Path:
+    """Two text pages, one full-page raster scan and one blank page."""
+    from pypdf import PdfReader, PdfWriter
+
+    directory = directory or pathlib.Path.cwd()
+    directory.mkdir(parents=True, exist_ok=True)
+    text_pdf = _text_page_pdf(directory / "mixed_text_source.pdf")
+    scan_pdf = _rasterised_page_pdf(text_pdf, 0, directory / "mixed_scan_page.pdf")
+    text_reader = PdfReader(str(text_pdf))
+    scan_reader = PdfReader(str(scan_pdf))
+    writer = PdfWriter()
+    writer.add_page(text_reader.pages[0])
+    writer.add_page(text_reader.pages[1])
+    writer.add_page(scan_reader.pages[0])
+    writer.add_blank_page(width=A4[0], height=A4[1])
+    target = directory / "mixed_text_scan_blank.pdf"
+    with target.open("wb") as handle:
+        writer.write(handle)
+    return target
+
+
+def build_mixed_scan_pdf(directory: pathlib.Path | None = None) -> pathlib.Path:
+    """P2 pages 0-1 with page 2 replaced by a 200 dpi full-page image.
+
+    The rasterised page keeps P2 page 3's original text layer as OCR ground
+    truth in tests while the new PDF exposes no text for it.
+    """
+    from pypdf import PdfReader, PdfWriter
+
+    directory = directory or pathlib.Path.cwd()
+    directory.mkdir(parents=True, exist_ok=True)
+    root = pathlib.Path(__file__).resolve().parents[2]
+    source = root / "fixtures" / "open-papers" / "P2_generic_feedback_children.pdf"
+    scan_pdf = _rasterised_page_pdf(source, 2, directory / "p2_page3_scan.pdf")
+    source_reader = PdfReader(str(source))
+    scan_reader = PdfReader(str(scan_pdf))
+    writer = PdfWriter()
+    writer.add_page(source_reader.pages[0])
+    writer.add_page(source_reader.pages[1])
+    writer.add_page(scan_reader.pages[0])
+    target = directory / "mixed_scan.pdf"
+    with target.open("wb") as handle:
+        writer.write(handle)
+    return target
+
+
+def build_rotated_pdf(directory: pathlib.Path, rotation: int) -> pathlib.Path:
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import NameObject, NumberObject
+
+    base = _text_page_pdf(directory / f"probe_base_{rotation}.pdf", pages=1)
+    reader = PdfReader(str(base))
+    page = reader.pages[0]
+    page[NameObject("/Rotate")] = NumberObject(rotation)
+    writer = PdfWriter()
+    writer.add_page(page)
+    target = directory / f"probe_rotated_{rotation}.pdf"
+    with target.open("wb") as handle:
+        writer.write(handle)
+    return target

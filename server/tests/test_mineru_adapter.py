@@ -4,7 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.parsing.mineru_adapter import parse_pdf_file
+from app.parsing.mineru_adapter import adapt_pages, parse_pdf_file, records_from_middle_page
+from app.parsing.pdf_probe import PageProbe
 from app.services.evidence import build_evidence_id
 
 
@@ -62,8 +63,16 @@ def _middle(*, title: str = "Layout title", text_layer: bool = True) -> dict:
             {
                 "page_idx": 1,
                 "blocks": [
-                    {"type": "text", "bbox": [0.1, 0.1, 0.48, 0.3], "content": [_span("Second column starts here.")]},
-                    {"type": "text", "bbox": [0.55, 0.1, 0.88, 0.3], "content": [_span("Right column follows it.")]},
+                    {
+                        "type": "text",
+                        "bbox": [0.1, 0.1, 0.48, 0.3],
+                        "content": [_span("Second column starts here with enough words for the readable threshold.")],
+                    },
+                    {
+                        "type": "text",
+                        "bbox": [0.55, 0.1, 0.88, 0.3],
+                        "content": [_span("Right column follows it with additional body text.")],
+                    },
                 ],
             },
         ],
@@ -94,6 +103,13 @@ def runtime(tmp_path, monkeypatch):
         writer.write(handle)
     monkeypatch.setenv("MINERU_HOME", str(tmp_path / "models"))
     monkeypatch.setattr("app.parsing.mineru_adapter.PdfReader", lambda path: _FakeReader())
+    monkeypatch.setattr(
+        "app.parsing.mineru_adapter.probe_pdf",
+        lambda path: [
+            PageProbe(0, 612.0, 792.0, 0, 500, 0.0, 0, ""),
+            PageProbe(1, 612.0, 792.0, 0, 500, 0.0, 0, ""),
+        ],
+    )
     parser = SimpleNamespace(parse=lambda path, page_range="": SimpleNamespace(to_dict=lambda: _middle()))
     monkeypatch.setattr("app.parsing.mineru_adapter.MinerUParser", lambda **kwargs: parser)
     return pdf, parser
@@ -105,7 +121,7 @@ def test_mineru_blocks_preserve_structure_and_metadata(runtime) -> None:
     result = parse_pdf_file(str(pdf))
 
     assert result["parser_name"] == "mineru"
-    assert result["parser_version"] == "4.2.3-adapter-3"
+    assert result["parser_version"] == "4.2.3-adapter-4"
     assert result["title"] == "Effects of Generic Feedback"
     assert result["authors"] == ["Suzete Chiviacowsky", "Ricardo Drews"]
     assert result["year"] == 2025
@@ -127,8 +143,11 @@ def test_mineru_blocks_preserve_structure_and_metadata(runtime) -> None:
     assert all("not-text" not in block["text"] for block in blocks)
     assert [block["block_no"] for block in blocks] == list(range(len(blocks)))
     assert [block["reading_order"] for block in blocks] == list(range(len(blocks)))
-    assert result["pages"][0]["text_source"] == "mineru_hybrid"
-    assert result["pages"][1]["text"].splitlines() == ["Second column starts here.", "Right column follows it."]
+    assert result["pages"][0]["text_source"] == "mineru_native"
+    assert result["pages"][1]["text"].splitlines() == [
+        "Second column starts here with enough words for the readable threshold.",
+        "Right column follows it with additional body text.",
+    ]
     assert parser.parse is not None
 
 
@@ -136,6 +155,13 @@ def test_ocr_output_is_not_misreported_as_missing_text(tmp_path, monkeypatch) ->
     pdf = tmp_path / "scanned.pdf"
     pdf.write_bytes(b"%PDF-1.7")
     monkeypatch.setattr("app.parsing.mineru_adapter.PdfReader", lambda path: _FakeReader(text_layer=False))
+    monkeypatch.setattr(
+        "app.parsing.mineru_adapter.probe_pdf",
+        lambda path: [
+            PageProbe(0, 612.0, 792.0, 0, 0, 0.92, 1, ""),
+            PageProbe(1, 612.0, 792.0, 0, 0, 0.92, 1, ""),
+        ],
+    )
     parser = SimpleNamespace(parse=lambda path, page_range="": SimpleNamespace(to_dict=lambda: _middle()))
     monkeypatch.setattr("app.parsing.mineru_adapter.MinerUParser", lambda **kwargs: parser)
 
@@ -151,7 +177,7 @@ def test_mineru_parser_major_separates_new_evidence_ids() -> None:
     from app.parsing.pdf import PARSER_MAJOR, PARSER_VERSION
 
     assert PARSER_MAJOR == 2
-    assert PARSER_VERSION == "4.2.3-adapter-3"
+    assert PARSER_VERSION == "4.2.3-adapter-4"
     evidence_id = build_evidence_id("prj", "doc", 0, 3, "quote", parser_major=PARSER_MAJOR)
     assert evidence_id.startswith("EV-PRJ-DOC-2-0-3-")
 
@@ -165,42 +191,49 @@ def test_public_entry_delegates_to_mineru(monkeypatch) -> None:
     assert callable(pdf_module._parse_pdf_file_legacy)
 
 
-def test_full_width_front_matter_keeps_native_position_before_columns() -> None:
-    from app.parsing.mineru_adapter import _reading_order
+def _adapt_blocks(blocks: list[dict], *, page_index: int = 0) -> list[dict]:
+    records = {page_index: records_from_middle_page({"page_idx": page_index, "blocks": blocks}, page_index, 612.0, 792.0)}
+    pages, _ = adapt_pages(records, page_sizes={page_index: (612.0, 792.0)}, page_routes={page_index: "native"})
+    return pages[0]["blocks"]
 
-    records = [
-        {"type": "doc_title", "text": "Paper title", "bbox": [0.1, 0.05, 0.9, 0.08]},
-        {"type": "paragraph_title", "text": "Abstract", "bbox": [0.1, 0.1, 0.3, 0.12]},
-        {"type": "text", "text": "Full-width abstract", "bbox": [0.1, 0.13, 0.9, 0.18]},
-        {"type": "text", "text": "Left introduction", "bbox": [0.1, 0.23, 0.48, 0.35]},
-        {"type": "text", "text": "Right introduction", "bbox": [0.55, 0.23, 0.9, 0.35]},
+
+def test_native_block_order_is_preserved() -> None:
+    blocks = [
+        {"type": "header", "bbox": [0.1, 0.02, 0.3, 0.04], "content": [_span("RUNNING HEADER")]},
+        {"type": "text", "bbox": [0.1, 0.1, 0.48, 0.3], "content": [_span("LEFT")]},
+        {"type": "text", "bbox": [0.55, 0.1, 0.9, 0.3], "content": [_span("RIGHT")]},
+        {"type": "footer", "bbox": [0.1, 0.95, 0.5, 0.97], "content": [_span("Footer")]},
+        {"type": "page_number", "bbox": [0.5, 0.95, 0.52, 0.97], "content": [_span("42")]},
     ]
 
-    assert _reading_order(records) == records
+    adapted = _adapt_blocks(blocks)
+
+    assert [block["text"] for block in adapted] == ["RUNNING HEADER", "LEFT", "RIGHT", "Footer", "42"]
 
 
-def test_reversed_column_runs_are_sorted_without_moving_wide_blocks() -> None:
-    from app.parsing.mineru_adapter import _reading_order
-
-    records = [
-        {"type": "text", "text": "Wide abstract", "bbox": [0.1, 0.05, 0.9, 0.1]},
-        {"type": "text", "text": "Right one", "bbox": [0.55, 0.15, 0.9, 0.2]},
-        {"type": "text", "text": "Right two", "bbox": [0.55, 0.25, 0.9, 0.3]},
-        {"type": "text", "text": "Left one", "bbox": [0.1, 0.15, 0.48, 0.2]},
-        {"type": "text", "text": "Left two", "bbox": [0.1, 0.25, 0.48, 0.3]},
-        {"type": "text", "text": "Wide continuation", "bbox": [0.1, 0.35, 0.9, 0.4]},
+def test_furniture_is_stabilised_without_moving_body() -> None:
+    blocks = [
+        {"type": "text", "bbox": [0.1, 0.1, 0.48, 0.3], "content": [_span("FIRST BODY")]},
+        {"type": "header", "bbox": [0.1, 0.02, 0.3, 0.04], "content": [_span("Header")]},
+        {"type": "page_number", "bbox": [0.5, 0.5, 0.52, 0.52], "content": [_span("7")]},
+        {"type": "text", "bbox": [0.55, 0.1, 0.9, 0.3], "content": [_span("SECOND BODY")]},
+        {"type": "footer", "bbox": [0.1, 0.95, 0.5, 0.97], "content": [_span("Footer")]},
     ]
 
-    ordered = _reading_order(records)
+    adapted = _adapt_blocks(blocks)
 
-    assert [record["text"] for record in ordered] == [
-        "Wide abstract",
-        "Left one",
-        "Left two",
-        "Right one",
-        "Right two",
-        "Wide continuation",
+    assert [block["text"] for block in adapted] == ["Header", "FIRST BODY", "SECOND BODY", "7", "Footer"]
+
+
+def test_body_order_is_never_resorted() -> None:
+    blocks = [
+        {"type": "text", "bbox": [0.55, 0.1, 0.9, 0.3], "content": [_span("RIGHT FIRST")]},
+        {"type": "text", "bbox": [0.1, 0.1, 0.48, 0.3], "content": [_span("LEFT SECOND")]},
     ]
+
+    adapted = _adapt_blocks(blocks)
+
+    assert [block["text"] for block in adapted] == ["RIGHT FIRST", "LEFT SECOND"]
 
 
 def test_local_models_do_not_require_remote_downloads(tmp_path, monkeypatch) -> None:

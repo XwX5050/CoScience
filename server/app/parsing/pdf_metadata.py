@@ -43,6 +43,71 @@ def quote_hash(text: str) -> str:
     return hashlib.sha256(normalize_quote(text).encode("utf-8")).hexdigest()
 
 
+_TITLE_TERMINAL_PUNCTUATION = ":：;,，"
+_CJK_TITLE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def normalise_title(text: str) -> str:
+    """NFKC + whitespace + cross-line hyphen repair used for title comparison."""
+    out = unicodedata.normalize("NFKC", str(text or ""))
+    out = re.sub(r"\s+", " ", out)
+    out = re.sub(r"(?<=[A-Za-z])-\s+(?=[A-Za-z])", "-", out)
+    return out.strip()
+
+
+def _strip_title_punctuation(text: str) -> str:
+    return text.rstrip(_TITLE_TERMINAL_PUNCTUATION).strip()
+
+
+def _valid_title(candidate: str, *, stem: str, layout: bool = False) -> bool:
+    if not candidate or "\n" in candidate:
+        return False
+    if layout and "running head" in candidate.casefold():
+        return False
+    core = _strip_title_punctuation(candidate)
+    if not core or len(core) > 300:
+        return False
+    cjk = bool(_CJK_TITLE.search(core))
+    if len(core) < (4 if cjk else 8):
+        return False
+    if core.casefold() in PLACEHOLDER_TITLES or core.casefold() == stem.strip().casefold():
+        return False
+    if core.startswith("10.") or re.search(r"pone\.\d+", core, re.I):
+        return False
+    if core.upper() in TITLE_SKIP:
+        return False
+    return True
+
+
+def select_title(doc_title: str, layout_title: str, metadata_title: str, stem: str) -> str:
+    """Pick the full title per design §4.9 and strip trailing punctuation."""
+    document = normalise_title(doc_title)
+    layout = normalise_title(layout_title)
+    metadata = normalise_title(metadata_title)
+    document_core = _strip_title_punctuation(document)
+    document_valid = _valid_title(document, stem=stem)
+    layout_valid = _valid_title(layout, stem=stem, layout=True)
+    metadata_valid = _valid_title(metadata, stem=stem)
+    chosen = ""
+    if layout_valid and (
+        not document_valid
+        or document.endswith(tuple(_TITLE_TERMINAL_PUNCTUATION))
+        or (
+            bool(document_core)
+            and layout.startswith(document_core)
+            and len(layout) >= len(document_core) + 4
+        )
+    ):
+        chosen = layout
+    elif document_valid:
+        chosen = document
+    elif metadata_valid:
+        chosen = metadata
+    else:
+        chosen = stem
+    return _strip_title_punctuation(normalise_title(chosen)) or stem
+
+
 def _looks_like_authors(text: str) -> bool:
     compact = text.strip()
     if not compact or len(compact) > 200:
