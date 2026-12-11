@@ -254,6 +254,29 @@ describe("real Pi provider HTTP contract (loopback)", () => {
     }
   });
 
+  test("never leaks Authorization Bearer non-sk tokens from a real Pi 401 response", async () => {
+    mock.requests.length = 0;
+    mock.responses.length = 0;
+    mock.responses.push(() =>
+      Response.json(
+        {
+          error: {
+            message:
+              "invalid api key Authorization: Bearer plainAuthCanary987",
+            type: "authentication_error",
+          },
+        },
+        { status: 401, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const outcome = await run();
+    expect(outcome.error?.code).toBe("AUTH_FAILED");
+    const payload = JSON.stringify(outcome.error?.toPayload());
+    expect(payload).not.toContain("plainAuthCanary987");
+    expect(payload).toContain("[redacted]");
+  });
+
   test("retries a 500 and surfaces PROVIDER_REJECTED after exhaustion", async () => {
     mock.requests.length = 0;
     mock.responses.length = 0;

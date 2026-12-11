@@ -268,7 +268,13 @@ function redactWholeJsonDocument(value: string): string {
 export function redact(text: string): string {
   let value = redactWholeJsonDocument(String(text));
   value = redactJsonSecretPairs(value);
-  value = value.replace(/(authorization\s*[:=]\s*)([^\s,;]+)/gi, `$1${REDACTED}`);
+  // Consume an optional Bearer scheme together with the token so
+  // `Authorization: Bearer <token>` cannot leave the token behind. The
+  // optional second token also covers other schemes (for example Basic).
+  value = value.replace(
+    /(authorization\s*[:=]\s*)(?:bearer\s+)?[^\s,;]+(?:\s+[^\s,;]+)?/gi,
+    `$1${REDACTED}`,
+  );
   value = value.replace(/(bearer\s+)[A-Za-z0-9._~+/=-]+/gi, `$1${REDACTED}`);
   value = value.replace(/(x-api-key\s*[:=]\s*)([^\s,;]+)/gi, `$1${REDACTED}`);
   value = value.replace(/(api[_-]?key\s*[:=]\s*)(["']?)([^\s"',;]+)/gi, `$1$2${REDACTED}`);

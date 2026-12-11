@@ -1125,7 +1125,12 @@ function logTerminal(
   });
 }
 
-export function createStderrLogger(level: "info" | "error" | "silent"): Logger {
+export function createStderrLogger(
+  level: "info" | "error" | "silent",
+  write: (line: string) => void = (line) => {
+    process.stderr.write(line);
+  },
+): Logger {
   const allowedKeys = new Set([
     "request_id",
     "stage",
@@ -1158,7 +1163,7 @@ export function createStderrLogger(level: "info" | "error" | "silent"): Logger {
           output[key] = typeof value === "string" ? redact(value) : value;
         }
       }
-      process.stderr.write(`${JSON.stringify(output)}\n`);
+      write(`${JSON.stringify(output)}\n`);
     },
   };
 }

@@ -5,6 +5,7 @@ import {
   redactSecretsInJson,
   sanitizeDetailValue,
 } from "../src/errors.ts";
+import { createStderrLogger } from "../src/server.ts";
 
 const JSON_SECRET_CASES = [
   '{"api_key":"jsonSecretCanary123"}',
@@ -41,6 +42,50 @@ describe("provider text redaction", () => {
     expect(json).not.toContain("Canary");
     expect(json).not.toContain("canary");
     expect(json).toContain("keep-me");
+  });
+
+  test("redacts Authorization Bearer tokens with mixed case and spacing", () => {
+    const cases = [
+      "Authorization: Bearer plainAuthCanary987",
+      "authorization:bearer lowerCaseCanary123",
+      "AUTHORIZATION = Bearer    spacedCanary456",
+      "Authorization:\tBearer\ttabCanary789",
+      "Authorization : Bearer spacedColonCanary222",
+      "AUTHORIZATION:BEARER UPPERCanary333",
+      "Bearer bareTokenCanary000",
+      "Authorization: Basic basicCanary111",
+    ];
+    for (const text of cases) {
+      const output = redact(text);
+      expect(output).not.toMatch(/Canary\d+/);
+      expect(output).toContain("[redacted]");
+    }
+  });
+
+  test("redacts Authorization Bearer tokens in recursive detail payloads", () => {
+    const error = new AiRuntimeError("AUTH_FAILED", undefined, {
+      detail: {
+        provider_message: "401: Authorization: Bearer plainAuthCanary987",
+        nested: { authorization: "Bearer nestedCanary123" },
+        list: ["Authorization: Bearer listCanary456"],
+      },
+    });
+    const json = JSON.stringify(error.toPayload());
+    expect(json).not.toMatch(/Canary\d+/);
+    expect(json).toContain("[redacted]");
+  });
+
+  test("logger redacts Authorization Bearer tokens", () => {
+    let output = "";
+    const logger = createStderrLogger("info", (line) => {
+      output += line;
+    });
+    logger.event("error", {
+      event: "provider_error",
+      request_id: "Authorization: Bearer plainAuthCanary987",
+    });
+    expect(output).not.toContain("plainAuthCanary987");
+    expect(output).toContain("[redacted]");
   });
 
   test("redactSecretsInJson is recursive and preserves non-secret keys", () => {
