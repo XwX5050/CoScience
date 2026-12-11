@@ -282,19 +282,24 @@ Expected: 全部通过；无网络、无真实 key。
 - Modify: `server/app/llm/smalltalk.py`
 - Create: `server/tests/test_ai_chat_contract.py`
 - Modify: `server/tests/test_model01_chat_output.py`
+- Modify: `server/tests/test_model01_http.py`
+- Modify: `server/tests/test_model01_recovery.py`
+- Modify: `server/tests/test_reasoning_output.py`
+- Modify: `server/tests/test_refactor_chat.py`
+- Modify: `server/tests/test_refactor_http_integration.py`
 - Modify: `server/tests/test_stream08_chat.py`
 
 - [ ] **Step 1: 写入口与流式失败测试**
 
-断言 query rewrite 调 `submit_keywords` 且 2–6 个关键词；chat 使用 `run_agent`，provisional 只消费 tool delta；understanding 非流式；smalltalk 只走 text。保留本地关键词 fallback、引用校验、取消 partial、数字与方向检查。
+断言 query rewrite 调 `submit_keywords` 且 2–6 个关键词；chat 使用 `run_agent`；正常工具路径 provisional 只消费 `tool_call_delta`，当 `start.effective_mode="json_text"`（provider 不支持 tools）时只消费 `text_delta` 且以 `json_mode=True` 喂 `_ProvisionalAnswer`，两路互斥；understanding 非流式；smalltalk 只走 text。覆盖 tools=false 降级：`json_text` 路径首 delta 来自 `text_delta` 且忽略 `tool_call_delta`；正常路径忽略 `text_delta`；`reset` 后下一次 delta 覆盖；`done` 用最终文本覆盖 provisional。保留本地关键词 fallback、引用校验、取消 partial、数字与方向检查。
 
 - [ ] **Step 2: 实现切换**
 
-删除这些服务对旧 SYSTEM_PROMPT、JSON 修复与 adapter 行为的依赖。chat 的 Python 预检索和 evidence alias 构建保持，runtime 只收到 submit schema；`_ProvisionalAnswer` 改由 `on_tool_delta` 驱动，`on_reset` 清空。smalltalk 的截断提示与取消行为保持。
+删除这些服务对旧 SYSTEM_PROMPT、JSON 修复与 adapter 行为的依赖。chat 的 Python 预检索和 evidence alias 构建保持，runtime 只收到 submit schema；按 `start.effective_mode` 选择唯一 provisional 通道：`agent`/工具路径只绑定 `on_tool_delta`，`json_text` 路径只绑定 `on_text_delta`（`json_mode=True`），两路不得同时喂；`on_reset` 清空，`done` 用最终结果覆盖。smalltalk 的截断提示与取消行为保持。`test_model01_recovery.py`、`test_reasoning_output.py`、`test_model01_http.py` 的 adapter/provider 断言迁入 runtime contract tests，保留的业务恢复断言改用 Fake/new contract；`test_refactor_chat.py`/`test_refactor_http_integration.py` 用 `AiResult`/新错误映射替换 `AdapterResponse`/`provider_error`。
 
 - [ ] **Step 3: 运行 GREEN**
 
-Run: `cd server && .venv/bin/python -m pytest -q tests/test_ai_chat_contract.py tests/test_model01_chat_output.py tests/test_stream08_chat.py tests/test_reasoning_output.py`
+Run: `cd server && .venv/bin/python -m pytest -q tests/test_ai_chat_contract.py tests/test_model01_chat_output.py tests/test_model01_http.py tests/test_model01_recovery.py tests/test_reasoning_output.py tests/test_refactor_chat.py tests/test_refactor_http_integration.py tests/test_stream08_chat.py`
 
 Expected: 首 delta 早于 done、最终覆盖 provisional、错误码与账本正确、取消后 1 秒无新可见输出。
 
@@ -363,7 +368,7 @@ Tauri 从 Keychain 读 key/header，仅通过 admin loopback 注入 runtime；Py
 
 - [ ] **Step 4: 运行桌面与构建测试**
 
-Run: `cd apps/desktop/src-tauri && cargo test --lib && cd ../../.. && server/.venv/bin/python -m pytest -q server/tests/test_build_provenance.py && python3 scripts/build_ai_runtime.py && dist-ai/coscience-ai-runtime --self-check`
+Run: `cd apps/desktop/src-tauri && cargo test --lib && cd ../../.. && server/.venv/bin/python -m pytest -q server/tests/test_build_provenance.py && python3 scripts/build_ai_runtime.py && dist-ai/coscience-ai-runtime/coscience-ai-runtime --self-check`（Windows 为 `dist-ai/coscience-ai-runtime/coscience-ai-runtime.exe`）
 
 Expected: 全绿；self-check 无网络、无 key。
 
@@ -379,15 +384,25 @@ Expected: 全绿；self-check 无网络、无 key。
 - Modify: `server/app/api/v1/userdata.py`
 - Modify: `README.md`
 - Modify: `fixtures/expected/acceptance.json`
+- Modify: `server/tests/test_quality_llm.py`
+- Modify: `server/tests/test_refactor_llm.py`
+- Modify: `server/tests/test_review_llm_edges.py`
+- Modify: `server/tests/test_runtime_provider_switch.py`
+- Modify: `server/tests/test_model01_http.py`
+- Modify: `server/tests/test_model01_recovery.py`
+- Modify: `server/tests/test_reasoning_output.py`
+- Modify: `server/tests/test_refactor_chat.py`
+- Modify: `server/tests/test_refactor_http_integration.py`
+- Delete: `server/tests/test_model_protocols.py`
 - Create: `server/tests/test_ai_runtime_binary.py`
 
 - [ ] **Step 1: 写无旧路径审计**
 
-断言生产源码不存在 `legacy_json`、provider adapter import、Python Authorization/provider SSE、`COSCIENCE_AI_CONTRACT_`、`llm_api_key/llm_headers` 和旧 JSON 修复。测试替身可以存在，但 live 不得回退 mock/replay/Python transport。
+断言生产源码不存在 `legacy_json`、provider adapter import、Python Authorization/provider SSE、`COSCIENCE_AI_CONTRACT_`、`llm_api_key/llm_headers` 和旧 JSON 修复；测试代码不得 import/monkeypatch `app.llm.adapters`/`transport`/`streaming`，`pytest --collect-only` 通过。测试替身可以存在，但 live 不得回退 mock/replay/Python transport。
 
 - [ ] **Step 2: 删除旧实现并更新文档**
 
-移除旧 provider/恢复代码与秘密设置字段；`SSEDecoder`/`StatementTextStream` 已迁出，删除 `llm/streaming.py` 的 provider 传输部分（整个文件移除）。README 和 acceptance fixture 改为预分组与新 contract 口径。旧产物仍可读，新 logic version 不复用旧生成产物。
+移除旧 provider/恢复代码与秘密设置字段；`SSEDecoder`/`StatementTextStream` 已迁出，删除 `llm/streaming.py` 的 provider 传输部分（整个文件移除）。测试迁移按设计 §13.3：`test_quality_llm.py`、`test_refactor_llm.py`、`test_review_llm_edges.py`、`test_runtime_provider_switch.py` 的 provider HTTP/SSE/header/timeout 断言迁入 Task 2–3 的 runtime contract tests，账本/业务断言改用 `FakeAiRuntimeClient`/`AiResult`；`test_model_protocols.py` 删除（用例由 runtime contract tests 覆盖）；Task 5 已迁移 `test_model01_recovery.py`、`test_reasoning_output.py`、`test_model01_http.py`、`test_refactor_chat.py`、`test_refactor_http_integration.py`，并适配 `test_model01_chat_output.py`、`test_stream08_chat.py`；Task 4 已迁移 `test_stream08_protocols.py`、`test_stream08_gateway.py`；Task 6 已迁移 `test_refactor_cards.py`、`test_faults_and_recovery.py`、`test_materials_report_persistence.py`。所有仍直接构造 `Settings(llm_api_key/llm_headers/llm_protocol/...)` 的测试改用 Fake/new config；provider 字段断言只保留在 runtime contract tests。README 和 acceptance fixture 改为预分组与新 contract 口径。旧产物仍可读，新 logic version 不复用旧生成产物。
 
 - [ ] **Step 3: 全量自动验证**
 

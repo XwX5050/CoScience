@@ -32,9 +32,9 @@
 ```python
 def test_probe_distinguishes_text_scan_blank_and_image_pages(fixtures_pdf) -> None:
     pages = probe_pdf(fixtures_pdf.mixed_text_scan_blank)
-    assert [p.route_hint for p in pages] == ["text", "text", "scan", "blank"]
-    assert pages[0].char_count >= 40
-    assert pages[2].char_count == 0
+    assert pages[0].char_count >= 40 and pages[1].char_count >= 40
+    assert pages[2].char_count == 0 and pages[2].max_image_area >= 0.50
+    assert pages[3].char_count == 0 and pages[3].max_image_area < 0.25
     assert all(p.width > 0 and p.height > 0 for p in pages)
 ```
 
@@ -45,10 +45,12 @@ def test_probe_distinguishes_text_scan_blank_and_image_pages(fixtures_pdf) -> No
 ```python
 def test_router_never_uses_document_average_for_mixed_scan() -> None:
     plan = initial_plan([probe(120, 0.0), probe(80, 0.0), probe(0, 0.92)])
-    assert [p.route for p in plan] == ["flash_txt", "flash_txt", "basic_auto"]
+    assert plan.document_route == "tiered"
+    assert plan.page_routes == ["native", "native", "ocr"]
+    assert [(g.tier, g.parse_mode) for g in plan.groups] == [("flash", "txt"), ("basic", "auto")]
 ```
 
-覆盖文本、稀疏文本、扫描、空白、图片占比、0/90/180/270 旋转；任何旋转文档走 `rotated_standard_ocr`，不得进入 flash。
+覆盖文本、稀疏文本、扫描、空白、图片占比、0/90/180/270 旋转；route 严格使用设计闭集 `native/structured/ocr/standard/rotated/unavailable`，tier/parse_mode 只作为独立执行属性；任何旋转文档 `document_route="rotated"`、每页 route=`rotated`（`standard/ocr`），不得进入 `native`/flash。
 
 - [ ] **Step 3: 运行 RED**
 
@@ -58,7 +60,7 @@ Expected: 模块不存在而失败。
 
 - [ ] **Step 4: 实现探针与路由**
 
-在 `pyproject.toml` 显式声明直接依赖 `pypdfium2>=5.15.2,<6`，使用项目现有锁工具更新 `uv.lock`，不升级 MinerU/docvortex。`PageProbe` 只含 char_count、image 面积/数量、页尺寸与 rotation；不加载任何模型。`initial_plan()` 是纯函数，严格按设计 §5/6 阈值输出路由与原因。
+在 `pyproject.toml` 显式声明直接依赖 `pypdfium2>=5.15.2,<6`，使用项目现有锁工具更新 `uv.lock`，不升级 MinerU/docvortex。`PageProbe` 只含 char_count、image 面积/数量、页尺寸与 rotation；不加载任何模型。`initial_plan()` 是纯函数，严格按设计 §5/6 阈值输出 `document_route`、`page_routes` 与原因；route 闭集与 tier/parse_mode 分离。
 
 - [ ] **Step 5: 运行 GREEN 与真实探针**
 
@@ -128,18 +130,18 @@ Expected: 新结构全绿；旧 golden 只允许设计说明的 parser-version/k
 
 - [ ] **Step 1: 写门禁单元测试**
 
-分别构造：G1 文本召回不足、G2 空公式、G3 caption 无 table/空 table、G4 图片表格与 P5 非表格大图、G5 references 泄漏、G6 正文顺序异常、G7 bbox 缺失/越界。每个测试断言原因码和下一档，不通过几何重排“修好”结果。
+分别构造：G1 文本召回不足、G2 空公式、G3 caption 无 table/空 table、G4 图片表格与 P5 非表格大图、G5 references 泄漏、G6 正文顺序异常、G7 bbox 缺失/越界。每个测试断言原因码和下一 route（`structured`/`ocr`/`standard`/`unavailable`），不通过几何重排“修好”结果。
 
 ```python
 decision = evaluate_page(flash_page, probe, context)
 assert decision.accepted is False
-assert decision.reason == "empty_equations"
-assert decision.next_route == "basic_txt"
+assert decision.reason == "empty_equation"
+assert decision.next_route == "structured"
 ```
 
 - [ ] **Step 2: 写仲裁与内容丢失测试**
 
-同一页多个结果只能选一个；basic/standard 结果只有在门禁改善且正文 token 不减少时才可替换。失败页不得标 good，不得跨档拼接块。超过升级页数 cap 或 50% 时按设计升级连续段/整篇，仍受 600 秒期限。
+同一页多个结果只能选一个，分别覆盖结构触发与召回触发的完整判据：结构触发（G2/G3/G4/G6/G7）须触发条件改善，且 `recall is None` 或 `recall >= max(TEXT_RECALL_MIN, 原 recall - 0.02)`，且 `content_chars >= 原 content_chars * 0.95`（table/equation 文本计入内容），且顺序/bbox 不更差；召回触发（G1）须 `recall >= 原 recall + 0.01`，或原 recall <0.90 且新 recall ≥0.90，且顺序/bbox 不更差。失败页不得标 good，不得跨档拼接块。超过升级页数 cap 或 50% 时按设计升级连续段/整篇，仍受 600 秒期限。
 
 - [ ] **Step 3: 运行 RED**
 
@@ -159,7 +161,7 @@ Expected: G1–G7 和仲裁尚无实现。
 assert parse_page_range("2-3") == [1, 2]
 ```
 
-默认 `flash+txt`；结构页 `basic+txt`；扫描/稀疏页 `basic+auto`；basic 未通过才 `standard+auto`。旋转保留现有 normalise+OCR。文档元数据从原文件和第 0 页读取，分块 metadata 只能补缺。
+route 与执行属性分离：`native`→`flash+txt`；`structured`→`basic+txt`；`ocr`→`basic+auto`；`standard`→`standard+auto`；`rotated`→`standard+ocr`（保留现有 normalise+OCR）；`unavailable` 不解析。basic 未通过才升级 `standard`。文档元数据从原文件和第 0 页读取，分块 metadata 只能补缺。
 
 - [ ] **Step 6: 跑真实 P1–P6 与混合/双栏语料**
 
@@ -246,7 +248,7 @@ golden 包含每页 route/reason、块类型、reading_order、indexed、标题�
 
 - [ ] **Step 2: 实现同轮基准**
 
-`parse_benchmark.py` 同机同进程分别测 current-standard 与 tiered，冷/热分开、3 次取中位数，输出 JSON：页数、路由分布、每篇耗时、加速比、探针占比、内存/模型加载、正确性断言结果。性能判定：native 典型 ≤20 页不超过 2 秒；每篇 ≥1.5x；总体中位数 ≥3x；P2/P3 类纯文本/双栏目标 ≥5x；探针 ≤5%。
+`parse_benchmark.py` 同机同进程分别测 current-standard 与 tiered，冷/热分开、3 次取中位数，输出 `artifacts/parsing-benchmark.json`：页数、路由分布、每篇耗时、加速比、探针占比、内存/模型加载、正确性断言结果。性能判定：native 典型 ≤20 页不超过 2 秒；每篇 ≥1.5x；总体中位数 ≥3x；P2/P3 类纯文本/双栏目标 ≥5x；探针 ≤5%。
 
 - [ ] **Step 3: 运行全量后端与前端**
 
@@ -256,7 +258,7 @@ Expected: 全部通过；没有为提速放宽 Evidence、正文顺序或引用�
 
 - [ ] **Step 4: 运行解析基准与应用端验收**
 
-Run: `server/.venv/bin/python scripts/parse_benchmark.py --output artifacts/parse-tiered-benchmark.json`
+Run: `server/.venv/bin/python scripts/parse_benchmark.py --output artifacts/parsing-benchmark.json`
 
 在真实应用导入 P1–P6，检查 PDF 画布、正文、选区复制、页码高亮、参考文献折叠、扫描页、表格/公式提示和重解析迁移。真实中文期刊与 100+ 页文档需用户提供或另行准备样本；未实际运行时在报告中明确标 unverified，不宣称全类型 PDF 已保证正确。
 
