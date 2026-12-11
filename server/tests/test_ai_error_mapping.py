@@ -1,0 +1,201 @@
+"""Appendix B error mapping and ledger outcome classification."""
+
+from __future__ import annotations
+
+import pytest
+
+from app.ai.errors import (
+    RUNTIME_ERROR_CODES,
+    TRANSPORT_ERROR_CODES,
+    AiRuntimeError,
+    AiUsage,
+    http_status_error,
+    is_unknown_outcome,
+    ledger_state_for,
+    map_runtime_error,
+    transport_error,
+)
+from app.errors import ERROR_CATALOG
+
+
+def runtime(code: str, **kwargs: object) -> AiRuntimeError:
+    return AiRuntimeError(code, **kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("runtime_code", "python_code", "status", "retryable"),
+    [
+        ("AUTH_FAILED", "MODEL_AUTH_FAILED", 502, False),
+        ("NOT_CONFIGURED", "MODEL_AUTH_FAILED", 502, False),
+        ("RATE_LIMITED", "MODEL_RATE_LIMITED", 503, True),
+        ("TIMEOUT", "MODEL_TIMEOUT", 504, True),
+        ("ABORTED", "CANCELLED", 409, True),
+        ("LENGTH", "MODEL_OUTPUT_TRUNCATED", 422, True),
+        ("CONTEXT_TOO_LARGE", "CONTEXT_TOO_LARGE", 422, False),
+        ("EMPTY_RESPONSE", "MODEL_SCHEMA_VIOLATION", 422, True),
+        ("INVALID_JSON", "MODEL_SCHEMA_VIOLATION", 422, True),
+        ("TOOL_NOT_CALLED", "MODEL_SCHEMA_VIOLATION", 422, True),
+        ("TOOL_ARGUMENTS_INVALID", "MODEL_SCHEMA_VIOLATION", 422, True),
+        ("TOOL_PROTOCOL_VIOLATION", "MODEL_SCHEMA_VIOLATION", 422, True),
+        ("STRICT_SCHEMA_UNSUPPORTED", "MODEL_REQUEST_REJECTED", 422, False),
+        ("DEFERRED_UNSUPPORTED", "MODEL_REQUEST_REJECTED", 422, False),
+        ("OVERLOADED", "SIDECAR_UNAVAILABLE", 503, True),
+        ("CONFIG_STALE", "SIDECAR_UNAVAILABLE", 503, True),
+        ("CONFIG_CONFLICT", "SIDECAR_UNAVAILABLE", 503, True),
+        ("INVALID_REQUEST", "INTERNAL_ERROR", 500, False),
+        ("INTERNAL", "INTERNAL_ERROR", 500, True),
+        ("UNAUTHORIZED", "SIDECAR_UNAUTHORIZED", 401, False),
+        ("FORBIDDEN", "SIDECAR_UNAUTHORIZED", 401, False),
+        ("REQUEST_NOT_FOUND", "SIDECAR_UNAVAILABLE", 503, True),
+        ("REQUEST_IN_FLIGHT", "SIDECAR_UNAVAILABLE", 503, True),
+        ("PROTOCOL_MISMATCH", "SIDECAR_UNAVAILABLE", 503, False),
+        ("NOT_READY", "SIDECAR_UNAVAILABLE", 503, True),
+        ("PAYLOAD_TOO_LARGE", "PAYLOAD_TOO_LARGE", 413, False),
+    ],
+)
+def test_runtime_codes_map_to_the_catalog(runtime_code: str, python_code: str, status: int, retryable: bool) -> None:
+    mapped = map_runtime_error(runtime(runtime_code))
+    assert mapped.code == python_code
+    assert mapped.http_status == status
+    assert mapped.retryable is retryable
+    assert mapped.detail["runtime_code"] == runtime_code
+    assert mapped.detail["request_attempted"] is False
+
+
+def test_timeout_maps_to_deadline_when_the_task_budget_limited_it() -> None:
+    mapped = map_runtime_error(runtime("TIMEOUT", request_attempted=True), deadline_limited=True)
+    assert mapped.code == "DEADLINE_EXCEEDED"
+    assert mapped.detail["deadline_limited"] is True
+    assert mapped.http_status == 504
+    plain = map_runtime_error(runtime("TIMEOUT", request_attempted=True))
+    assert plain.code == "MODEL_TIMEOUT"
+
+
+@pytest.mark.parametrize(
+    ("reason", "python_code"),
+    [("user", "CANCELLED"), ("deadline", "DEADLINE_EXCEEDED"), ("shutdown", "SIDECAR_UNAVAILABLE"), ("", "CANCELLED")],
+)
+def test_aborted_uses_cancel_reason(reason: str, python_code: str) -> None:
+    mapped = map_runtime_error(runtime("ABORTED", detail={"cancel_reason": reason}, request_attempted=True))
+    assert mapped.code == python_code
+    assert mapped.detail["cancel_reason"] == (reason or "user")
+
+
+def test_provider_rejected_status_selects_rejection_or_timeout() -> None:
+    rejected = map_runtime_error(runtime("PROVIDER_REJECTED", provider_status=400, request_attempted=True))
+    assert rejected.code == "MODEL_REQUEST_REJECTED"
+    assert rejected.http_status == 422
+    upstream = map_runtime_error(runtime("PROVIDER_REJECTED", provider_status=503, request_attempted=True))
+    assert upstream.code == "MODEL_TIMEOUT"
+    assert upstream.http_status == 504
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        ("EMPTY_RESPONSE", "empty_response"),
+        ("INVALID_JSON", "invalid_json"),
+        ("TOOL_NOT_CALLED", "tool_not_called"),
+        ("TOOL_ARGUMENTS_INVALID", "tool_arguments_invalid"),
+        ("TOOL_PROTOCOL_VIOLATION", "tool_protocol_violation"),
+    ],
+)
+def test_schema_violation_reasons(code: str, reason: str) -> None:
+    mapped = map_runtime_error(runtime(code))
+    assert mapped.code == "MODEL_SCHEMA_VIOLATION"
+    assert mapped.detail["reason"] == reason
+
+
+def test_error_details_are_whitelisted_and_never_include_prompts() -> None:
+    exc = runtime(
+        "RATE_LIMITED",
+        message="Bearer sk-coscience-canary",
+        request_attempted=True,
+        provider_status=429,
+        attempts=2,
+        latency_ms=1800,
+        usage=AiUsage(input=12, output=3, total_tokens=15, cost_usd=0.001),
+        detail={
+            "retry_after_ms": 5000,
+            "prompt": "SECRET-PROMPT",
+            "system_prompt": "SECRET-PROMPT",
+            "api_key": "sk-coscience-canary",
+            "raw_body": "provider raw text",
+            "cancel_reason": "user",
+        },
+    )
+    mapped = map_runtime_error(exc)
+    text = repr(mapped.to_problem())
+    assert "SECRET-PROMPT" not in text
+    assert "sk-coscience-canary" not in text
+    assert "provider raw text" not in text
+    assert mapped.detail["retry_after_ms"] == 5000
+    assert mapped.detail["cancel_reason"] == "user"
+    assert mapped.detail["provider_status"] == 429
+    assert mapped.detail["attempts"] == 2
+    assert mapped.detail["usage"]["total_tokens"] == 15
+
+
+def test_every_runtime_code_is_mapped_regardless_of_catalog_gaps() -> None:
+    assert len(RUNTIME_ERROR_CODES) == 20
+    for code in RUNTIME_ERROR_CODES:
+        mapped = map_runtime_error(runtime(code))
+        assert mapped.code in ERROR_CATALOG
+    for code in TRANSPORT_ERROR_CODES:
+        assert code in {"UNAUTHORIZED", "FORBIDDEN", "REQUEST_NOT_FOUND", "REQUEST_IN_FLIGHT", "PAYLOAD_TOO_LARGE", "PROTOCOL_MISMATCH", "NOT_READY"}
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        (400, "INVALID_REQUEST"),
+        (401, "UNAUTHORIZED"),
+        (403, "FORBIDDEN"),
+        (404, "REQUEST_NOT_FOUND"),
+        (413, "PAYLOAD_TOO_LARGE"),
+        (426, "PROTOCOL_MISMATCH"),
+        (429, "OVERLOADED"),
+        (503, "NOT_READY"),
+    ],
+)
+def test_http_status_classification(status: int, code: str) -> None:
+    exc = http_status_error(status, {"error": {"code": "IGNORED"}})
+    assert exc.code == code
+    assert exc.provider_status == status
+    assert exc.request_attempted is False
+    assert "outcome" not in exc.detail
+
+
+def test_unclassified_server_error_is_possibly_billed() -> None:
+    exc = http_status_error(500, None)
+    assert exc.code == "INTERNAL"
+    assert exc.request_attempted is True
+    assert exc.detail["outcome"] == "unknown"
+    assert is_unknown_outcome(exc) is True
+
+
+def test_http_conflict_uses_a_known_conflict_code() -> None:
+    assert http_status_error(409, {"error": {"code": "CONFIG_STALE"}}).code == "CONFIG_STALE"
+    assert http_status_error(409, {"error": {"code": "REQUEST_IN_FLIGHT"}}).code == "REQUEST_IN_FLIGHT"
+    assert http_status_error(409, {"nonsense": True}).code == "CONFIG_CONFLICT"
+
+
+def test_unknown_outcome_and_ledger_states() -> None:
+    refused = transport_error(request_attempted=False)
+    assert refused.code == "SIDECAR_UNAVAILABLE"
+    assert is_unknown_outcome(refused) is False
+    assert ledger_state_for("SIDECAR_UNAVAILABLE", request_attempted=False) == "failed"
+
+    lost = transport_error(request_attempted=True, outcome_unknown=True, reconciliation="running")
+    assert is_unknown_outcome(lost) is True
+    assert ledger_state_for("SIDECAR_UNAVAILABLE", request_attempted=True, outcome_unknown=True) == "unknown"
+
+    running = runtime("INTERNAL", detail={"outcome": "unknown"}, request_attempted=True)
+    assert is_unknown_outcome(running) is True
+    no_payload = transport_error(request_attempted=True, outcome_unknown=True, reconciliation="completed_no_payload")
+    assert is_unknown_outcome(no_payload) is True
+
+    assert ledger_state_for("CANCELLED", request_attempted=True) == "cancelled"
+    assert ledger_state_for("DEADLINE_EXCEEDED", request_attempted=False) == "failed"
+    assert ledger_state_for("DEADLINE_EXCEEDED", request_attempted=True) == "unknown"
+    assert ledger_state_for("MODEL_RATE_LIMITED", request_attempted=True) == "failed"

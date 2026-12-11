@@ -468,7 +468,9 @@ class ModelCall(Base):
     task_step_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
     run_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
     stage: Mapped[str] = mapped_column(String(40), default="")
-    provider: Mapped[str] = mapped_column(String(40), default="mock")
+    # Tauri provider profile ids may be ``provider-<uuid>`` (~45 chars); 40
+    # truncated them and broke reconciliation by provider.
+    provider: Mapped[str] = mapped_column(String(120), default="mock")
     provider_mode: Mapped[str] = mapped_column(String(10), default="mock")
     model_id: Mapped[str] = mapped_column(String(120), default="")
     request_hash: Mapped[str] = mapped_column(String(64), default="")
@@ -480,8 +482,27 @@ class ModelCall(Base):
     latency_ms: Mapped[int] = mapped_column(Integer, default=0)
     state: Mapped[str] = mapped_column(String(20), default="intent")
     error_code: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    # AI runtime ledger (0007_ai_runtime_ledger, additive and nullable/default
+    # for old rows).
+    contract_version: Mapped[str] = mapped_column(String(40), default="")
+    group_key: Mapped[str] = mapped_column(String(120), default="")
+    config_revision: Mapped[str] = mapped_column(String(40), default="")
+    ai_request_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    requested_model: Mapped[str] = mapped_column(String(120), default="")
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0)
+    agent_steps: Mapped[int] = mapped_column(Integer, default=0)
+    stop_reason: Mapped[str] = mapped_column(String(20), default="")
+    provider_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cache_read_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cache_write_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    reasoning_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    request_attempted: Mapped[bool] = mapped_column(Boolean, default=False)
+    degraded: Mapped[str] = mapped_column(String(20), default="")
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     finished_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (Index("ix_model_calls_stage_created", "stage", "created_at"),)
 
 
 class Event(Base):
