@@ -636,3 +636,106 @@ def test_unresolved_table_gate_is_reported_as_table_unverified(runtime, monkeypa
     assert "table_unverified" in route["reasons"]
     assert not any(block["block_type"] == "table" and block["text"].strip() for block in page_zero["blocks"])
     assert result["quality"] == "partial"
+
+
+def test_basic_escalation_standard_retry_reports_standard_source(runtime, monkeypatch) -> None:
+    pdf, _ = runtime
+
+    def script(tier: str, parse_mode: str, page_range: str) -> dict | Exception:
+        if tier == "flash":
+            return _equation_middle([""])
+        if (tier, parse_mode) == ("basic", "txt"):
+            return RuntimeError("basic engine unavailable")
+        if (tier, parse_mode) == ("standard", "auto"):
+            return _equation_middle(["x = 1"])
+        raise AssertionError((tier, parse_mode, page_range))
+
+    calls = _install_script(monkeypatch, script)
+
+    result = parse_pdf_file(str(pdf))
+
+    page_zero = result["pages"][0]
+    routes = {entry["page_index"]: entry for entry in result["routing"]["pages"]}
+    assert page_zero["text_source"] == "mineru_standard"
+    assert routes[0]["route"] == "standard"
+    assert "chunk_retry" in routes[0]["reasons"]
+    assert result["pages"][1]["text_source"] == "mineru_native"
+    assert result["quality"] == "good"
+    assert ("basic", "txt") in {call[:2] for call in calls}
+    assert any(chunk["tier"] == "standard" for chunk in result["routing"]["chunks"])
+
+
+def test_standard_exception_keeps_low_tier_candidate_with_unverified(runtime, monkeypatch) -> None:
+    pdf, _ = runtime
+
+    def script(tier: str, parse_mode: str, page_range: str) -> dict | Exception:
+        if tier == "flash":
+            return _equation_middle([""])
+        if (tier, parse_mode) == ("basic", "txt"):
+            return _equation_middle([""])
+        if (tier, parse_mode) == ("standard", "auto"):
+            return RuntimeError("standard engine unavailable")
+        raise AssertionError((tier, parse_mode, page_range))
+
+    _install_script(monkeypatch, script)
+
+    result = parse_pdf_file(str(pdf))
+
+    page_zero = result["pages"][0]
+    route = next(entry for entry in result["routing"]["pages"] if entry["page_index"] == 0)
+    assert page_zero["text_source"] == "mineru_native"
+    assert route["route"] == "native"
+    assert "empty_equation_unverified" in route["reasons"]
+    assert "escalation_failed" not in route["reasons"]
+    assert result["quality"] == "partial"
+
+
+def test_missing_page_standard_failure_marks_page_unavailable(runtime, monkeypatch) -> None:
+    pdf, _ = runtime
+
+    def script(tier: str, parse_mode: str, page_range: str) -> dict | Exception:
+        if tier == "flash":
+            data = _equation_middle(["x = 1"])
+            data["pages"] = data["pages"][:1]
+            return data
+        if (tier, parse_mode) == ("standard", "auto"):
+            return RuntimeError("missing-page fallback unavailable")
+        raise AssertionError((tier, parse_mode, page_range))
+
+    _install_script(monkeypatch, script)
+
+    result = parse_pdf_file(str(pdf))
+
+    page_one = result["pages"][1]
+    route = next(entry for entry in result["routing"]["pages"] if entry["page_index"] == 1)
+    assert page_one["text_source"] == "unavailable"
+    assert route["route"] == "unavailable"
+    assert "page_unreadable" in route["reasons"]
+    assert result["routing"]["page_routes"] == ["native", "unavailable"]
+    assert result["quality"] == "partial"
+
+
+def test_whole_document_standard_from_basic_escalation_handles_only_targets(runtime, monkeypatch) -> None:
+    pdf, _ = runtime
+
+    def script(tier: str, parse_mode: str, page_range: str) -> dict | Exception:
+        if tier == "flash":
+            return _equation_middle([""])
+        if (tier, parse_mode) == ("basic", "txt"):
+            return InvalidRequestError("file_corrupted", "basic group corrupted")
+        if (tier, parse_mode) == ("standard", "auto"):
+            if page_range == "1":
+                return InvalidRequestError("file_corrupted", "single-page retry corrupted")
+            if page_range == "1-2":
+                return _equation_middle(["x = 1"])
+        raise AssertionError((tier, parse_mode, page_range))
+
+    calls = _install_script(monkeypatch, script)
+
+    result = parse_pdf_file(str(pdf))
+
+    assert result["pages"][0]["text_source"] == "mineru_standard"
+    assert result["pages"][1]["text_source"] == "mineru_native"
+    assert result["routing"]["page_routes"] == ["standard", "native"]
+    assert any(call == ("standard", "auto", "1-2") for call in calls)
+    assert result["quality"] == "good"

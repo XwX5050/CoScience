@@ -125,11 +125,21 @@ class _PageState:
 class _GroupResult:
     pages: dict[int, dict[str, Any]]
     chunk_id: str
-    tier: str
-    parse_mode: str
-    requested_pages: tuple[int, ...]
+    tier: str = ""
+    parse_mode: str = ""
+    requested_pages: tuple[int, ...] = ()
     whole_document: bool = False
     fallback: bool = False
+
+    @classmethod
+    def empty(
+        cls,
+        *,
+        tier: str = "",
+        parse_mode: str = "",
+        pages: Sequence[int] = (),
+    ) -> _GroupResult:
+        return cls({}, "", tier=tier, parse_mode=parse_mode, requested_pages=tuple(pages))
 
 
 def _configure_mineru_home() -> None:
@@ -818,7 +828,23 @@ def _parse_tiered(
 
     # G4b: one or two cheap basic samples decide whether image tables exist.
     basic_cache: dict[int, dict[str, Any]] = {}
-    basic_chunk: dict[int, str] = {}
+    basic_meta: dict[int, tuple[str, str, str, bool]] = {}
+    whole_standard_cache: dict[int, dict[str, Any]] = {}
+    whole_standard_chunk: str | None = None
+
+    def remember_candidate_group(result: _GroupResult) -> None:
+        nonlocal whole_standard_chunk
+        for page_index, raw in result.pages.items():
+            if page_index not in all_pages:
+                continue
+            basic_cache[page_index] = raw
+            basic_meta[page_index] = (result.tier, result.parse_mode, result.chunk_id, result.fallback)
+        if result.whole_document:
+            whole_standard_cache.update(
+                {page_index: raw for page_index, raw in result.pages.items() if page_index in all_pages}
+            )
+            whole_standard_chunk = result.chunk_id
+
     large_visual_areas = {
         page_index: probes[page_index].max_image_area
         for page_index in all_pages
@@ -843,10 +869,7 @@ def _parse_tiered(
     visual_batch: list[int] = []
     if sample_pages:
         result = executor.run_group("basic", "txt", list(sample_pages), all_pages)
-        for page_index, raw in result.pages.items():
-            if page_index in all_pages:
-                basic_cache[page_index] = raw
-                basic_chunk[page_index] = result.chunk_id
+        remember_candidate_group(result)
         sample_table_chars = {
             page_index: sum(
                 len(record.text)
@@ -884,13 +907,16 @@ def _parse_tiered(
             for page_index in widened
             if page_index in states and states[page_index].tier == "flash" and states[page_index].raw is not None
         ]
-        missing_targets = [page_index for page_index in flash_targets if page_index not in basic_cache]
+        # A whole-document standard recovery already covers every page, so no
+        # further basic group is needed; the candidate applies per target page.
+        missing_targets = [
+            page_index
+            for page_index in flash_targets
+            if page_index not in basic_cache and not whole_standard_cache
+        ]
         if missing_targets:
             result = executor.run_group("basic", "txt", missing_targets, all_pages)
-            for page_index, raw in result.pages.items():
-                if page_index in all_pages:
-                    basic_cache[page_index] = raw
-                    basic_chunk[page_index] = result.chunk_id
+            remember_candidate_group(result)
         refreshed = _records_snapshot(
             {
                 **proceed,
@@ -907,13 +933,17 @@ def _parse_tiered(
                 trigger_reasons = list(states[page_index].evaluation.triggers)
             if page_index in visual_batch:
                 trigger_reasons.append("visual_sample_table")
+            candidate_tier, _, candidate_chunk, candidate_fallback = basic_meta.get(
+                page_index, ("basic", "txt", "", False)
+            )
+            candidate_route = "standard" if candidate_tier == "standard" else "structured"
             accepted = _apply_candidate(
                 states[page_index],
                 basic_cache[page_index],
-                "basic",
-                "structured",
+                candidate_tier,
+                candidate_route,
                 trigger_reasons,
-                basic_chunk[page_index],
+                candidate_chunk,
                 refreshed,
                 probes,
                 plan if probes else None,
@@ -921,8 +951,12 @@ def _parse_tiered(
             )
             if accepted:
                 proceed[page_index] = basic_cache[page_index]
-                chunk_ids[page_index] = basic_chunk[page_index]
-                _merge_reasons(states[page_index], ["visual_sample_table"] if page_index in visual_batch else [])
+                chunk_ids[page_index] = candidate_chunk
+                if candidate_tier == "standard" and candidate_fallback:
+                    _merge_reasons(states[page_index], ["chunk_retry"])
+                    states[page_index].escalated_to = "standard"
+                if page_index in visual_batch:
+                    _merge_reasons(states[page_index], ["visual_sample_table"])
 
     # Re-evaluate every page against the current candidates before standard fallback.
     records = _records_snapshot(proceed, page_sizes, all_pages)
@@ -943,68 +977,101 @@ def _parse_tiered(
     if standard_pages:
         targets = list(range(page_count)) if len(standard_pages) > page_count * 0.5 else standard_pages
         targets = [page_index for page_index in targets if states[page_index].raw is not None]
-        if targets:
+        standard_cache: dict[int, dict[str, Any]] = {}
+        standard_chunk: dict[int, str] = {}
+        if whole_standard_cache:
+            for page_index in standard_pages:
+                if page_index in whole_standard_cache:
+                    standard_cache[page_index] = whole_standard_cache[page_index]
+                    standard_chunk[page_index] = whole_standard_chunk or ""
+        elif targets:
+            result: _GroupResult | None = None
             try:
                 result = executor.run_group("standard", "auto", targets, all_pages)
             except Exception:
-                result = _GroupResult({}, "")
-            standard_cache = {
-                page_index: raw for page_index, raw in result.pages.items() if page_index in all_pages
-            }
-            for page_index in standard_pages:
-                state = states[page_index]
-                candidate = standard_cache.get(page_index)
-                if candidate is None:
-                    _merge_reasons(state, ["escalation_failed"])
-                    continue
-                candidate_records = records_from_middle_page(candidate, page_index, *page_sizes[page_index])
-                context = _page_context(page_index, records, probes, plan if probes else None)
-                evaluation = evaluate_page(_gate_blocks(candidate_records), context)
-                low_ocr = bool(
-                    state.route == "ocr"
-                    and state.score is not None
-                    and state.score.alnum_chars < PAGE_READABLE_ALNUM
-                )
-                decision = (
-                    arbitrate_unreadable(state.score, evaluation.score)
-                    if low_ocr and state.score is not None
-                    else arbitrate(state.score, evaluation.score, list(state.evaluation.triggers) if state.evaluation else [])
-                )
-                if decision.accepted:
-                    state.raw = candidate
-                    state.tier = "standard"
-                    state.route = "standard"
-                    state.score = evaluation.score
-                    state.evaluation = evaluation
-                    state.chunk_id = result.chunk_id
-                    state.arbitration = "kept_higher"
-                    state.escalated_to = "standard"
-                    proceed[page_index] = candidate
-                    chunk_ids[page_index] = result.chunk_id
+                # Keep the best lower-tier result; the final re-evaluation below
+                # turns still-failing gates into *_unverified + partial.
+                result = None
+            if result is not None:
+                standard_cache = {
+                    page_index: raw
+                    for page_index, raw in result.pages.items()
+                    if page_index in all_pages
+                }
+                standard_chunk = {page_index: result.chunk_id for page_index in standard_cache}
+        for page_index in standard_pages:
+            state = states[page_index]
+            candidate = standard_cache.get(page_index)
+            if candidate is None:
+                _merge_reasons(state, ["escalation_failed"])
+                continue
+            candidate_records = records_from_middle_page(candidate, page_index, *page_sizes[page_index])
+            context = _page_context(page_index, records, probes, plan if probes else None)
+            evaluation = evaluate_page(_gate_blocks(candidate_records), context)
+            low_ocr = bool(
+                state.route == "ocr"
+                and state.score is not None
+                and state.score.alnum_chars < PAGE_READABLE_ALNUM
+            )
+            decision = (
+                arbitrate_unreadable(state.score, evaluation.score)
+                if low_ocr and state.score is not None
+                else arbitrate(state.score, evaluation.score, list(state.evaluation.triggers) if state.evaluation else [])
+            )
+            if decision.accepted:
+                state.raw = candidate
+                state.tier = "standard"
+                state.route = "standard"
+                state.score = evaluation.score
+                state.evaluation = evaluation
+                state.chunk_id = standard_chunk.get(page_index, "")
+                state.arbitration = "kept_higher"
+                state.escalated_to = "standard"
+                proceed[page_index] = candidate
+                chunk_ids[page_index] = state.chunk_id
+            else:
+                state.arbitration = decision.outcome
+                if low_ocr:
+                    state.raw = None
+                    state.route = "unavailable"
+                    _merge_reasons(state, ["ocr_low_text"])
                 else:
-                    state.arbitration = decision.outcome
-                    if low_ocr:
-                        state.raw = None
-                        state.route = "unavailable"
-                        _merge_reasons(state, ["ocr_low_text"])
-                    else:
-                        triggers = set(state.evaluation.triggers) if state.evaluation else set()
-                        _merge_reasons(state, _unverified_reasons(triggers) or ["escalation_failed"])
+                    triggers = set(state.evaluation.triggers) if state.evaluation else set()
+                    _merge_reasons(state, _unverified_reasons(triggers) or ["escalation_failed"])
 
-    # Missing non-blank pages get one last standard single-page attempt.
+    # Missing non-blank pages get one last standard attempt; when a previous
+    # basic group already recovered the whole document, reuse that result.
     missing = [
         page_index
         for page_index in all_pages
         if states[page_index].raw is None and states[page_index].route != "unavailable"
     ]
     if missing:
-        try:
-            result = executor.run_group("standard", "auto", missing, all_pages)
-        except Exception:
-            result = _GroupResult({}, "")
+        missing_pages: dict[int, dict[str, Any]] = {}
+        missing_chunk = ""
+        if whole_standard_cache:
+            missing_pages = {
+                page_index: whole_standard_cache[page_index]
+                for page_index in missing
+                if page_index in whole_standard_cache
+            }
+            missing_chunk = whole_standard_chunk or ""
+        else:
+            result: _GroupResult | None = None
+            try:
+                result = executor.run_group("standard", "auto", missing, all_pages)
+            except Exception:
+                result = None
+            if result is not None:
+                missing_pages = {
+                    page_index: raw
+                    for page_index, raw in result.pages.items()
+                    if page_index in all_pages
+                }
+                missing_chunk = result.chunk_id
         for page_index in missing:
             state = states[page_index]
-            candidate = result.pages.get(page_index)
+            candidate = missing_pages.get(page_index)
             if candidate is None:
                 state.route = "unavailable"
                 _merge_reasons(state, ["page_unreadable"])
@@ -1012,7 +1079,7 @@ def _parse_tiered(
             state.raw = candidate
             state.tier = "standard"
             state.route = "standard"
-            state.chunk_id = result.chunk_id
+            state.chunk_id = missing_chunk
             _merge_reasons(state, ["chunk_retry"])
 
     # Re-evaluate every accepted page from the final candidates and reconcile
@@ -1186,7 +1253,11 @@ def _parse_rotated(
         {
             "page_index": page["page_index"],
             "route": final_routes[page["page_index"]],
-            "reasons": ["rotated_document"] if final_routes[page["page_index"]] == "rotated" else ["page_unreadable"],
+            "reasons": (
+                (["rotated_document", "chunk_retry"] if result.fallback else ["rotated_document"])
+                if final_routes[page["page_index"]] == "rotated"
+                else ["page_unreadable"]
+            ),
             "chunk_id": chunk_id,
             "recall": None,
             "tables": sum(1 for block in page["blocks"] if block["kind"] == "table"),
