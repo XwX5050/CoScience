@@ -1,2 +1,3 @@
 packages:
+  - "apps/ai-runtime"
   - "apps/web"
