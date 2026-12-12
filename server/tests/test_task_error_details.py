@@ -1,0 +1,446 @@
+"""Failure diagnostics persisted on task steps (ERRORDATA26).
+
+A failed card, matrix, parse or verification step keeps the whitelisted,
+recursively redacted and bounded part of ``CoScienceError.detail`` so the UI and
+logs can explain what was rejected. Raw prompts, provider bodies, evidence text
+and credentials never reach ``task_steps.detail_json``. Resume drops those
+diagnostics but keeps the per-group AI checkpoint and every successful step's
+detail.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import json
+import pathlib
+from typing import Any
+
+import pytest
+from sqlalchemy import select
+
+from app.config import Settings
+from app.db import Database
+from app.errors import CoScienceError
+from app.llm.gateway import ModelGateway
+from app.models import Base, Document, Project, Task, TaskStep
+from app.services import tasks as tasks_module
+from app.services.cancellation import cancellations
+from app.services.tasks import TaskRunner, task_detail
+
+PROJECT_ID = "prj_error_details"
+DOCS = ["doc_error_1", "doc_error_2"]
+
+
+def _utcnow() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
+@pytest.fixture()
+def error_env(tmp_path: pathlib.Path):
+    settings = Settings(
+        mode="mock",
+        data_dir=tmp_path / "data",
+        log_dir=tmp_path / "logs",
+        llm_base_url="http://127.0.0.1:9/mock/v1",
+        llm_model="task-error-model",
+        task_deadline_seconds=120,
+    )
+    db = Database(settings)
+    Base.metadata.create_all(db.engine)
+    gateway = ModelGateway(settings, db, "test-token")
+    runner = TaskRunner(db, settings, gateway)
+    with db.session() as session:
+        session.add(Project(id=PROJECT_ID, name="Error details", research_direction="feedback"))
+        session.flush()
+        for index, document_id in enumerate(DOCS):
+            session.add(
+                Document(
+                    id=document_id,
+                    project_id=PROJECT_ID,
+                    paper_no=f"P{index + 1}",
+                    title=f"Paper {index + 1}",
+                    file_sha256=f"errorhash{index}",
+                    stored_path=str(tmp_path / f"{document_id}.pdf"),
+                    status="parsed",
+                    quality="good",
+                )
+            )
+    try:
+        yield runner, db, settings
+    finally:
+        with db.session() as session:
+            for task in session.execute(select(Task)).scalars():
+                cancellations.remove(task.id)
+        db.dispose()
+
+
+def _enqueue(runner: TaskRunner, document_ids: list[str], *, kind: str = "literature_review") -> Task:
+    return runner.enqueue(project_id=PROJECT_ID, kind=kind, scope={"document_ids": document_ids})
+
+
+def _step_row(db: Database, task_id: str, stage: str, document_id: str | None = None) -> TaskStep:
+    with db.session() as session:
+        stmt = select(TaskStep).where(TaskStep.task_id == task_id, TaskStep.stage == stage)
+        if document_id is None:
+            stmt = stmt.where(TaskStep.document_id.is_(None))
+        else:
+            stmt = stmt.where(TaskStep.document_id == document_id)
+        return session.execute(stmt).scalars().one()
+
+
+def _step_view(db: Database, task_id: str, stage: str, document_id: str | None = None) -> dict[str, Any]:
+    row = _step_row(db, task_id, stage, document_id)
+    return {
+        "id": row.id,
+        "stage": row.stage,
+        "document_id": row.document_id,
+        "state": row.state,
+        "validity_key": row.validity_key,
+        "attempt": row.attempt,
+        "artifact_id": row.artifact_id,
+    }
+
+
+def _serialized(detail: dict[str, Any]) -> str:
+    return json.dumps(detail, ensure_ascii=False, sort_keys=True, default=str)
+
+
+async def test_card_failure_persists_whitelisted_diagnostics(error_env, monkeypatch) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, [DOCS[0]])
+
+    async def fake_generate(db_arg, gateway_arg, *, project_id, document_id, **kwargs):
+        raise CoScienceError(
+            "MODEL_SCHEMA_VIOLATION",
+            message="模板字段提取校验失败，已拒绝写入。",
+            detail={
+                "stage": "paper_card",
+                "group_key": "template:0",
+                "finish_reason": "stop",
+                "attempts": 2,
+                "reason": "template_validation",
+                "violations": [
+                    {"field": "methods", "reason": "unknown_evidence_alias", "alias": "E9"},
+                    "template_fields 引用了模板外字段: 'outside'",
+                ],
+                "errors": ["字段 methods 引用了未提供的证据别名: E9"],
+                "provider_message": "raw provider body",
+                "prompt": "raw prompt text",
+                "api_key": "sk-live-should-not-persist",
+                "quote_raw": "raw evidence text",
+            },
+            scope={"stage": "paper_card", "document_id": DOCS[0]},
+        )
+
+    monkeypatch.setattr(tasks_module, "generate_paper_card", fake_generate)
+    await asyncio.wait_for(
+        runner._run_card(task.id, _step_view(db, task.id, "card", DOCS[0]), None, {}, None, None),
+        timeout=5,
+    )
+
+    step = _step_row(db, task.id, "card", DOCS[0])
+    assert step.state == "failed"
+    assert step.error_code == "MODEL_SCHEMA_VIOLATION"
+    detail = step.detail_json
+    assert detail["stage"] == "paper_card"
+    assert detail["group_key"] == "template:0"
+    assert detail["finish_reason"] == "stop"
+    assert detail["attempts"] == 2
+    assert detail["reason"] == "template_validation"
+    assert detail["violations"][0] == {
+        "field": "methods",
+        "reason": "unknown_evidence_alias",
+        "alias": "E9",
+    }
+    assert detail["errors"] == ["字段 methods 引用了未提供的证据别名: E9"]
+    for forbidden in ("provider_message", "prompt", "api_key", "quote_raw"):
+        assert forbidden not in detail
+    serialized = _serialized(detail)
+    assert "raw provider body" not in serialized
+    assert "raw prompt text" not in serialized
+    assert "raw evidence text" not in serialized
+    assert "sk-live-should-not-persist" not in serialized
+
+    with db.session() as session:
+        view = task_detail(session, task.id)
+    api_step = next(item for item in view["steps"] if item["id"] == step.id)
+    assert api_step["detail"]["reason"] == "template_validation"
+    assert api_step["detail"]["violations"][0]["field"] == "methods"
+
+
+async def test_card_failure_redacts_secrets_and_bounds_nested_detail(error_env, monkeypatch) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, [DOCS[0]])
+    long_text = "x" * 1200
+    violations = [
+        {
+            "field": f"field_{index}",
+            "reason": "bad_shape",
+            "detail": "y" * 300,
+            "actual": "z" * 300,
+            "quote": "raw evidence quote",
+            "Authorization": "Bearer sk-live-secret",
+            "apiKey": "plain-secret",
+            "nested": {"level2": {"level3": {"level4": {"level5": long_text}}}},
+        }
+        for index in range(20)
+    ]
+
+    async def fake_generate(db_arg, gateway_arg, *, project_id, document_id, **kwargs):
+        raise CoScienceError(
+            "MODEL_SCHEMA_VIOLATION",
+            detail={
+                "violations": violations,
+                "errors": [long_text] * 20,
+                "reason": "schema_error",
+                "provider_message": long_text,
+            },
+        )
+
+    monkeypatch.setattr(tasks_module, "generate_paper_card", fake_generate)
+    await asyncio.wait_for(
+        runner._run_card(task.id, _step_view(db, task.id, "card", DOCS[0]), None, {}, None, None),
+        timeout=5,
+    )
+
+    step = _step_row(db, task.id, "card", DOCS[0])
+    detail = step.detail_json
+    assert len(detail["violations"]) <= 8
+    assert len(detail["errors"]) <= 8
+    assert detail["truncated"] is True
+    assert len(_serialized(detail).encode("utf-8")) <= 4096
+    serialized = _serialized(detail)
+    assert "sk-live-secret" not in serialized
+    assert "plain-secret" not in serialized
+    assert "raw evidence quote" not in serialized
+    assert long_text not in serialized
+    assert "provider_message" not in detail
+
+
+async def test_card_failure_derives_group_from_failed_checkpoint(error_env, monkeypatch) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, [DOCS[0]])
+    step = _step_row(db, task.id, "card", DOCS[0])
+    with db.session() as session:
+        row = session.get(TaskStep, step.id)
+        assert row is not None
+        row.detail_json = {
+            "ai": {
+                "paper_card": {
+                    "groups": {
+                        "fields:0": {"state": "failed", "error_code": "MODEL_SCHEMA_VIOLATION"},
+                        "summary": {"state": "succeeded"},
+                    }
+                }
+            }
+        }
+
+    async def fake_generate(db_arg, gateway_arg, *, project_id, document_id, **kwargs):
+        raise CoScienceError("MODEL_SCHEMA_VIOLATION", detail={"reason": "schema_error"})
+
+    monkeypatch.setattr(tasks_module, "generate_paper_card", fake_generate)
+    await asyncio.wait_for(
+        runner._run_card(task.id, _step_view(db, task.id, "card", DOCS[0]), None, {}, None, None),
+        timeout=5,
+    )
+
+    step_after = _step_row(db, task.id, "card", DOCS[0])
+    assert step_after.detail_json["group_key"] == "fields:0"
+    assert step_after.detail_json["ai"]["paper_card"]["groups"]["summary"]["state"] == "succeeded"
+
+
+async def test_matrix_failure_persists_reason_group_and_violations(error_env, monkeypatch) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, DOCS, kind="matrix")
+
+    async def fake_matrix(db_arg, gateway_arg, *, project_id, document_ids, **kwargs):
+        raise CoScienceError(
+            "MODEL_SCHEMA_VIOLATION",
+            message="矩阵分组结构不符合契约。",
+            detail={
+                "stage": "matrix",
+                "group_key": "cells:0:0",
+                "finish_reason": "length",
+                "attempts": 3,
+                "reason": "matrix_group_invalid",
+                "errors": ["cells[0] 必须是对象。"],
+                "violations": ["cells[0] 必须是对象。"],
+                "provider_message": "raw provider body",
+            },
+            scope={"stage": "matrix"},
+        )
+
+    monkeypatch.setattr(tasks_module, "generate_matrix", fake_matrix)
+    await asyncio.wait_for(
+        runner._run_matrix(task.id, PROJECT_ID, DOCS, None, {}, None, None),
+        timeout=5,
+    )
+
+    step = _step_row(db, task.id, "matrix")
+    assert step.state == "failed"
+    assert step.error_code == "MODEL_SCHEMA_VIOLATION"
+    detail = step.detail_json
+    assert detail["stage"] == "matrix"
+    assert detail["group_key"] == "cells:0:0"
+    assert detail["finish_reason"] == "length"
+    assert detail["attempts"] == 3
+    assert detail["reason"] == "matrix_group_invalid"
+    assert detail["errors"] == ["cells[0] 必须是对象。"]
+    assert detail["violations"] == ["cells[0] 必须是对象。"]
+    assert "provider_message" not in detail
+
+
+async def test_parse_failure_persists_reason_and_redacts_secret(error_env, monkeypatch) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, [DOCS[0]])
+
+    async def fake_parse(path):
+        raise ValueError("broken_xref sk-live-secret")
+
+    monkeypatch.setattr(tasks_module, "parse_in_pool", fake_parse)
+    monkeypatch.setattr(
+        tasks_module,
+        "document_path",
+        lambda session, settings, document_id: pathlib.Path(f"/fake/{document_id}.pdf"),
+    )
+
+    await asyncio.wait_for(
+        runner._run_parse(task.id, _step_view(db, task.id, "parse", DOCS[0]), None, {}, None),
+        timeout=5,
+    )
+
+    step = _step_row(db, task.id, "parse", DOCS[0])
+    assert step.state == "failed"
+    assert step.error_code == "PDF_CORRUPTED"
+    assert step.detail_json["stage"] == "parse"
+    assert step.detail_json["attempts"] == 1
+    assert step.detail_json["reason"] == "runtime_error"
+    assert "sk-live-secret" not in _serialized(step.detail_json)
+
+
+async def test_parse_failure_keeps_safe_reason_slug(error_env, monkeypatch) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, [DOCS[0]])
+
+    async def fake_parse(path):
+        raise ValueError("broken_xref")
+
+    monkeypatch.setattr(tasks_module, "parse_in_pool", fake_parse)
+    monkeypatch.setattr(
+        tasks_module,
+        "document_path",
+        lambda session, settings, document_id: pathlib.Path(f"/fake/{document_id}.pdf"),
+    )
+
+    await asyncio.wait_for(
+        runner._run_parse(task.id, _step_view(db, task.id, "parse", DOCS[0]), None, {}, None),
+        timeout=5,
+    )
+
+    step = _step_row(db, task.id, "parse", DOCS[0])
+    assert step.detail_json["reason"] == "broken_xref"
+
+
+async def test_verify_failure_persists_bounded_verification_detail(error_env) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, [DOCS[0]])
+
+    await asyncio.wait_for(runner._run_verify(task.id, PROJECT_ID, [DOCS[0]]), timeout=5)
+
+    step = _step_row(db, task.id, "verify")
+    assert step.state == "failed"
+    assert step.error_code == "VERIFICATION_FAILED"
+    detail = step.detail_json
+    assert detail["stage"] == "verify"
+    assert detail["attempts"] == 1
+    assert detail["verified"] is False
+    assert detail["structure_ok"] is False
+    assert detail["documents"] == 1
+    assert len(_serialized(detail).encode("utf-8")) <= 4096
+
+
+async def test_verify_error_persists_sanitized_coscience_detail(error_env, monkeypatch) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, [DOCS[0]])
+
+    def fake_build_verification(session, *, project_id, document_ids, template_id=None, required_genuine=0):
+        raise CoScienceError(
+            "INTERNAL_ERROR",
+            message="校验过程异常。",
+            detail={"reason": "verification_crash", "provider_message": "raw provider body"},
+        )
+
+    monkeypatch.setattr(tasks_module, "build_verification", fake_build_verification)
+    await asyncio.wait_for(runner._run_verify(task.id, PROJECT_ID, [DOCS[0]]), timeout=5)
+
+    step = _step_row(db, task.id, "verify")
+    assert step.state == "failed"
+    assert step.error_code == "INTERNAL_ERROR"
+    assert step.detail_json["reason"] == "verification_crash"
+    assert step.detail_json["stage"] == "verify"
+    assert step.detail_json["attempts"] == 1
+    assert "provider_message" not in step.detail_json
+
+
+async def test_new_failure_replaces_stale_diagnostics_but_keeps_ai(error_env, monkeypatch) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, [DOCS[0]])
+    step = _step_row(db, task.id, "card", DOCS[0])
+    ai = {"paper_card": {"groups": {"summary": {"state": "succeeded"}}}}
+    with db.session() as session:
+        row = session.get(TaskStep, step.id)
+        assert row is not None
+        row.detail_json = {"ai": ai, "violations": [{"field": "old"}], "reason": "old_reason"}
+
+    async def fake_generate(db_arg, gateway_arg, *, project_id, document_id, **kwargs):
+        raise CoScienceError("MODEL_SCHEMA_VIOLATION", detail={"reason": "new_reason", "errors": ["new"]})
+
+    monkeypatch.setattr(tasks_module, "generate_paper_card", fake_generate)
+    await asyncio.wait_for(
+        runner._run_card(task.id, _step_view(db, task.id, "card", DOCS[0]), None, {}, None, None),
+        timeout=5,
+    )
+
+    detail = _step_row(db, task.id, "card", DOCS[0]).detail_json
+    assert detail["reason"] == "new_reason"
+    assert detail["errors"] == ["new"]
+    assert "violations" not in detail
+    assert detail["ai"] == ai
+
+
+def test_resume_clears_failed_diagnostics_and_keeps_checkpoints(error_env) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, [DOCS[0]])
+    card_step = _step_row(db, task.id, "card", DOCS[0])
+    parse_step = _step_row(db, task.id, "parse", DOCS[0])
+    ai = {"paper_card": {"groups": {"summary": {"state": "succeeded"}}}}
+    with db.session() as session:
+        row = session.get(Task, task.id)
+        assert row is not None
+        row.state = "failed"
+        row.finished_at = _utcnow()
+        card = session.get(TaskStep, card_step.id)
+        assert card is not None
+        card.state = "failed"
+        card.detail_json = {
+            "ai": ai,
+            "violations": [{"field": "methods"}],
+            "reason": "schema_error",
+            "artifact_version": 1,
+        }
+        parse = session.get(TaskStep, parse_step.id)
+        assert parse is not None
+        parse.state = "succeeded"
+        parse.detail_json = {"reused": True, "pages": 3}
+
+    runner.resume(task.id)
+
+    with db.session() as session:
+        card = session.get(TaskStep, card_step.id)
+        parse = session.get(TaskStep, parse_step.id)
+        assert card is not None and parse is not None
+        assert card.state == "pending"
+        assert card.detail_json == {"ai": ai}
+        assert parse.state == "succeeded"
+        assert parse.detail_json == {"reused": True, "pages": 3}
