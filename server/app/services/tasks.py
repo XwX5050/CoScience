@@ -99,6 +99,7 @@ _VERIFICATION_DETAIL_KEYS: tuple[str, ...] = (
     "stage",
     "attempts",
     "documents",
+    "dimensions",
     "summaries",
     "summaries_ok",
     "matrix_id",
@@ -131,6 +132,7 @@ def _failure_detail(
         exc.detail if isinstance(exc.detail, dict) else {},
         allowed_keys=_FAILURE_DETAIL_KEYS,
         fallbacks=fallbacks,
+        service_diagnostics=True,
     )
 
 
@@ -138,6 +140,7 @@ def _verification_failure_detail(detail: dict[str, Any], *, attempts: int) -> di
     return sanitize_error_detail(
         {"stage": "verify", "attempts": attempts, **detail},
         allowed_keys=_VERIFICATION_DETAIL_KEYS,
+        service_diagnostics=True,
     )
 
 
@@ -708,11 +711,13 @@ class TaskRunner:
             return True
 
     def _failed_group_key(self, step_id: str, ai_stage: str) -> str | None:
-        """The single failed AI group recorded on this step, when unambiguous.
+        """The terminal failed AI group recorded on this step, when unambiguous.
 
-        A group-level schema rejection records its own ``state=failed`` entry
-        before the exception reaches the runner. Final card validation marks
-        every group failed, so more than one entry is not a usable group name.
+        A truncated group records its own ``state=failed`` entry before
+        bisection, then records the failed child; only the leaf is the actual
+        failure. Bisection/residual keys extend their parent with ``~`` or ``:``,
+        so a failed ancestor is not a terminal failure. Two independent leaves
+        remain ambiguous and yield no group key.
         """
         with self.db.session() as session:
             step = session.get(TaskStep, step_id)
@@ -728,7 +733,15 @@ class TaskRunner:
                 for key, record in groups.items()
                 if isinstance(record, dict) and record.get("state") == "failed"
             ]
-        return failed[0] if len(failed) == 1 else None
+        terminal = [
+            key
+            for key in failed
+            if not any(
+                other != key and (other.startswith(key + "~") or other.startswith(key + ":"))
+                for other in failed
+            )
+        ]
+        return terminal[0] if len(terminal) == 1 else None
 
     def _bump(self, task_id: str) -> None:
         project_id: str | None = None

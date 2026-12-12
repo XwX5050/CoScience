@@ -451,6 +451,7 @@ def test_public_sanitize_entry_matches_runtime_detail_mapping() -> None:
     assert public["violations"] == mapped.detail["violations"]
     assert "prompt" not in public
     assert "provider_message" not in public
+    assert "plain service violation" not in repr(public)
     assert "SECRET-PROMPT" not in repr(public)
     assert "SECRET-PROVIDER-BODY" not in repr(public)
 
@@ -486,7 +487,12 @@ def test_public_sanitize_entry_accepts_task_keys_and_fallbacks() -> None:
         "api_key": "sk-coscience-canary",
     }
     allowed = {"stage", "group_key", "finish_reason", "attempts", "reason", "errors", "violations"}
-    public = sanitize_error_detail(detail, allowed_keys=allowed, fallbacks={"attempts": 2})
+    public = sanitize_error_detail(
+        detail,
+        allowed_keys=allowed,
+        fallbacks={"attempts": 2},
+        service_diagnostics=True,
+    )
     assert public["stage"] == "paper_card"
     assert public["group_key"] == "template:0"
     assert public["finish_reason"] == "stop"
@@ -504,8 +510,58 @@ def test_public_sanitize_entry_bounds_payload() -> None:
     public = sanitize_error_detail(
         {"violations": [{"field": huge, "actual": {"k": huge}} for _ in range(20)], "reason": "schema_error"},
         allowed_keys={"violations", "reason"},
+        service_diagnostics=True,
     )
     serialized = json.dumps(public, ensure_ascii=False).encode()
     assert len(serialized) <= 4096
     assert public["truncated"] is True
     assert "x" * 301 not in serialized.decode()
+
+
+def test_public_default_preserves_m17_runtime_semantics() -> None:
+    raw = {
+        "reason": "provider_controlled_reason",
+        "violations": ["RAW-EVIDENCE-TEXT", {"field": "safe"}],
+    }
+    public = sanitize_error_detail(raw)
+    mapped = map_runtime_error(AiRuntimeError("RATE_LIMITED", detail=raw))
+    assert public["reason"] == "runtime_error"
+    assert mapped.detail["reason"] == "runtime_error"
+    assert public["violations"] == [{"field": "safe"}]
+    assert mapped.detail["violations"] == [{"field": "safe"}]
+    assert "RAW-EVIDENCE-TEXT" not in repr(public)
+    assert "RAW-EVIDENCE-TEXT" not in repr(mapped.to_problem())
+
+
+def test_task_diagnostics_opt_into_freeform_reason_and_string_violations() -> None:
+    raw = {
+        "reason": "provider_controlled_reason",
+        "violations": ["RAW-EVIDENCE-TEXT", {"field": "safe"}],
+    }
+    public = sanitize_error_detail(
+        raw,
+        allowed_keys={"reason", "violations"},
+        service_diagnostics=True,
+    )
+    assert public["reason"] == "provider_controlled_reason"
+    assert public["violations"] == ["RAW-EVIDENCE-TEXT", {"field": "safe"}]
+
+
+def test_compound_credential_keys_redact_their_whole_value() -> None:
+    raw = {
+        "violations": [
+            {
+                "nested": {
+                    "provider_api_key": "plain-credential",
+                    "user_token": "plain-credential-2",
+                }
+            }
+        ]
+    }
+    public = sanitize_error_detail(raw)
+    mapped = map_runtime_error(AiRuntimeError("TOOL_ARGUMENTS_INVALID", detail=raw))
+    for text in (repr(public), repr(mapped.to_problem())):
+        assert "plain-credential" not in text
+    nested = public["violations"][0]["nested"]
+    assert nested
+    assert all(value == "[redacted]" for value in nested.values())

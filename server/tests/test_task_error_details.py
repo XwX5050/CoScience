@@ -106,6 +106,19 @@ def _serialized(detail: dict[str, Any]) -> str:
     return json.dumps(detail, ensure_ascii=False, sort_keys=True, default=str)
 
 
+_COMPOUND_DETAIL = {
+    "violations": [
+        {"nested": {"provider_api_key": "plain-credential", "user_token": "plain-credential-2"}}
+    ]
+}
+
+
+def _assert_no_plain_credential(step: TaskStep) -> None:
+    serialized = _serialized(step.detail_json)
+    assert "plain-credential" not in serialized
+    assert "[redacted]" in serialized
+
+
 async def test_card_failure_persists_whitelisted_diagnostics(error_env, monkeypatch) -> None:
     runner, db, _settings = error_env
     task = _enqueue(runner, [DOCS[0]])
@@ -250,6 +263,93 @@ async def test_card_failure_derives_group_from_failed_checkpoint(error_env, monk
     assert step_after.detail_json["ai"]["paper_card"]["groups"]["summary"]["state"] == "succeeded"
 
 
+async def test_card_failure_attributes_terminal_bisection_group(error_env, monkeypatch) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, [DOCS[0]])
+    step = _step_row(db, task.id, "card", DOCS[0])
+    with db.session() as session:
+        row = session.get(TaskStep, step.id)
+        assert row is not None
+        row.detail_json = {
+            "ai": {
+                "paper_card": {
+                    "groups": {
+                        "fields:0": {"state": "failed"},
+                        "fields:0~1": {"state": "failed"},
+                        "fields:0~1~0": {"state": "failed"},
+                        "summary": {"state": "succeeded"},
+                    }
+                }
+            }
+        }
+
+    async def fake_generate(db_arg, gateway_arg, *, project_id, document_id, **kwargs):
+        raise CoScienceError("MODEL_RATE_LIMITED", detail={"reason": "rate_limited"})
+
+    monkeypatch.setattr(tasks_module, "generate_paper_card", fake_generate)
+    await asyncio.wait_for(
+        runner._run_card(task.id, _step_view(db, task.id, "card", DOCS[0]), None, {}, None, None),
+        timeout=5,
+    )
+
+    detail = _step_row(db, task.id, "card", DOCS[0]).detail_json
+    assert detail["group_key"] == "fields:0~1~0"
+
+
+async def test_matrix_failure_attributes_terminal_residual_group(error_env, monkeypatch) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, DOCS, kind="matrix")
+    step = _step_row(db, task.id, "matrix")
+    with db.session() as session:
+        row = session.get(TaskStep, step.id)
+        assert row is not None
+        row.detail_json = {
+            "ai": {
+                "matrix": {
+                    "groups": {
+                        "cells:0": {"state": "failed"},
+                        "cells:0:doc_error_1:dimension": {"state": "failed"},
+                    }
+                }
+            }
+        }
+
+    async def fake_matrix(db_arg, gateway_arg, *, project_id, document_ids, **kwargs):
+        raise CoScienceError("MODEL_RATE_LIMITED", detail={"reason": "rate_limited"})
+
+    monkeypatch.setattr(tasks_module, "generate_matrix", fake_matrix)
+    await asyncio.wait_for(
+        runner._run_matrix(task.id, PROJECT_ID, DOCS, None, {}, None, None),
+        timeout=5,
+    )
+
+    detail = _step_row(db, task.id, "matrix").detail_json
+    assert detail["group_key"] == "cells:0:doc_error_1:dimension"
+
+
+async def test_card_failure_leaves_ambiguous_independent_groups_unattributed(error_env, monkeypatch) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, [DOCS[0]])
+    step = _step_row(db, task.id, "card", DOCS[0])
+    with db.session() as session:
+        row = session.get(TaskStep, step.id)
+        assert row is not None
+        row.detail_json = {
+            "ai": {"paper_card": {"groups": {"fields:0": {"state": "failed"}, "fields:1": {"state": "failed"}}}}
+        }
+
+    async def fake_generate(db_arg, gateway_arg, *, project_id, document_id, **kwargs):
+        raise CoScienceError("MODEL_RATE_LIMITED", detail={"reason": "rate_limited"})
+
+    monkeypatch.setattr(tasks_module, "generate_paper_card", fake_generate)
+    await asyncio.wait_for(
+        runner._run_card(task.id, _step_view(db, task.id, "card", DOCS[0]), None, {}, None, None),
+        timeout=5,
+    )
+
+    assert "group_key" not in _step_row(db, task.id, "card", DOCS[0]).detail_json
+
+
 async def test_matrix_failure_persists_reason_group_and_violations(error_env, monkeypatch) -> None:
     runner, db, _settings = error_env
     task = _enqueue(runner, DOCS, kind="matrix")
@@ -357,7 +457,17 @@ async def test_verify_failure_persists_bounded_verification_detail(error_env) ->
     assert detail["verified"] is False
     assert detail["structure_ok"] is False
     assert detail["documents"] == 1
+    assert isinstance(detail["dimensions"], int)
+    assert detail["dimensions"] >= 1
     assert len(_serialized(detail).encode("utf-8")) <= 4096
+
+
+def test_verification_failure_detail_keeps_dimensions() -> None:
+    detail = tasks_module._verification_failure_detail(
+        {"documents": 2, "dimensions": 7, "verified": False},
+        attempts=1,
+    )
+    assert detail["dimensions"] == 7
 
 
 async def test_verify_error_persists_sanitized_coscience_detail(error_env, monkeypatch) -> None:
@@ -381,6 +491,77 @@ async def test_verify_error_persists_sanitized_coscience_detail(error_env, monke
     assert step.detail_json["stage"] == "verify"
     assert step.detail_json["attempts"] == 1
     assert "provider_message" not in step.detail_json
+
+
+async def test_card_failure_redacts_compound_credential_keys(error_env, monkeypatch) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, [DOCS[0]])
+
+    async def fake_generate(db_arg, gateway_arg, *, project_id, document_id, **kwargs):
+        raise CoScienceError("MODEL_SCHEMA_VIOLATION", detail=_COMPOUND_DETAIL)
+
+    monkeypatch.setattr(tasks_module, "generate_paper_card", fake_generate)
+    await asyncio.wait_for(
+        runner._run_card(task.id, _step_view(db, task.id, "card", DOCS[0]), None, {}, None, None),
+        timeout=5,
+    )
+
+    step = _step_row(db, task.id, "card", DOCS[0])
+    _assert_no_plain_credential(step)
+    with db.session() as session:
+        view = task_detail(session, task.id)
+    api_step = next(item for item in view["steps"] if item["id"] == step.id)
+    assert "plain-credential" not in _serialized(api_step["detail"])
+
+
+async def test_matrix_failure_redacts_compound_credential_keys(error_env, monkeypatch) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, DOCS, kind="matrix")
+
+    async def fake_matrix(db_arg, gateway_arg, *, project_id, document_ids, **kwargs):
+        raise CoScienceError("MODEL_SCHEMA_VIOLATION", detail=_COMPOUND_DETAIL)
+
+    monkeypatch.setattr(tasks_module, "generate_matrix", fake_matrix)
+    await asyncio.wait_for(
+        runner._run_matrix(task.id, PROJECT_ID, DOCS, None, {}, None, None),
+        timeout=5,
+    )
+
+    _assert_no_plain_credential(_step_row(db, task.id, "matrix"))
+
+
+async def test_parse_failure_redacts_compound_credential_keys(error_env, monkeypatch) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, [DOCS[0]])
+
+    async def fake_parse(path):
+        raise CoScienceError("PDF_CORRUPTED", detail=_COMPOUND_DETAIL)
+
+    monkeypatch.setattr(tasks_module, "parse_in_pool", fake_parse)
+    monkeypatch.setattr(
+        tasks_module,
+        "document_path",
+        lambda session, settings, document_id: pathlib.Path(f"/fake/{document_id}.pdf"),
+    )
+    await asyncio.wait_for(
+        runner._run_parse(task.id, _step_view(db, task.id, "parse", DOCS[0]), None, {}, None),
+        timeout=5,
+    )
+
+    _assert_no_plain_credential(_step_row(db, task.id, "parse", DOCS[0]))
+
+
+async def test_verify_failure_redacts_compound_credential_keys(error_env, monkeypatch) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, [DOCS[0]])
+
+    def fake_build_verification(session, *, project_id, document_ids, template_id=None, required_genuine=0):
+        raise CoScienceError("INTERNAL_ERROR", detail=_COMPOUND_DETAIL)
+
+    monkeypatch.setattr(tasks_module, "build_verification", fake_build_verification)
+    await asyncio.wait_for(runner._run_verify(task.id, PROJECT_ID, [DOCS[0]]), timeout=5)
+
+    _assert_no_plain_credential(_step_row(db, task.id, "verify"))
 
 
 async def test_new_failure_replaces_stale_diagnostics_but_keeps_ai(error_env, monkeypatch) -> None:
