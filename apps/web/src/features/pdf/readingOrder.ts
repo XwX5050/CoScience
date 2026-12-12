@@ -2,16 +2,45 @@ export interface ReaderBlock {
   id: string;
   text: string;
   section: string | null;
+  blockType?: string | null;
 }
 
 export interface ReadingPage {
   pageIndex: number;
   blocks: ReaderBlock[];
+  textSource?: string | null;
 }
 
 export interface AuxiliaryBlock {
   pageIndex: number;
   block: ReaderBlock;
+}
+
+export interface ReadingArrangement {
+  bodyPages: ReadingPage[];
+  auxiliary: AuxiliaryBlock[];
+  references: AuxiliaryBlock[];
+  unavailablePages: number[];
+}
+
+export const FURNITURE_BLOCK_TYPES = new Set(["title", "header", "footer", "page_number"]);
+export const REFERENCE_SECTION_SLUGS = new Set(["references", "acknowledgements", "appendix", "supplementary"]);
+
+export function readerBlockType(block: ReaderBlock): string | null {
+  return typeof block.blockType === "string" && block.blockType.length > 0 ? block.blockType : null;
+}
+
+function isStructuredBlock(block: ReaderBlock): boolean {
+  return readerBlockType(block) !== null;
+}
+
+function isFurnitureBlock(type: string | null): boolean {
+  return type !== null && FURNITURE_BLOCK_TYPES.has(type);
+}
+
+function isReferenceBlock(block: ReaderBlock, type: string | null): boolean {
+  if (type === "reference") return true;
+  return block.section !== null && REFERENCE_SECTION_SLUGS.has(block.section.trim().toLowerCase());
 }
 
 const CJK_ADMIN = /^(?:中图分类号|中国分类号|文献标识码|文章编号|审稿日期|收稿日期|修回日期|录用日期|基金项目|作者简介)\s*[:：]/;
@@ -94,22 +123,50 @@ function looksLikeMixedAdministrativeBlock(text: string, section: string | null)
 }
 
 /**
- * Splits blocks into continuous body content and a trailing administrative
- * section. Explicit administrative fields move wherever they appear; their
- * conservative continuation lines move only on the first page before the body
- * starts. Ordinary paragraphs that merely mention the same words stay in body.
+ * Splits blocks into continuous body content, a trailing administrative
+ * section, and (for structured parses) a references/appendix fold. Explicit
+ * administrative fields move wherever they appear; their conservative
+ * continuation lines move only on the first page before the body starts.
+ * Ordinary paragraphs that merely mention the same words stay in body.
+ *
+ * A page with at least one `blockType` is a structured parse: furniture
+ * (`title`/`header`/`footer`/`page_number`) leaves the body flow, and
+ * `reference` blocks plus references/acknowledgements/appendix/supplementary
+ * sections leave the body for the fold. Pages whose blocks are all legacy
+ * (`blockType` null) keep the previous rendering untouched.
  */
-export function arrangeReadingPages(pages: ReadingPage[]): {
-  bodyPages: ReadingPage[];
-  auxiliary: AuxiliaryBlock[];
-} {
+export function arrangeReadingPages(pages: ReadingPage[]): ReadingArrangement {
   const auxiliary: AuxiliaryBlock[] = [];
+  const references: AuxiliaryBlock[] = [];
+  const unavailablePages: number[] = [];
   let continuation = false;
   let bodyStarted = false;
 
   const bodyPages = pages.map((page) => {
+    if (page.textSource === "unavailable") unavailablePages.push(page.pageIndex);
+
+    let flow = page.blocks;
+    let filtered = false;
+    if (page.blocks.some(isStructuredBlock)) {
+      const kept: ReaderBlock[] = [];
+      for (const block of page.blocks) {
+        const type = readerBlockType(block);
+        if (isFurnitureBlock(type)) {
+          filtered = true;
+          continue;
+        }
+        if (isReferenceBlock(block, type)) {
+          references.push({ pageIndex: page.pageIndex, block });
+          filtered = true;
+          continue;
+        }
+        kept.push(block);
+      }
+      flow = kept;
+    }
+
     let moved = false;
-    const blocks = page.blocks.filter((block) => {
+    const blocks = flow.filter((block) => {
       const administrativeField = isAdministrativeField(block.text);
       const mixedBody = administrativeField && looksLikeMixedAdministrativeBlock(block.text, block.section);
       const auxiliaryField = administrativeField && !mixedBody;
@@ -139,8 +196,8 @@ export function arrangeReadingPages(pages: ReadingPage[]): {
       continuation = false;
       return true;
     });
-    return moved ? { ...page, blocks } : page;
+    return filtered || moved ? { ...page, blocks } : page;
   });
 
-  return { bodyPages, auxiliary };
+  return { bodyPages, auxiliary, references, unavailablePages };
 }

@@ -11,6 +11,7 @@ import { useUiStore } from "../../stores/ui";
 import { buildPdfDocumentOptions, describePdfLoadError } from "./pdfDocument";
 import { MarginNotes } from "./MarginNotes";
 import { arrangeReadingPages, type ReaderBlock } from "./readingOrder";
+import { pageSourceBadge, UNAVAILABLE_PAGE_MESSAGE } from "./sourceBadges";
 import { useWorkspace } from "../workspace/WorkspaceLayout";
 import "./reader.css";
 
@@ -40,6 +41,10 @@ export function buildEvidenceMap(payload: PagePayload): Map<string, string> {
     if (match) map.set(block.id, match.id);
   });
   return map;
+}
+
+function toReaderBlock(block: PagePayload["blocks"][number]): ReaderBlock {
+  return { id: block.id, text: block.text, section: block.section, blockType: block.block_type ?? null };
 }
 
 export function collectEvidenceMaps(
@@ -134,10 +139,27 @@ export function PdfPage() {
     [paperId, loadedPagesKey],
   );
   const reading = useMemo(
-    () => arrangeReadingPages(loadedPages.map(({ pageIndex: index, payload }) => ({ pageIndex: index, blocks: payload.blocks }))),
+    () =>
+      arrangeReadingPages(
+        loadedPages.map(({ pageIndex: index, payload }) => ({
+          pageIndex: index,
+          blocks: payload.blocks.map(toReaderBlock),
+          textSource: payload.text_source,
+        })),
+      ),
     [loadedPages],
   );
   const bodyByPage = useMemo(() => new Map(reading.bodyPages.map((item) => [item.pageIndex, item])), [reading]);
+  const unavailablePages = useMemo(() => new Set(reading.unavailablePages), [reading]);
+  const referenceGroups = useMemo(() => {
+    const groups: Array<{ pageIndex: number; blocks: ReaderBlock[] }> = [];
+    reading.references.forEach(({ pageIndex: index, block }) => {
+      const last = groups[groups.length - 1];
+      if (last && last.pageIndex === index) last.blocks.push(block);
+      else groups.push({ pageIndex: index, blocks: [block] });
+    });
+    return groups;
+  }, [reading]);
   const auxBlocks = useMemo(() => {
     const map = new Map<string, ReaderBlock[]>();
     reading.auxiliary.forEach(({ pageIndex: index, block }) => map.set(`${index}:${block.id}`, [block]));
@@ -564,6 +586,8 @@ export function PdfPage() {
               const bodyPage = bodyByPage.get(index);
               const deferred = index > 1;
               const placeholder = !query.data && !query.isError && !query.isFetching;
+              const sourceBadge = query.data ? pageSourceBadge(query.data.text_source) : null;
+              const unavailable = unavailablePages.has(index);
               return (
                 <section
                   className={`reader-page-continuous${deferred ? " reader-page-deferred" : ""}`}
@@ -574,6 +598,11 @@ export function PdfPage() {
                 >
                   <div className="reader-page-label" aria-label={`第 ${index + 1} 页`}>
                     <span>第 {index + 1} 页</span>
+                    {sourceBadge ? (
+                      <span className={`reader-source-badge reader-source-badge-${sourceBadge.tone}`} title={sourceBadge.title}>
+                        {sourceBadge.label}
+                      </span>
+                    ) : null}
                   </div>
                   {query.data ? (
                     <>
@@ -585,6 +614,11 @@ export function PdfPage() {
                           </button>
                         </div>
                       ) : null}
+                      {unavailable ? (
+                        <p className="reader-unavailable" role="status">
+                          {UNAVAILABLE_PAGE_MESSAGE}
+                        </p>
+                      ) : null}
                       {bodyPage && bodyPage.blocks.length ? (
                         <MarginNotes
                           projectId={projectId}
@@ -595,7 +629,7 @@ export function PdfPage() {
                           evidenceByBlock={evidenceMaps.get(index) ?? new Map()}
                           onCreated={onAnnotationCreated}
                         />
-                      ) : (
+                      ) : unavailable ? null : (
                         <p className="small muted">暂无页内文本。</p>
                       )}
                     </>
@@ -638,6 +672,25 @@ export function PdfPage() {
                 })}
               </details>
             ) : null}
+
+            {referenceGroups.length ? (
+              <details className="reader-references">
+                <summary>参考文献与附录（{reading.references.length}）</summary>
+                {referenceGroups.map((group) => (
+                  <MarginNotes
+                    key={`references-${group.pageIndex}`}
+                    heading={`来源：第 ${group.pageIndex + 1} 页`}
+                    projectId={projectId}
+                    paperId={paperId}
+                    pageIndex={group.pageIndex}
+                    blocks={group.blocks}
+                    annotations={annotationItems}
+                    evidenceByBlock={evidenceMaps.get(group.pageIndex) ?? new Map()}
+                    onCreated={onAnnotationCreated}
+                  />
+                ))}
+              </details>
+            ) : null}
           </div>
         </article>
       </section>
@@ -668,6 +721,7 @@ export function PdfPage() {
                       <div
                         key={block.id}
                         className="selectable-block"
+                        data-block-type={block.block_type ?? undefined}
                         data-evidence-id={evidenceMaps.get(pageIndex)?.get(block.id) ?? ""}
                         style={{
                           left: `${x0 * 100}%`,

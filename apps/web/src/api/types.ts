@@ -341,7 +341,16 @@ export interface PagePayload {
   rotation: number;
   text: string;
   text_source: string;
-  blocks: Array<{ id: string; block_no: number; kind: string; bbox: number[]; text: string; section: string | null; indexed: boolean }>;
+  blocks: Array<{
+    id: string;
+    block_no: number;
+    kind: string;
+    bbox: number[];
+    text: string;
+    section: string | null;
+    indexed: boolean;
+    block_type?: string | null;
+  }>;
   evidence: Array<{ id: string; bbox: number[]; quote: string; state: string }>;
 }
 
