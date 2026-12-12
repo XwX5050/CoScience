@@ -23,6 +23,7 @@ from app.services.analysis import generate_matrix, generate_paper_card
 from app.services.evidence import build_evidence_id
 from app.services.templates import EXTRACTION_SEMANTICS_VERSION
 from tests.conftest import import_corpus, wait_task
+from tests.test_ai_card_matrix_integration import card_group_arguments, matrix_group_arguments
 from tests.test_round12_merge_questions import _project
 
 DEFAULT_KEYS = ["research_question", "core_claim", "theory_method", "sample_data", "key_evidence", "main_conclusion", "applicability", "limitation"]
@@ -127,6 +128,58 @@ class _SourceAwareGateway:
         }
 
 
+    async def complete_structured(self, contract, payload, **kwargs):
+        raw = await self.complete_json(
+            stage=contract.stage,
+            payload=payload,
+            alias_map=kwargs.get("alias_map") or {},
+            project_id=kwargs.get("project_id") or "",
+        )
+        group = payload["group"]
+        if contract.stage == "paper_card":
+            aliases = [item["alias"] for item in payload.get("evidence", []) if item.get("alias")]
+            for field in (
+                "background_and_problem",
+                "core_contribution",
+                "theoretical_framework",
+                "methods",
+                "sample_and_data",
+                "main_results",
+                "conclusions",
+                "limitations",
+                "applicability",
+            ):
+                raw.setdefault(
+                    field,
+                    [
+                        {
+                            "text": f"{field} 的内容。",
+                            "evidence_ids": aliases[:1],
+                            "statement_type": "direct",
+                            "verification_note": "",
+                        }
+                    ],
+                )
+            existing = {
+                entry.get("key")
+                for entry in raw.get("template_fields") or []
+                if isinstance(entry, dict)
+            }
+            for entry in (payload.get("template") or {}).get("fields", []):
+                key = entry.get("key")
+                if key and key not in existing:
+                    raw["template_fields"].append(
+                        {
+                            "key": key,
+                            "text": f"{key} 的提取。",
+                            "evidence_ids": aliases[:1],
+                            "statement_type": "direct",
+                            "verification_note": "",
+                        }
+                    )
+            return card_group_arguments(raw, group, payload)
+        return matrix_group_arguments(raw, group)
+
 def _parsed_docs(client: httpx.Client, project_id: str, corpus, count: int) -> list[str]:
     imported = import_corpus(client, project_id, corpus[:count])
     document_ids = [item["document_id"] for item in imported["files"]]
@@ -173,7 +226,11 @@ async def test_card_payload_restricts_aliases_per_source(client: httpx.Client, l
 
     gateway = _SourceAwareGateway()
     result = await generate_paper_card(db, gateway, project_id=project["id"], document_id=document_id, template_id=template["id"])
-    payload = gateway.card_payloads[0]
+    payload = next(
+        item
+        for item in gateway.card_payloads
+        if any(field["key"] == "figure_takeaway" for field in item["template"]["fields"])
+    )
     fields_by_key = {field["key"]: field for field in payload["template"]["fields"]}
     figure_field = fields_by_key["figure_takeaway"]
     assert "allowed_evidence_aliases" in figure_field, figure_field.keys()
@@ -402,17 +459,28 @@ async def test_depends_on_fields_provide_completed_context(client: httpx.Client,
     gateway = _SourceAwareGateway()
     db = live_server["app"].state.db
     result = await generate_paper_card(db, gateway, project_id=project["id"], document_id=document_ids[0], template_id=template["id"])
-    assert len(gateway.card_payloads) == 2, "依赖字段必须在前置字段完成后才提取"
-    first_fields = gateway.card_payloads[0]["template"]["fields"]
-    assert {field["key"] for field in first_fields} == {"study_design"}
-    followup = gateway.card_payloads[1]["template"]["fields"]
-    intervention = next(field for field in followup if field["key"] == "intervention")
+    template_calls = [
+        (payload, alias_map)
+        for payload, alias_map in zip(gateway.card_payloads, gateway.alias_maps, strict=False)
+        if any(field["key"] == "study_design" for field in payload["template"]["fields"])
+    ]
+    deps_calls = [
+        (payload, alias_map)
+        for payload, alias_map in zip(gateway.card_payloads, gateway.alias_maps, strict=False)
+        if any(field["key"] == "intervention" for field in payload["template"]["fields"])
+    ]
+    assert len(template_calls) == 1, "前置字段必须只在前置组请求"
+    assert len(deps_calls) == 1, "依赖字段必须在依赖组请求"
+    assert {field["key"] for field in template_calls[0][0]["template"]["fields"]} == {"study_design"}
+    intervention = next(
+        field for field in deps_calls[0][0]["template"]["fields"] if field["key"] == "intervention"
+    )
     actual = intervention["depends_on_values"]["study_design"][0]
     expected = result["card"]["template_fields"]["study_design"][0]
     assert actual["text"] == expected["text"]
     assert actual["statement_type"] == expected["statement_type"]
     cited = actual["evidence_ids"][0]
-    assert gateway.alias_maps[1].get(cited, cited) == expected["evidence_ids"][0]
+    assert deps_calls[0][1].get(cited, cited) == expected["evidence_ids"][0]
 
 
 async def test_real_caption_evidence_is_not_reused_for_body_dimensions(client: httpx.Client, live_server, corpus) -> None:

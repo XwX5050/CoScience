@@ -10,47 +10,55 @@ from tests.test_regressions_round9_1 import INTERVENTION, _project, _RecordingGa
 
 
 class _DifferenceGateway(_RecordingGateway):
-    async def complete_json(self, *, stage, payload, alias_map, project_id, **kwargs):
-        raw = await super().complete_json(stage=stage, payload=payload, alias_map=alias_map, project_id=project_id, **kwargs)
-        if stage == "paper_card":
-            raw["template_fields"] = []
-        if stage == "matrix":
-            documents = payload["documents"]
-            raw["difference_groups"] = [
-                {
-                    "dimension_key": "core_claim",
-                    "relation": "genuine_difference",
-                    "comparability": "comparable",
-                    "rationale": "两篇论文对核心结论的适用范围不同。",
-                    "sides": [
-                        {
-                            "document_id": document["document_id"],
-                            "position": f"论文 {document['paper_no']} 的立场",
-                            "evidence_ids": [document["evidence"][0]["alias"]],
-                        }
-                        for document in documents
-                    ],
-                }
-            ]
+    def mutate_card(self, raw: dict, payload: dict) -> dict:
+        keys = [entry["key"] for entry in (payload.get("template") or {}).get("fields", [])]
+        raw["template_fields"] = [
+            {
+                "key": key,
+                "text": f"{key} 的提取。",
+                "evidence_ids": [],
+                "statement_type": "not_reported",
+                "verification_note": "",
+            }
+            for key in keys
+        ]
+        return raw
+
+    def mutate_matrix(self, raw: dict, payload: dict) -> dict:
+        documents = payload["documents"]
+        raw["difference_groups"] = [
+            {
+                "dimension_key": "core_claim",
+                "relation": "genuine_difference",
+                "comparability": "comparable",
+                "rationale": "两篇论文对核心结论的适用范围不同。",
+                "sides": [
+                    {
+                        "document_id": document["document_id"],
+                        "position": f"论文 {document['paper_no']} 的立场",
+                        "evidence_ids": [document["evidence"][0]["alias"]],
+                    }
+                    for document in documents
+                ],
+            }
+        ]
         return raw
 
 
 class _CardGateway(_RecordingGateway):
-    async def complete_json(self, *, stage, payload, alias_map, project_id, **kwargs):
-        raw = await super().complete_json(stage=stage, payload=payload, alias_map=alias_map, project_id=project_id, **kwargs)
-        if stage == "paper_card":
-            evidence_id = payload["evidence"][0]["alias"]
-            raw["template_fields"] = [
-                {
-                    "key": key,
-                    "text": f"{key} 的原始提取结果。",
-                    "evidence_ids": [evidence_id],
-                    "statement_type": "direct",
-                }
-                for key in payload["template"]["affected_fields"]
-            ]
+    def mutate_card(self, raw: dict, payload: dict) -> dict:
+        evidence_id = payload["evidence"][0]["alias"]
+        raw["template_fields"] = [
+            {
+                "key": key,
+                "text": f"{key} 的原始提取结果。",
+                "evidence_ids": [evidence_id],
+                "statement_type": "direct",
+                "verification_note": "",
+            }
+            for key in payload["template"]["affected_fields"]
+        ]
         return raw
-
 
 def _parsed_documents(client: httpx.Client, project_id: str, corpus, count: int) -> list[str]:
     imported = import_corpus(client, project_id, corpus[:count])

@@ -15,6 +15,7 @@ import pytest
 from sqlalchemy import select
 
 from app.models import Block, Document, Evidence, Revision
+from app.parsing.block_semantics import BLOCK_TYPES
 from app.parsing.pdf import PARSER_MAJOR, _parse_pdf_file_legacy, parse_pdf_file, quote_hash
 from app.services import documents as documents_service
 from app.services.evidence import build_evidence_id
@@ -207,6 +208,8 @@ def test_evidence_reuse_refreshes_quote_and_parser_version_with_revision(client,
         changed_text = target["text"].replace(" ", "  ", 1)
         assert changed_text != target["text"]
         assert quote_hash(changed_text) == old.quote_hash, "whitespace-only change must keep the same evidence ID"
+        expected_start, expected_end = target["char_start"], target["char_end"]
+        assert expected_end > expected_start
         target["text"] = changed_text
         parsed["parser_version"] = "1.9-refactor-test"
         documents_service.persist_parse(session, live_server["settings"], document_id, parsed, run_id="test-refresh")
@@ -215,8 +218,13 @@ def test_evidence_reuse_refreshes_quote_and_parser_version_with_revision(client,
         assert refreshed is not None
         assert refreshed.parser_version == "1.9-refactor-test"
         assert refreshed.quote_raw == changed_text
-        assert refreshed.char_start == 0
-        assert refreshed.char_end == len(changed_text)
+        assert refreshed.char_start == expected_start
+        assert refreshed.char_end == expected_end
+        refreshed_block = session.get(Block, refreshed.block_id)
+        assert refreshed_block is not None
+        assert refreshed_block.char_start == expected_start
+        assert refreshed_block.char_end == expected_end
+        assert refreshed_block.block_type in BLOCK_TYPES
         revisions = session.execute(
             select(Revision).where(Revision.entity_type == "evidence", Revision.entity_id == evidence["evidence_id"])
         ).scalars().all()
@@ -325,9 +333,9 @@ def test_restore_analyzed_document_returns_analyzed_status(client, corpus) -> No
 def test_evidence_id_wiring_uses_mineru_parser_major() -> None:
     explicit = build_evidence_id("prj", "doc", 2, 7, "Same quote text", parser_major=PARSER_MAJOR)
     default = build_evidence_id("prj", "doc", 2, 7, "Same quote text")
-    assert PARSER_MAJOR == 2
+    assert PARSER_MAJOR == 3
     assert explicit != default
-    assert re.search(r"-2-2-7-[0-9A-F]{10}$", explicit)
+    assert re.search(r"-3-2-7-[0-9A-F]{10}$", explicit)
 
 
 def test_public_import_paths_remain_available() -> None:

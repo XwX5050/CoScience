@@ -177,10 +177,13 @@ def test_ocr_output_is_not_misreported_as_missing_text(tmp_path, monkeypatch) ->
 def test_mineru_parser_major_separates_new_evidence_ids() -> None:
     from app.parsing.pdf import PARSER_MAJOR, PARSER_VERSION
 
-    assert PARSER_MAJOR == 2
+    assert PARSER_MAJOR == 3
     assert PARSER_VERSION == "4.2.3-adapter-4"
     evidence_id = build_evidence_id("prj", "doc", 0, 3, "quote", parser_major=PARSER_MAJOR)
-    assert evidence_id.startswith("EV-PRJ-DOC-2-0-3-")
+    assert evidence_id.startswith("EV-PRJ-DOC-3-0-3-")
+    previous_major_id = build_evidence_id("prj", "doc", 0, 3, "quote", parser_major=2)
+    assert evidence_id != previous_major_id
+    assert previous_major_id.startswith("EV-PRJ-DOC-2-0-3-")
 
 
 def test_public_entry_delegates_to_mineru(monkeypatch) -> None:

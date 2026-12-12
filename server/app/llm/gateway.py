@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import hashlib
+import inspect
 import json
 import time
 import traceback
@@ -147,6 +148,138 @@ def _as_aware(value: dt.datetime) -> dt.datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=dt.UTC)
 
 
+class _RuntimeHandle:
+    """One immutable runtime generation: client, settings and capabilities.
+
+    A settings switch installs a new handle synchronously. A request captures
+    its handle before any await and uses only that handle's client, settings
+    snapshot and capability state, so a swap or a slow health probe can never
+    mix an old configuration with a new client. The old client is closed once
+    its last in-flight request returns.
+    """
+
+    def __init__(self, client: Any, settings: Settings) -> None:
+        self.client = client
+        self.settings = settings.model_copy(deep=True)
+        self.in_flight = 0
+        self.retired = False
+        self.capabilities: dict[str, Any] = {}
+        self.limits: dict[str, Any] = {}
+        self.capabilities_loaded = False
+        self.capabilities_revision = ""
+
+
+async def _close_runtime(client: Any) -> None:
+    close = getattr(client, "close", None)
+    if close is None:
+        return
+    try:
+        result = close()
+        if inspect.isawaitable(result):
+            await result
+    except BaseException:  # noqa: BLE001 - retiring a client must never fail a request
+        return
+
+
+class _ProvisionalChannels:
+    """Bind exactly one provisional channel for a streaming answer.
+
+    ``start.effective_mode`` is authoritative: the runtime decides it before
+    the first delta, and the gateway switches the channel when ``start``
+    arrives. The cached runtime capability only pre-selects the channel until
+    then, so neither path depends on a stale health snapshot. ``text_delta``
+    and ``tool_call_delta`` can never both feed the provisional answer: a
+    tool-path preamble stays invisible, and the degraded JSON path keeps
+    streaming even though it has no tool call to extract.
+    """
+
+    def __init__(
+        self,
+        mode: str,
+        *,
+        on_text: Callable[[str], bool | None] | None,
+        on_tool: Callable[[str], None] | None,
+        on_reset: Callable[[], None] | None,
+    ) -> None:
+        self.mode = mode
+        self._on_text = on_text
+        self._on_tool = on_tool
+        self._on_reset = on_reset
+        self.fed: str | None = None
+
+    def begin(self, start: dict[str, Any]) -> None:
+        """Adopt the runtime's effective mode; it precedes every delta."""
+        mode = start.get("effective_mode") if isinstance(start, dict) else None
+        if mode in {"agent", "json_text", "text"}:
+            self.mode = str(mode)
+        self.fed = None
+
+    def text(self, delta: str) -> bool | None:
+        if self.mode not in {"json_text", "text"} or self._on_text is None:
+            return None
+        self.fed = "text"
+        return self._on_text(delta)
+
+    def tool(self, delta: str) -> None:
+        if self.mode != "agent" or self._on_tool is None:
+            return
+        self.fed = "tool"
+        self._on_tool(delta)
+
+    def reset(self) -> None:
+        self.fed = None
+        if self._on_reset is not None:
+            self._on_reset()
+
+
+def runtime_snapshot(
+    settings: Settings,
+    health: dict[str, Any] | None = None,
+    *,
+    status: str | None = None,
+) -> dict[str, Any]:
+    """The public, secret-free runtime view returned by settings/readiness."""
+    capabilities = health.get("capabilities") if isinstance(health, dict) else None
+    capabilities = capabilities if isinstance(capabilities, dict) else {}
+    if status is None:
+        status = "ready" if isinstance(health, dict) and health.get("status") == "ready" else "degraded"
+    return {
+        "status": status,
+        "revision": str((health or {}).get("revision") or settings.ai_runtime_config_revision or ""),
+        "model": str((health or {}).get("model") or settings.llm_model or ""),
+        "key_configured": bool((health or {}).get("key_configured")),
+        "tools": bool(capabilities.get("tools")),
+        "strict_json_schema": bool(capabilities.get("strict_json_schema")),
+    }
+
+
+def _user_content(stage: str, payload: dict[str, Any]) -> str:
+    """The model-facing user turn for one contract request.
+
+    Ordinary conversation is written as natural text; every evidence stage
+    keeps the canonical ``{task, payload}`` envelope so aliases, document ids
+    and group keys stay machine-readable.
+    """
+    if stage != "chat_text":
+        return canonical({"task": stage, "payload": payload})
+    question = str(payload.get("question") or "").strip()
+    summary = str(payload.get("conversation_summary") or "").strip()
+    project = payload.get("project") if isinstance(payload.get("project"), dict) else {}
+    parts: list[str] = []
+    if summary:
+        parts.append(f"最近对话：\n{summary}")
+    if project:
+        state = "已有本地文献" if project.get("has_documents") else "还没有本地文献"
+        direction = str(project.get("research_direction") or "").strip()
+        line = f"当前项目状态：{state}"
+        if direction:
+            line += f"；研究方向：{direction}"
+        parts.append(line)
+    if question:
+        parts.append(f"用户刚刚说：{question}")
+    return "\n\n".join(parts) or canonical({"task": stage, "payload": payload})
+
+
 def _failure_state(code: str, request_attempted: bool) -> str:
     if code == "CANCELLED":
         return "cancelled"
@@ -177,9 +310,133 @@ class ModelGateway:
         self.settings = settings
         self.db = db
         self.token = token
-        self.ai_client = ai_client
+        self._handle: _RuntimeHandle | None = (
+            _RuntimeHandle(ai_client, settings) if ai_client is not None else None
+        )
         self.semaphore = asyncio.Semaphore(max(1, settings.llm_max_concurrency))
         self.replay_adapter = ReplayAdapter(settings.data_dir / "replay")
+
+    @property
+    def ai_client(self) -> Any | None:
+        return self._handle.client if self._handle is not None else None
+
+    @property
+    def capabilities(self) -> dict[str, Any]:
+        return dict(self._handle.capabilities) if self._handle is not None else {}
+
+    @property
+    def limits(self) -> dict[str, Any]:
+        return dict(self._handle.limits) if self._handle is not None else {}
+
+    async def sync_runtime(self, client: Any, settings: Settings) -> dict[str, Any]:
+        """Bind the installed runtime to one settings generation.
+
+        A changed client (mode/runtime address switch) installs a new handle;
+        the same client only takes a fresh settings snapshot, so a provider
+        update is visible to the next request without closing the client.
+        """
+        previous = self._handle
+        if previous is not None and previous.client is client:
+            previous.settings = settings.model_copy(deep=True)
+            previous.capabilities_loaded = False
+            return await self.refresh_runtime()
+        return await self.replace_runtime(client, settings)
+
+    async def replace_runtime(self, client: Any, settings: Settings | None = None) -> dict[str, Any]:
+        """Install a runtime generation atomically and retire the previous one.
+
+        The assignment is synchronous, so no request can observe a half-swapped
+        gateway. In-flight calls keep the handle (client, settings, capability
+        probe) they captured; the old client is closed only after its last
+        in-flight request returns.
+        """
+        previous = self._handle
+        snapshot = settings if settings is not None else self.settings
+        self._handle = _RuntimeHandle(client, snapshot)
+        if previous is not None and previous.client is not client:
+            previous.retired = True
+            if previous.in_flight == 0:
+                await _close_runtime(previous.client)
+        if client is None:
+            return runtime_snapshot(snapshot, status="unavailable")
+        return await self.refresh_runtime()
+
+    def apply_runtime_health(self, health: dict[str, Any] | None) -> None:
+        handle = self._handle
+        if handle is not None:
+            self._apply_handle_health(handle, health)
+
+    @staticmethod
+    def _apply_handle_health(handle: _RuntimeHandle, health: dict[str, Any] | None) -> None:
+        capabilities = (health or {}).get("capabilities")
+        handle.capabilities = dict(capabilities) if isinstance(capabilities, dict) else {}
+        limits = (health or {}).get("limits")
+        handle.limits = dict(limits) if isinstance(limits, dict) else {}
+        handle.capabilities_loaded = True
+        handle.capabilities_revision = str((health or {}).get("revision") or "")
+
+    async def refresh_runtime(self) -> dict[str, Any]:
+        """Probe the current runtime and return the public settings snapshot.
+
+        A health answer is only applied to the handle it was probed from; if a
+        swap wins the race the probe is retried against the new generation, so
+        a stale answer can never describe a newer client.
+        """
+        for _attempt in range(2):
+            handle = self._handle
+            if handle is None or handle.client is None:
+                return runtime_snapshot(self.settings, status="unavailable")
+            # The probe itself is in-flight use: a concurrent switch must not
+            # close this client before its health answer returns.
+            handle.in_flight += 1
+            try:
+                try:
+                    health: dict[str, Any] | None = await handle.client.health()
+                except Exception:  # noqa: BLE001 - a probe must never raise
+                    health = None
+            finally:
+                handle.in_flight -= 1
+                if handle.retired and handle.in_flight == 0:
+                    await _close_runtime(handle.client)
+            if self._handle is not handle:
+                # A settings/client switch completed while health was pending:
+                # discard the old answer and ask the new generation once.
+                continue
+            if health is None:
+                handle.capabilities = {}
+                handle.limits = {}
+                handle.capabilities_loaded = True
+                handle.capabilities_revision = ""
+                return runtime_snapshot(handle.settings, status="degraded")
+            self._apply_handle_health(handle, health)
+            return runtime_snapshot(handle.settings, health)
+        handle = self._handle
+        return runtime_snapshot(handle.settings if handle is not None else self.settings, status="degraded")
+
+    async def _ensure_capabilities(self, handle: _RuntimeHandle) -> None:
+        """Load capabilities on this request's own handle generation."""
+        revision = handle.settings.ai_runtime_config_revision
+        if handle.capabilities_loaded and handle.capabilities_revision == revision:
+            return
+        try:
+            health = await handle.client.health()
+        except Exception:  # noqa: BLE001 - a probe must never fail a generation
+            handle.capabilities_loaded = True
+            handle.capabilities = {}
+            handle.limits = {}
+            handle.capabilities_revision = revision
+            return
+        self._apply_handle_health(handle, health)
+        if not handle.capabilities_revision:
+            # Health may not name a revision (mock/replay); keep the loaded
+            # flag but re-probe when the settings revision changes.
+            handle.capabilities_revision = revision
+
+    @staticmethod
+    def _provisional_mode(handle: _RuntimeHandle, contract: GenerationContract) -> str:
+        if contract.mode != "agent":
+            return contract.mode
+        return "json_text" if handle.capabilities.get("tools") is False else "agent"
 
     # -- routing ---------------------------------------------------------
     def resolve_target(self, settings: Settings | None = None) -> tuple[str, str]:
@@ -814,6 +1071,7 @@ class ModelGateway:
         group_key: str = "",
         deadline_at: dt.datetime | None = None,
         cancel_event: asyncio.Event | None = None,
+        fault: str | None = None,
         on_text_delta: Callable[[str], bool | None] | None = None,
         on_tool_delta: Callable[[str], None] | None = None,
         on_reset: Callable[[], None] | None = None,
@@ -833,6 +1091,7 @@ class ModelGateway:
             group_key=group_key,
             deadline_at=deadline_at,
             cancel_event=cancel_event,
+            fault=fault,
             on_text_delta=on_text_delta,
             on_tool_delta=on_tool_delta,
             on_reset=on_reset,
@@ -855,6 +1114,7 @@ class ModelGateway:
         group_key: str = "",
         deadline_at: dt.datetime | None = None,
         cancel_event: asyncio.Event | None = None,
+        fault: str | None = None,
         on_text_delta: Callable[[str], bool | None] | None = None,
         on_tool_delta: Callable[[str], None] | None = None,
         on_reset: Callable[[], None] | None = None,
@@ -874,6 +1134,7 @@ class ModelGateway:
             group_key=group_key,
             deadline_at=deadline_at,
             cancel_event=cancel_event,
+            fault=fault,
             on_text_delta=on_text_delta,
             on_tool_delta=on_tool_delta,
             on_reset=on_reset,
@@ -895,6 +1156,7 @@ class ModelGateway:
         group_key: str = "",
         deadline_at: dt.datetime | None = None,
         cancel_event: asyncio.Event | None = None,
+        fault: str | None = None,
         on_text_delta: Callable[[str], bool | None] | None = None,
         on_tool_delta: Callable[[str], None] | None = None,
         on_reset: Callable[[], None] | None = None,
@@ -916,6 +1178,7 @@ class ModelGateway:
             group_key=group_key,
             deadline_at=deadline_at,
             cancel_event=cancel_event,
+            fault=fault,
             on_text_delta=on_text_delta,
             on_tool_delta=on_tool_delta,
             on_reset=on_reset,
@@ -988,6 +1251,7 @@ class ModelGateway:
         group_key: str,
         deadline_at: dt.datetime | None,
         cancel_event: asyncio.Event | None,
+        fault: str | None,
         on_text_delta: Callable[[str], bool | None] | None,
         on_tool_delta: Callable[[str], None] | None,
         on_reset: Callable[[], None] | None,
@@ -996,9 +1260,68 @@ class ModelGateway:
         stream: bool,
         length_recovery: bool | None,
     ) -> dict[str, Any]:
-        if self.ai_client is None:
+        """Pin one runtime generation for the whole request.
+
+        The handle is captured and its in-flight count raised before the first
+        await, so the client, the settings snapshot and the capability probe
+        all belong to the same generation. A settings switch during the probe
+        installs a new handle and retires this one only after the request
+        returns; the new handle is never described by this probe's health.
+        """
+        handle = self._handle
+        if handle is None or handle.client is None:
             raise CoScienceError("SIDECAR_UNAVAILABLE", message="本地 AI runtime 尚未配置。", retryable=True)
-        settings = self.settings.model_copy(deep=True)
+        handle.in_flight += 1
+        try:
+            return await self._run_contract_generation(
+                handle,
+                contract,
+                payload,
+                alias_map=alias_map,
+                project_id=project_id,
+                run_id=run_id,
+                task_step_id=task_step_id,
+                group_key=group_key,
+                deadline_at=deadline_at,
+                cancel_event=cancel_event,
+                fault=fault,
+                on_text_delta=on_text_delta,
+                on_tool_delta=on_tool_delta,
+                on_reset=on_reset,
+                context=context,
+                extra_system=extra_system,
+                stream=stream,
+                length_recovery=length_recovery,
+            )
+        finally:
+            handle.in_flight -= 1
+            if handle.retired and handle.in_flight == 0:
+                await _close_runtime(handle.client)
+
+    async def _run_contract_generation(
+        self,
+        handle: _RuntimeHandle,
+        contract: GenerationContract,
+        payload: dict[str, Any],
+        *,
+        alias_map: dict[str, str],
+        project_id: str,
+        run_id: str | None,
+        task_step_id: str | None,
+        group_key: str,
+        deadline_at: dt.datetime | None,
+        cancel_event: asyncio.Event | None,
+        fault: str | None,
+        on_text_delta: Callable[[str], bool | None] | None,
+        on_tool_delta: Callable[[str], None] | None,
+        on_reset: Callable[[], None] | None,
+        context: ContractContext | None,
+        extra_system: str,
+        stream: bool,
+        length_recovery: bool | None,
+    ) -> dict[str, Any]:
+        settings = handle.settings
+        client = handle.client
         contract_context = context or self._contract_context(
             contract,
             payload,
@@ -1023,7 +1346,7 @@ class ModelGateway:
                 retryable=False,
             )
         system_prompt = contract.system_prompt(contract_context) + (("\n" + extra_system) if extra_system else "")
-        messages = [{"role": "user", "content": canonical({"task": contract.stage, "payload": payload})}]
+        messages = [{"role": "user", "content": _user_content(contract.stage, payload)}]
         prompt_hash = hashlib.sha256((system_prompt + canonical(messages)).encode("utf-8")).hexdigest()
         request_hash = hashlib.sha256(canonical(messages).encode("utf-8")).hexdigest()
 
@@ -1041,12 +1364,7 @@ class ModelGateway:
             else contract.reasoning
         )
         max_tokens = max(1, min(contract.max_tokens, settings.llm_max_output_tokens))
-        provider_mode = "mock" if isinstance(self.ai_client, FakeAiRuntimeClient) else "live"
-        if isinstance(self.ai_client, FakeAiRuntimeClient):
-            provider_mode = self.ai_client.mode if self.ai_client.mode in {"mock", "replay"} else "live"
-        provider = (
-            str(getattr(settings, "ai_runtime_provider_profile_id", "") or settings.llm_provider or "ai-runtime")
-        )
+        provider = str(settings.ai_runtime_provider_profile_id or settings.llm_provider or "ai-runtime")
         config_revision = str(getattr(settings, "ai_runtime_config_revision", "") or "")
         request_id = f"air_{uuid.uuid4().hex}"
 
@@ -1056,6 +1374,29 @@ class ModelGateway:
             raise CoScienceError("CANCELLED")
         timeout_ms, deadline_limited = self._contract_timeout(deadline_at, contract.timeout_seconds)
         self._enforce_deadline(contract.stage, project_id, deadline_at)
+
+        channels: _ProvisionalChannels | None = None
+        if contract.mode in {"agent", "text", "json_text"} and (on_text_delta or on_tool_delta or on_reset):
+            await self._ensure_capabilities(handle)
+            channels = _ProvisionalChannels(
+                self._provisional_mode(handle, contract),
+                on_text=on_text_delta,
+                on_tool=on_tool_delta,
+                on_reset=on_reset,
+            )
+
+        metadata: dict[str, Any] = {"group_key": contract_context.group_key, "trace_id": run_id or ""}
+        if fault:
+            # Mock/replay fault injection only; the live runtime ignores it.
+            metadata["fault"] = fault
+        if contract.stage == "chat_text":
+            # The user turn is natural text, so the mock/replay runtime gets the
+            # structured payload it needs through metadata instead.
+            metadata["chat_text_payload"] = payload
+
+        provider_mode = "mock" if isinstance(client, FakeAiRuntimeClient) else "live"
+        if isinstance(client, FakeAiRuntimeClient):
+            provider_mode = client.mode if client.mode in {"mock", "replay"} else "live"
 
         acquired = False
         try:
@@ -1092,7 +1433,7 @@ class ModelGateway:
                     if contract.mode == "agent"
                     else None
                 ),
-                metadata={"group_key": contract_context.group_key, "trace_id": run_id or ""},
+                metadata=metadata,
                 stream=bool(stream) if contract.mode in {"agent", "text", "json_text"} else False,
             )
 
@@ -1119,13 +1460,14 @@ class ModelGateway:
             )
             started = time.monotonic()
             try:
-                result = await self.ai_client.generate(
+                result = await client.generate(
                     ai_request,
                     deadline_at=deadline_at,
                     cancel_event=cancel_event,
-                    on_text_delta=on_text_delta,
-                    on_tool_delta=on_tool_delta,
-                    on_reset=on_reset,
+                    on_text_delta=channels.text if channels is not None else None,
+                    on_tool_delta=channels.tool if channels is not None else None,
+                    on_reset=channels.reset if channels is not None else None,
+                    on_start=channels.begin if channels is not None else None,
                 )
             except AiRuntimeError as exc:
                 mapped = map_runtime_error(exc, deadline_limited=deadline_limited)

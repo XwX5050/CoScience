@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -142,6 +143,43 @@ _SENSITIVE_KEYS: frozenset[str] = frozenset(
         "credentials",
     }
 )
+# Compound names such as ``provider_api_key`` or ``user_token`` must be
+# sensitive too. Normalization removes separators, so a suffix check catches
+# the common provider/user prefix; a component check catches names like
+# ``authorization_header``.
+_SENSITIVE_KEY_SUFFIXES: tuple[str, ...] = (
+    "apikey",
+    "apikeys",
+    "token",
+    "tokens",
+    "secret",
+    "secrets",
+    "password",
+    "passwords",
+    "passwd",
+    "credential",
+    "credentials",
+    "privatekey",
+    "privatekeys",
+)
+_SENSITIVE_KEY_COMPONENTS: frozenset[str] = frozenset(
+    {
+        "apikey",
+        "apikeys",
+        "token",
+        "tokens",
+        "secret",
+        "secrets",
+        "password",
+        "passwords",
+        "passwd",
+        "authorization",
+        "credential",
+        "credentials",
+        "privatekey",
+        "privatekeys",
+    }
+)
 _KEY_SEPARATORS = re.compile(r"[^a-z0-9]+")
 # Credential assignments embedded in free text: ``apiKey=plain``,
 # ``token: plain``, ``Authorization: Bearer ...``.
@@ -149,6 +187,194 @@ _CREDENTIAL_ASSIGNMENT = re.compile(
     r"(?i)(api[_-]?key|x[_-]?api[_-]?key|authorization|x[_-]?coscience[a-z_-]*token|"
     r"access[_-]?token|refresh[_-]?token|token|secret|password)\s*[:=]\s*\S+"
 )
+# Content that must never be copied out of an error detail, even under a
+# whitelisted key. Keys are compared after removing separators and lowercasing.
+# Exact names are listed for clarity; the suffix/component rules below also
+# cover compound forms such as provider_body, evidence_text, raw_prompt and
+# provider_response.
+_CONTENT_KEYS: frozenset[str] = frozenset(
+    {
+        "text",
+        "quote",
+        "quoteraw",
+        "content",
+        "prompt",
+        "prompttext",
+        "systemprompt",
+        "providermessage",
+        "providerbody",
+        "providerresponse",
+        "providerpayload",
+        "rawbody",
+        "rawprompt",
+        "rawresponse",
+        "rawproviderbody",
+        "evidencetext",
+        "evidencequote",
+        "evidencecontent",
+        "rawevidencetext",
+        "body",
+        "response",
+        "message",
+        "messages",
+        "payload",
+        "responsebody",
+        "pagetext",
+    }
+)
+_CONTENT_SUFFIXES: tuple[str, ...] = (
+    "text",
+    "quote",
+    "quoteraw",
+    "content",
+    "prompt",
+    "prompttext",
+    "body",
+    "response",
+    "message",
+    "messages",
+    "payload",
+)
+_CONTENT_COMPONENTS: frozenset[str] = frozenset(
+    {
+        "text",
+        "quote",
+        "content",
+        "prompt",
+        "body",
+        "response",
+        "message",
+        "messages",
+        "payload",
+    }
+)
+# Identifier/metric names that happen to contain a content word are safe.
+_CONTENT_SAFE_SUFFIXES: tuple[str, ...] = (
+    "id",
+    "ids",
+    "hash",
+    "type",
+    "length",
+    "size",
+    "bytes",
+    "count",
+    "ratio",
+    "status",
+    "ok",
+    "verified",
+    "code",
+    "name",
+    "version",
+    "index",
+    "ms",
+    "at",
+)
+_CONTENT_SAFE_KEYS: frozenset[str] = frozenset(
+    {
+        "hasreasoningcontent",
+        "contenthash",
+        "contenttype",
+    }
+)
+_SAFE_REASON_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_SAFE_STAGE_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+# Keys with a shape/enum rule. Any other allowed key is sanitized generically
+# (recursive redaction plus bounds) by :func:`sanitize_error_detail`.
+_FIELD_RULE_KEYS: frozenset[str] = frozenset(
+    {
+        "provider_status",
+        "retry_after_ms",
+        "cancel_reason",
+        "finish_reason",
+        "reason",
+        "violations",
+        "has_reasoning_content",
+        "outcome",
+        "reconciliation",
+        "tool_name",
+        "tool_calls",
+        "group_key",
+        "protocol_version",
+        "stage",
+        "attempts",
+        "errors",
+        "status",
+        "recovery_attempted",
+        "truncated",
+        "deadline_limited",
+        "verified",
+        "structure_ok",
+        "summaries_ok",
+        "matrix_complete",
+        "acceptance_requirement_met",
+        "requires_matrix",
+        "documents",
+        "dimensions",
+        "matrix_cells",
+        "genuine_difference_groups",
+        "required_genuine_differences",
+        "matrix_id",
+        "matrix_status",
+        "required_genuine_differences_source",
+        "summaries",
+    }
+)
+# Bounding priority: lower index survives longer. Unknown keys are dropped first.
+_DETAIL_KEY_PRIORITY: tuple[str, ...] = (
+    "runtime_code",
+    "request_attempted",
+    "attempts",
+    "latency_ms",
+    "stage",
+    "group_key",
+    "reason",
+    "verified",
+    "structure_ok",
+    "provider_status",
+    "finish_reason",
+    "outcome",
+    "reconciliation",
+    "cancel_reason",
+    "deadline_limited",
+    "status",
+    "matrix_status",
+    "matrix_complete",
+    "summaries_ok",
+    "acceptance_requirement_met",
+    "requires_matrix",
+    "documents",
+    "dimensions",
+    "matrix_cells",
+    "genuine_difference_groups",
+    "required_genuine_differences",
+    "required_genuine_differences_source",
+    "matrix_id",
+    "retry_after_ms",
+    "tool_name",
+    "tool_calls",
+    "protocol_version",
+    "has_reasoning_content",
+    "recovery_attempted",
+    "truncated",
+    "violations",
+    "errors",
+    "summaries",
+    "usage",
+)
+_DETAIL_CORE_KEYS: frozenset[str] = frozenset(
+    {
+        "runtime_code",
+        "request_attempted",
+        "attempts",
+        "latency_ms",
+        "stage",
+        "group_key",
+        "reason",
+        "verified",
+        "structure_ok",
+    }
+)
+_LIST_DETAIL_KEYS: tuple[str, ...] = ("violations", "errors", "summaries")
 
 
 def sqlite_safe_int(value: Any, *, maximum: int = SQLITE_MAX_INT) -> int:
@@ -334,7 +560,7 @@ def _safe_detail(exc: AiRuntimeError) -> dict[str, Any]:
     for key, value in _raw_detail(exc).items():
         if key not in _SAFE_DETAIL_KEYS or key == "provider_status":
             continue
-        sanitized = _sanitize_detail_field(key, value)
+        sanitized = _sanitize_detail_field(key, value, service_diagnostics=False)
         if sanitized is not None:
             detail[key] = sanitized
     if isinstance(exc.usage, AiUsage):
@@ -347,11 +573,21 @@ def _text_field(value: Any) -> str | None:
     return _redact_text(value) if isinstance(value, str) else None
 
 
-def _sanitize_detail_field(key: str, value: Any) -> Any:
-    """Shape/enum check plus recursive redaction for one whitelisted field."""
+def _sanitize_detail_field(key: str, value: Any, *, service_diagnostics: bool = False) -> Any:
+    """Shape/enum check plus recursive redaction for one whitelisted field.
+
+    ``service_diagnostics`` is an explicit task/verification opt-in. The
+    default keeps M17 runtime semantics: a fixed reason enum and object-only
+    violations. Service failures may additionally carry a snake_case reason
+    code and plain-string violation messages.
+    """
     if key == "reason":
         text = _text_field(value)
-        return text if text in _SAFE_REASONS else "runtime_error"
+        if text in _SAFE_REASONS:
+            return text
+        if service_diagnostics and text and _SAFE_REASON_PATTERN.fullmatch(text):
+            return text
+        return "runtime_error"
     if key == "cancel_reason":
         text = _text_field(value)
         return text if text in _SAFE_CANCEL_REASONS else "user"
@@ -361,24 +597,55 @@ def _sanitize_detail_field(key: str, value: Any) -> Any:
     if key == "reconciliation":
         text = _text_field(value)
         return text if text in _SAFE_RECONCILIATION else None
-    if key == "violations":
-        return _sanitize_violations(value)
+    if key in {"violations", "errors"}:
+        return _sanitize_violations(value, allow_strings=service_diagnostics)
     if key == "provider_status":
         return _safe_provider_status(value)
     if key in {"retry_after_ms", "tool_calls", "protocol_version"}:
         if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 600000:
             return None
         return value
-    if key == "has_reasoning_content":
+    if key in {"has_reasoning_content", "recovery_attempted", "truncated", "deadline_limited"}:
         return value if isinstance(value, bool) else None
-    if key == "tool_name":
-        text = _text_field(value)
-        return text[:120] if text else None
-    if key == "group_key":
+    if key in {"tool_name", "group_key"}:
         text = _text_field(value)
         return text[:120] if text else None
     if key == "finish_reason":
         return _text_field(value)
+    if key == "stage":
+        text = _text_field(value)
+        return text if text and _SAFE_STAGE_PATTERN.fullmatch(text) else None
+    if key == "attempts":
+        return _bounded_detail_int(value)
+    if key == "status":
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return _safe_provider_status(value)
+        text = _text_field(value)
+        return text[:120] if text else None
+    if key in {
+        "verified",
+        "structure_ok",
+        "summaries_ok",
+        "matrix_complete",
+        "acceptance_requirement_met",
+        "requires_matrix",
+    }:
+        return value if isinstance(value, bool) else None
+    if key in {
+        "documents",
+        "dimensions",
+        "matrix_cells",
+        "genuine_difference_groups",
+        "required_genuine_differences",
+    }:
+        return _bounded_detail_int(value)
+    if key in {"matrix_id", "matrix_status", "required_genuine_differences_source"}:
+        text = _text_field(value)
+        return text[:120] if text else None
+    if key == "summaries":
+        return _sanitize_value(value)
     return None
 
 
@@ -394,29 +661,66 @@ def _normalized_key(key: Any) -> str:
 
 
 def _is_sensitive_key(key: Any) -> bool:
-    return _normalized_key(key) in _SENSITIVE_KEYS
+    normalized = _normalized_key(key)
+    if normalized in _SENSITIVE_KEYS:
+        return True
+    if any(normalized.endswith(suffix) for suffix in _SENSITIVE_KEY_SUFFIXES):
+        return True
+    parts = {
+        _KEY_SEPARATORS.sub("", part.lower())
+        for part in re.split(r"[^A-Za-z0-9]+", _stringify(key))
+        if part
+    }
+    return bool(parts & _SENSITIVE_KEY_COMPONENTS)
+
+
+def _is_content_key(key: Any) -> bool:
+    normalized = _normalized_key(key)
+    if normalized in _CONTENT_SAFE_KEYS:
+        return False
+    if normalized in _CONTENT_KEYS:
+        return True
+    if any(normalized.endswith(suffix) for suffix in _CONTENT_SAFE_SUFFIXES):
+        return False
+    if any(normalized.endswith(suffix) for suffix in _CONTENT_SUFFIXES):
+        return True
+    parts = {
+        _KEY_SEPARATORS.sub("", part.lower())
+        for part in re.split(r"[^A-Za-z0-9]+", _stringify(key))
+        if part
+    }
+    return bool(parts & _CONTENT_COMPONENTS)
 
 
 def _sanitize_keyed_value(key: Any, value: Any, depth: int = 0) -> Any:
-    if _is_sensitive_key(key):
+    if _is_sensitive_key(key) or _is_content_key(key):
         return "[redacted]"
     return _sanitize_value(value, depth)
 
 
-def _sanitize_violations(value: Any) -> list[dict[str, Any]] | None:
+def _sanitize_violations(value: Any, *, allow_strings: bool = False) -> list[Any] | None:
     if not isinstance(value, list):
         return None
-    cleaned: list[dict[str, Any]] = []
+    cleaned: list[Any] = []
     for item in value[:_MAX_VIOLATIONS]:
-        if not isinstance(item, dict):
-            continue
-        entry: dict[str, Any] = {}
-        for index, (key, raw) in enumerate(item.items()):
-            if index >= 16:
-                break
-            safe_key = _redact_text(key) or "field"
-            entry[safe_key] = _sanitize_keyed_value(key, raw)
-        cleaned.append(entry)
+        if isinstance(item, dict):
+            entry: dict[str, Any] = {}
+            for index, (key, raw) in enumerate(item.items()):
+                if index >= 16:
+                    break
+                safe_key = _redact_text(key) or "field"
+                if safe_key == "[redacted]":
+                    # A key whose name was redacted must not leave its value
+                    # behind under the placeholder.
+                    entry[safe_key] = "[redacted]"
+                else:
+                    entry[safe_key] = _sanitize_keyed_value(key, raw)
+            cleaned.append(entry)
+        elif allow_strings and isinstance(item, str):
+            # Service-level schema violations are frequently plain strings
+            # (paper_cards/matrices), not runtime violation objects. This is an
+            # explicit task/verification opt-in, never the runtime default.
+            cleaned.append(_redact_text(item))
     return cleaned
 
 
@@ -439,7 +743,10 @@ def _sanitize_value(value: Any, depth: int = 0) -> Any:
             if index >= 16:
                 break
             safe_key = _redact_text(key) or "key"
-            cleaned[safe_key] = _sanitize_keyed_value(key, item, depth + 1)
+            if safe_key == "[redacted]":
+                cleaned[safe_key] = "[redacted]"
+            else:
+                cleaned[safe_key] = _sanitize_keyed_value(key, item, depth + 1)
         return cleaned
     return "[truncated]"
 
@@ -457,6 +764,17 @@ def _redact_text(value: Any) -> str:
 def _bounded_int(value: Any, *, maximum: int = _MAX_COUNTER) -> int:
     parsed = _non_negative_int(value)
     return min(parsed, maximum)
+
+
+def _bounded_detail_int(value: Any, *, maximum: int = _MAX_COUNTER) -> int | None:
+    """A whitelisted counter from raw detail: invalid values are dropped."""
+    if isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if 0 <= parsed <= maximum else None
 
 
 def _safe_provider_status(value: Any) -> int | None:
@@ -483,45 +801,85 @@ def _serialize_detail(detail: dict[str, Any]) -> bytes:
     return json.dumps(detail, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
 
 
-def _bounded_detail(detail: dict[str, Any]) -> dict[str, Any]:
-    if len(_serialize_detail(detail)) <= _MAX_DETAIL_BYTES:
+def _bounded_detail(detail: dict[str, Any], *, max_bytes: int = _MAX_DETAIL_BYTES) -> dict[str, Any]:
+    if len(_serialize_detail(detail)) <= max_bytes:
         return detail
-    keep = {
-        key: detail[key]
-        for key in (
-            "runtime_code",
-            "request_attempted",
-            "attempts",
-            "latency_ms",
-            "provider_status",
-            "reason",
-            "outcome",
-            "reconciliation",
-            "cancel_reason",
-            "deadline_limited",
-        )
-        if key in detail
+    bounded = dict(detail)
+    bounded["truncated"] = True
+    for limit in (4, 2, 1, 0):
+        for key in _LIST_DETAIL_KEYS:
+            value = bounded.get(key)
+            if isinstance(value, list) and len(value) > limit:
+                bounded[key] = value[:limit]
+        if len(_serialize_detail(bounded)) <= max_bytes:
+            return bounded
+    priority = {key: index for index, key in enumerate(_DETAIL_KEY_PRIORITY)}
+    droppable = sorted(
+        (key for key in bounded if key not in _DETAIL_CORE_KEYS and key != "truncated"),
+        key=lambda key: priority.get(key, len(_DETAIL_KEY_PRIORITY)),
+        reverse=True,
+    )
+    for key in droppable:
+        bounded.pop(key, None)
+        if len(_serialize_detail(bounded)) <= max_bytes:
+            return bounded
+    # Last-resort minimal shape; every value is small and bounded.
+    return {
+        "runtime_code": str(bounded.get("runtime_code") or "INTERNAL")[:20],
+        "request_attempted": bool(bounded.get("request_attempted")),
+        "truncated": True,
     }
-    keep["truncated"] = True
-    for optional in (
-        "provider_status",
-        "reason",
-        "outcome",
-        "reconciliation",
-        "cancel_reason",
-        "deadline_limited",
-    ):
-        if len(_serialize_detail(keep)) <= _MAX_DETAIL_BYTES:
-            return keep
-        keep.pop(optional, None)
-    if len(_serialize_detail(keep)) > _MAX_DETAIL_BYTES:
-        # Last-resort minimal shape; every value is small and bounded.
-        keep = {
-            "runtime_code": str(keep.get("runtime_code") or "INTERNAL")[:20],
-            "request_attempted": bool(keep.get("request_attempted")),
-            "truncated": True,
-        }
-    return keep
+
+
+def _sanitize_allowed_field(key: str, value: Any, *, service_diagnostics: bool) -> Any:
+    if key in _FIELD_RULE_KEYS:
+        return _sanitize_detail_field(key, value, service_diagnostics=service_diagnostics)
+    return _sanitize_value(value)
+
+
+def sanitize_error_detail(
+    detail: Mapping[str, Any] | None,
+    *,
+    allowed_keys: Iterable[str] | None = None,
+    fallbacks: Mapping[str, Any] | None = None,
+    max_bytes: int = _MAX_DETAIL_BYTES,
+    service_diagnostics: bool = False,
+) -> dict[str, Any]:
+    """Whitelist, recursively redact and bound one error-detail payload.
+
+    The runtime mapper and the task runner share this sanitizer's rules, so
+    credentials, prompts, provider bodies and evidence text have exactly one
+    boundary.
+    ``allowed_keys`` defaults to the runtime whitelist; an allowed key without a
+    shape rule is sanitized generically. ``fallbacks`` fills a key that was
+    absent or invalid in the raw detail (for example the task step's stage).
+    ``service_diagnostics=True`` is the explicit task/verification opt-in for
+    snake_case reason codes and plain-string violation messages; the default
+    preserves the M17 runtime enum and object-only violations.
+    """
+    raw = detail if isinstance(detail, Mapping) else {}
+    allowed = frozenset(allowed_keys) if allowed_keys is not None else _SAFE_DETAIL_KEYS
+    cleaned: dict[str, Any] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or key not in allowed:
+            continue
+        if _is_sensitive_key(key) or _is_content_key(key):
+            cleaned[key] = "[redacted]"
+            continue
+        sanitized = _sanitize_allowed_field(key, value, service_diagnostics=service_diagnostics)
+        if sanitized is not None:
+            cleaned[key] = sanitized
+    if fallbacks:
+        for key, value in fallbacks.items():
+            if not isinstance(key, str) or key in cleaned or key not in allowed:
+                continue
+            if _is_sensitive_key(key) or _is_content_key(key):
+                cleaned[key] = "[redacted]"
+                continue
+            sanitized = _sanitize_allowed_field(key, value, service_diagnostics=service_diagnostics)
+            if sanitized is not None:
+                cleaned[key] = sanitized
+    return _bounded_detail(cleaned, max_bytes=max_bytes)
 
 
 def map_runtime_error(exc: AiRuntimeError, *, deadline_limited: bool = False) -> CoScienceError:
@@ -535,7 +893,11 @@ def map_runtime_error(exc: AiRuntimeError, *, deadline_limited: bool = False) ->
         target = "DEADLINE_EXCEEDED" if deadline_limited else "MODEL_TIMEOUT"
         detail["deadline_limited"] = deadline_limited
     elif code == "ABORTED":
-        reason = _sanitize_detail_field("cancel_reason", _raw_detail(exc).get("cancel_reason"))
+        reason = _sanitize_detail_field(
+            "cancel_reason",
+            _raw_detail(exc).get("cancel_reason"),
+            service_diagnostics=False,
+        )
         if reason == "deadline":
             target = "DEADLINE_EXCEEDED"
         elif reason == "shutdown":

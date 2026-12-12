@@ -9,6 +9,7 @@ semaphore (default 4) and parsing by a separate bounded pool.
 from __future__ import annotations
 
 import asyncio
+import copy
 import datetime as dt
 import hashlib
 import json
@@ -19,6 +20,7 @@ from typing import Any
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
+from ..ai.errors import sanitize_error_detail
 from ..config import Settings
 from ..db import Database
 from ..errors import CoScienceError
@@ -65,6 +67,86 @@ STAGE_LABELS = {
 
 def _utcnow() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
+
+
+# A failed step keeps a diagnostic copy of ``CoScienceError.detail``. The
+# whitelist is task-specific; sanitization itself is shared with the AI runtime
+# mapper through :func:`app.ai.errors.sanitize_error_detail`, so credentials,
+# prompts, provider bodies and evidence text have one boundary.
+_FAILURE_DETAIL_KEYS: tuple[str, ...] = (
+    "stage",
+    "group_key",
+    "finish_reason",
+    "attempts",
+    "recovery_attempted",
+    "reason",
+    "runtime_code",
+    "provider_status",
+    "retry_after_ms",
+    "cancel_reason",
+    "outcome",
+    "reconciliation",
+    "tool_name",
+    "tool_calls",
+    "protocol_version",
+    "has_reasoning_content",
+    "violations",
+    "errors",
+    "status",
+    "truncated",
+)
+_VERIFICATION_DETAIL_KEYS: tuple[str, ...] = (
+    "stage",
+    "attempts",
+    "documents",
+    "dimensions",
+    "summaries",
+    "summaries_ok",
+    "matrix_id",
+    "matrix_status",
+    "matrix_cells",
+    "matrix_complete",
+    "genuine_difference_groups",
+    "required_genuine_differences",
+    "required_genuine_differences_source",
+    "acceptance_requirement_met",
+    "structure_ok",
+    "requires_matrix",
+    "verified",
+)
+_FAILURE_DIAGNOSTIC_KEYS = frozenset(_FAILURE_DETAIL_KEYS) | frozenset(_VERIFICATION_DETAIL_KEYS)
+
+
+def _failure_detail(
+    exc: CoScienceError,
+    *,
+    stage: str,
+    attempts: int,
+    group_key: str | None = None,
+) -> dict[str, Any]:
+    scope = exc.scope if isinstance(exc.scope, dict) else {}
+    fallbacks: dict[str, Any] = {"stage": scope.get("stage") or stage, "attempts": attempts}
+    if group_key:
+        fallbacks["group_key"] = group_key
+    return sanitize_error_detail(
+        exc.detail if isinstance(exc.detail, dict) else {},
+        allowed_keys=_FAILURE_DETAIL_KEYS,
+        fallbacks=fallbacks,
+        service_diagnostics=True,
+    )
+
+
+def _verification_failure_detail(detail: dict[str, Any], *, attempts: int) -> dict[str, Any]:
+    return sanitize_error_detail(
+        {"stage": "verify", "attempts": attempts, **detail},
+        allowed_keys=_VERIFICATION_DETAIL_KEYS,
+        service_diagnostics=True,
+    )
+
+
+def _redacted_error_text(value: Any) -> str:
+    cleaned = sanitize_error_detail({"message": str(value)}, allowed_keys={"message"})
+    return str(cleaned.get("message", ""))
 
 
 def _parse_validity_key(file_sha256: str, parser_version: str) -> str:
@@ -342,19 +424,26 @@ class TaskRunner:
             if clear_faults:
                 scope.pop("faults", None)
                 task.scope_json = scope
-            session.execute(
-                update(TaskStep)
-                .where(TaskStep.task_id == task.id, TaskStep.state.in_(["failed", "interrupted", "cancelled"]))
-                .values(
-                    state="pending",
-                    error_code=None,
-                    error_message=None,
-                    started_at=None,
-                    finished_at=None,
-                    artifact_id=None,
-                    detail_json={},
-                )
+            retry_steps = list(
+                session.execute(
+                    select(TaskStep).where(
+                        TaskStep.task_id == task.id,
+                        TaskStep.state.in_(["failed", "interrupted", "cancelled"]),
+                    )
+                ).scalars()
             )
+            for step in retry_steps:
+                # Keep the per-group AI checkpoint so a resumed task can reuse
+                # already-paid groups; only the step outcome metadata resets.
+                detail = dict(step.detail_json or {})
+                ai = detail.get("ai")
+                step.detail_json = {"ai": ai} if isinstance(ai, dict) else {}
+                step.state = "pending"
+                step.error_code = None
+                step.error_message = None
+                step.started_at = None
+                step.finished_at = None
+                step.artifact_id = None
             succeeded = int(
                 session.execute(
                     select(func.count()).select_from(TaskStep).where(TaskStep.task_id == task.id, TaskStep.state == "succeeded")
@@ -584,7 +673,14 @@ class TaskRunner:
                 for r in rows
             ]
 
-    def _set_step(self, step_id: str, **fields: Any) -> bool:
+    def _set_step(
+        self,
+        step_id: str,
+        *,
+        detail_updates: dict[str, Any] | None = None,
+        failure_detail: dict[str, Any] | None = None,
+        **fields: Any,
+    ) -> bool:
         with self.db.session() as session:
             step = session.get(TaskStep, step_id)
             if step is None:
@@ -597,9 +693,55 @@ class TaskRunner:
             if task.state == "cancelled" and fields.get("state") == "running":
                 # A late coroutine must not resurrect a running step after cancel.
                 return False
+            if detail_updates or failure_detail is not None:
+                # Read-merge-write: the per-group AI checkpoints and any other
+                # producer's keys must survive a terminal step update. A new
+                # failure replaces the previous failure's diagnostics instead
+                # of leaving a stale reason or violation list behind.
+                detail = copy.deepcopy(step.detail_json or {})
+                if failure_detail is not None:
+                    for key in _FAILURE_DIAGNOSTIC_KEYS:
+                        detail.pop(key, None)
+                    detail.update(failure_detail)
+                if detail_updates:
+                    detail.update(detail_updates)
+                step.detail_json = detail
             for key, value in fields.items():
                 setattr(step, key, value)
             return True
+
+    def _failed_group_key(self, step_id: str, ai_stage: str) -> str | None:
+        """The terminal failed AI group recorded on this step, when unambiguous.
+
+        A truncated group records its own ``state=failed`` entry before
+        bisection, then records the failed child; only the leaf is the actual
+        failure. Bisection/residual keys extend their parent with ``~`` or ``:``,
+        so a failed ancestor is not a terminal failure. Two independent leaves
+        remain ambiguous and yield no group key.
+        """
+        with self.db.session() as session:
+            step = session.get(TaskStep, step_id)
+            if step is None:
+                return None
+            ai = (step.detail_json or {}).get("ai")
+            stage_detail = ai.get(ai_stage) if isinstance(ai, dict) else None
+            groups = stage_detail.get("groups") if isinstance(stage_detail, dict) else None
+            if not isinstance(groups, dict):
+                return None
+            failed = [
+                str(key)
+                for key, record in groups.items()
+                if isinstance(record, dict) and record.get("state") == "failed"
+            ]
+        terminal = [
+            key
+            for key in failed
+            if not any(
+                other != key and (other.startswith(key + "~") or other.startswith(key + ":"))
+                for other in failed
+            )
+        ]
+        return terminal[0] if len(terminal) == 1 else None
 
     def _bump(self, task_id: str) -> None:
         project_id: str | None = None
@@ -975,15 +1117,46 @@ class TaskRunner:
                 self._notify(project_id, "document.parsed", {"document_id": step["document_id"], **result})
             self._bump(task_id)
         except CoScienceError as exc:
-            self._set_step(step["id"], state="failed", finished_at=_utcnow(), error_code=exc.code, error_message=exc.message)
+            diagnostics = _failure_detail(exc, stage="parse", attempts=attempt)
+            self._set_step(
+                step["id"],
+                state="failed",
+                finished_at=_utcnow(),
+                error_code=exc.code,
+                error_message=exc.message,
+                failure_detail=diagnostics,
+            )
             if exc.code in ("PDF_ENCRYPTED", "PDF_CORRUPTED"):
                 self._mark_parse_failed(step["document_id"], exc)
-            log("task.parse_failed", level="warning", task_id=task_id, document_id=step["document_id"], error_code=exc.code)
+            log(
+                "task.parse_failed",
+                level="warning",
+                task_id=task_id,
+                document_id=step["document_id"],
+                error_code=exc.code,
+                detail=diagnostics,
+            )
         except Exception as exc:  # noqa: BLE001 - never leave a step silently running
             import traceback
 
-            self._set_step(step["id"], state="failed", finished_at=_utcnow(), error_code="INTERNAL_ERROR", error_message=str(exc)[:200])
-            log("task.parse_crashed", level="error", task_id=task_id, document_id=step["document_id"], error=traceback.format_exc()[-1500:])
+            error = CoScienceError("INTERNAL_ERROR", detail={"reason": "runtime_error"})
+            diagnostics = _failure_detail(error, stage="parse", attempts=attempt)
+            self._set_step(
+                step["id"],
+                state="failed",
+                finished_at=_utcnow(),
+                error_code=error.code,
+                error_message=_redacted_error_text(exc)[:200],
+                failure_detail=diagnostics,
+            )
+            log(
+                "task.parse_crashed",
+                level="error",
+                task_id=task_id,
+                document_id=step["document_id"],
+                error=traceback.format_exc()[-1500:],
+                detail=diagnostics,
+            )
 
     async def _run_card(
         self,
@@ -1025,7 +1198,7 @@ class TaskRunner:
                 finished_at=_utcnow(),
                 validity_key=expected_key,
                 artifact_id=self._current_card_id(document_id),
-                detail_json={"reused": True, "reason": "card validity key unchanged"},
+                detail_updates={"reused": True, "reason": "card validity key unchanged"},
             )
             self._bump(task_id)
             return
@@ -1037,12 +1210,13 @@ class TaskRunner:
             # validity_key (including the current research profile) is computed inside generate_paper_card
             project_id = document.project_id
         fault = faults.get(document_id) or faults.get(f"card:{document_id}")
+        attempt = int(step.get("attempt") or 0) + 1
         if not self._set_step(
             step["id"],
             state="running",
             started_at=_utcnow(),
             finished_at=None,
-            attempt=int(step.get("attempt") or 0) + 1,
+            attempt=attempt,
             error_code=None,
             error_message=None,
         ):
@@ -1077,7 +1251,10 @@ class TaskRunner:
                 finished_at=_utcnow(),
                 validity_key=validity,
                 artifact_id=card_id,
-                detail_json={"artifact_version": result.get("artifact_version"), "model_call_id": result.get("model_call_id")},
+                detail_updates={
+                    "artifact_version": result.get("artifact_version"),
+                    "model_call_id": result.get("model_call_id"),
+                },
             ):
                 return
             self._notify(
@@ -1088,8 +1265,32 @@ class TaskRunner:
             self._bump(task_id)
         except CoScienceError as exc:
             state = "cancelled" if exc.code == "CANCELLED" else "failed"
-            self._set_step(step["id"], state=state, finished_at=_utcnow(), error_code=exc.code, error_message=exc.message)
-            log("task.card_failed", level="warning", task_id=task_id, document_id=document_id, error_code=exc.code)
+            diagnostics = (
+                _failure_detail(
+                    exc,
+                    stage="card",
+                    attempts=attempt,
+                    group_key=self._failed_group_key(step["id"], "paper_card"),
+                )
+                if state == "failed"
+                else {}
+            )
+            self._set_step(
+                step["id"],
+                state=state,
+                finished_at=_utcnow(),
+                error_code=exc.code,
+                error_message=exc.message,
+                failure_detail=diagnostics,
+            )
+            log(
+                "task.card_failed",
+                level="warning",
+                task_id=task_id,
+                document_id=document_id,
+                error_code=exc.code,
+                detail=diagnostics,
+            )
 
     async def _run_matrix(
         self,
@@ -1125,7 +1326,7 @@ class TaskRunner:
                 state="succeeded",
                 finished_at=_utcnow(),
                 validity_key=expected_key,
-                detail_json={"reused": True, "reason": "matrix covers current cards"},
+                detail_updates={"reused": True, "reason": "matrix covers current cards"},
             )
             self._bump(task_id)
             return
@@ -1134,12 +1335,13 @@ class TaskRunner:
         if self._deadline_passed(deadline_at):
             self._set_step(step["id"], state="failed", error_code="DEADLINE_EXCEEDED", error_message="超出本轮时间预算。")
             return
+        attempt = int(step.get("attempt") or 0) + 1
         if not self._set_step(
             step["id"],
             state="running",
             started_at=_utcnow(),
             finished_at=None,
-            attempt=int(step.get("attempt") or 0) + 1,
+            attempt=attempt,
             error_code=None,
             error_message=None,
         ):
@@ -1163,15 +1365,25 @@ class TaskRunner:
             with self.db.session() as session:
                 matrix = session.get(Matrix, result["matrix_id"])
                 validity = matrix.validity_key if matrix else ""
+            if result["status"] != "complete":
+                # Grouped generation only returns after full document×dimension
+                # coverage; an incomplete product is a contract failure with
+                # the concrete reason, never a generic incomplete-matrix failure code.
+                raise CoScienceError(
+                    "MODEL_SCHEMA_VIOLATION",
+                    message="矩阵未覆盖全部论文与维度，未发布当前矩阵。",
+                    detail={"reason": "matrix_coverage", "status": result["status"]},
+                    scope={"stage": "matrix"},
+                )
             if not self._set_step(
                 step["id"],
-                state="succeeded" if result["status"] == "complete" else "failed",
+                state="succeeded",
                 finished_at=_utcnow(),
                 validity_key=validity,
                 artifact_id=result["matrix_id"],
-                error_code=None if result["status"] == "complete" else "MATRIX_INCOMPLETE",
-                error_message=None if result["status"] == "complete" else "矩阵未覆盖全部论文与维度，不计为完整结果。",
-                detail_json={
+                error_code=None,
+                error_message=None,
+                detail_updates={
                     "status": result["status"],
                     "difference_groups": result["difference_groups"],
                     "genuine_difference_groups": result.get("genuine_difference_groups", result["difference_groups"]),
@@ -1186,7 +1398,31 @@ class TaskRunner:
             self._bump(task_id)
         except CoScienceError as exc:
             state = "cancelled" if exc.code == "CANCELLED" else "failed"
-            self._set_step(step["id"], state=state, finished_at=_utcnow(), error_code=exc.code, error_message=exc.message)
+            diagnostics = (
+                _failure_detail(
+                    exc,
+                    stage="matrix",
+                    attempts=attempt,
+                    group_key=self._failed_group_key(step["id"], "matrix"),
+                )
+                if state == "failed"
+                else {}
+            )
+            self._set_step(
+                step["id"],
+                state=state,
+                finished_at=_utcnow(),
+                error_code=exc.code,
+                error_message=exc.message,
+                failure_detail=diagnostics,
+            )
+            log(
+                "task.matrix_failed",
+                level="warning",
+                task_id=task_id,
+                error_code=exc.code,
+                detail=diagnostics,
+            )
 
     async def _run_verify(self, task_id: str, project_id: str, document_ids: list[str], template_id: str | None = None) -> None:
         step = self._step(task_id, "verify")
@@ -1265,56 +1501,76 @@ class TaskRunner:
         if self._deadline_passed(deadline_at):
             self._set_step(step["id"], state="failed", error_code="DEADLINE_EXCEEDED", error_message="超出本轮时间预算，未执行校验。", finished_at=_utcnow())
             return
+        attempt = int(step.get("attempt") or 0) + 1
         if not self._set_step(
             step["id"],
             state="running",
             started_at=_utcnow(),
             finished_at=None,
-            attempt=int(step.get("attempt") or 0) + 1,
+            attempt=attempt,
             error_code=None,
             error_message=None,
         ):
             return
 
-        with self.db.session() as session:
-            task = session.get(Task, task_id)
-            if task is None or task.state in TERMINAL_TASK_STATES:
-                return
-            detail = build_verification(
-                session,
-                project_id=project_id,
-                document_ids=document_ids,
-                template_id=template_id,
-                required_genuine=required_genuine,
-            )
-            if not self._task_active(task_id):
-                return
-            # Exactly one current verification per task: demote earlier
-            # artifacts with this task key before inserting the new one.
-            session.execute(
-                update(Artifact)
-                .where(
-                    Artifact.project_id == project_id,
-                    Artifact.kind == "verify",
-                    Artifact.key == task_id,
-                    Artifact.is_current.is_(True),
+        try:
+            with self.db.session() as session:
+                task = session.get(Task, task_id)
+                if task is None or task.state in TERMINAL_TASK_STATES:
+                    return
+                detail = build_verification(
+                    session,
+                    project_id=project_id,
+                    document_ids=document_ids,
+                    template_id=template_id,
+                    required_genuine=required_genuine,
                 )
-                .values(is_current=False)
-                .execution_options(synchronize_session=False)
+                if not self._task_active(task_id):
+                    return
+                # Exactly one current verification per task: demote earlier
+                # artifacts with this task key before inserting the new one.
+                session.execute(
+                    update(Artifact)
+                    .where(
+                        Artifact.project_id == project_id,
+                        Artifact.kind == "verify",
+                        Artifact.key == task_id,
+                        Artifact.is_current.is_(True),
+                    )
+                    .values(is_current=False)
+                    .execution_options(synchronize_session=False)
+                )
+                artifact = Artifact(
+                    id=new_id("art"),
+                    project_id=project_id,
+                    kind="verify",
+                    key=task_id,
+                    content_hash=hashlib.sha256(json.dumps(detail, ensure_ascii=False, sort_keys=True).encode()).hexdigest(),
+                    validated_at=_utcnow(),
+                    is_current=True,
+                    metadata_json=detail,
+                )
+                session.add(artifact)
+                session.flush()
+                artifact_id = artifact.id
+        except CoScienceError as exc:
+            diagnostics = _failure_detail(exc, stage="verify", attempts=attempt)
+            self._set_step(
+                step["id"],
+                state="failed",
+                finished_at=_utcnow(),
+                error_code=exc.code,
+                error_message=exc.message,
+                failure_detail=diagnostics,
             )
-            artifact = Artifact(
-                id=new_id("art"),
-                project_id=project_id,
-                kind="verify",
-                key=task_id,
-                content_hash=hashlib.sha256(json.dumps(detail, ensure_ascii=False, sort_keys=True).encode()).hexdigest(),
-                validated_at=_utcnow(),
-                is_current=True,
-                metadata_json=detail,
+            log(
+                "task.verify_failed",
+                level="warning",
+                task_id=task_id,
+                error_code=exc.code,
+                detail=diagnostics,
             )
-            session.add(artifact)
-            session.flush()
-            artifact_id = artifact.id
+            return
 
         if detail["verified"]:
             if self._set_step(step["id"], state="succeeded", finished_at=_utcnow(), artifact_id=artifact_id, detail_json=detail):
@@ -1326,6 +1582,7 @@ class TaskRunner:
                 if code == "DIFFERENCE_ACCEPTANCE_UNMET"
                 else "摘要结构、矩阵覆盖或引用完整性未通过校验；结果不视为完整成功。"
             )
+            diagnostics = _verification_failure_detail(detail, attempts=attempt)
             self._set_step(
                 step["id"],
                 state="failed",
@@ -1333,7 +1590,14 @@ class TaskRunner:
                 artifact_id=artifact_id,
                 error_code=code,
                 error_message=message,
-                detail_json=detail,
+                failure_detail=diagnostics,
+            )
+            log(
+                "task.verify_failed",
+                level="warning",
+                task_id=task_id,
+                error_code=code,
+                detail=diagnostics,
             )
 
     def _step(self, task_id: str, stage: str) -> dict[str, Any] | None:

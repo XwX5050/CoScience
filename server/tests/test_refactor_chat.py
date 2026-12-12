@@ -17,11 +17,11 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.ai.client import FakeAiRuntimeClient, fake_structured_result
 from app.config import Settings
 from app.db import Database
 from app.errors import CoScienceError
 from app.ids import new_id
-from app.llm.adapters import AdapterResponse
 from app.llm.gateway import ModelGateway
 from app.models import (
     Block,
@@ -130,21 +130,27 @@ def _add_conversation(session: Session, project_id: str | None, conversation_id:
 
 
 class _StubGateway:
-    """Duck-typed gateway: records calls and returns canned stage payloads."""
+    """Duck-typed gateway: records contract calls and returns canned payloads."""
 
     def __init__(self, responses: dict[str, dict[str, Any]]) -> None:
         self.responses = responses
         self.calls: list[dict[str, Any]] = []
 
-    async def complete_json(self, **kwargs: Any) -> dict[str, Any]:
-        self.calls.append(kwargs)
-        stage = kwargs["stage"]
+    def _canned(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        stage = contract if isinstance(contract, str) else contract.stage
+        self.calls.append({"stage": stage, "payload": payload, **kwargs})
         if stage not in self.responses:
             raise AssertionError(f"unexpected model stage: {stage}")
         return {
             **self.responses[stage],
             "_meta": {"model_call_id": f"mc_{stage}", "provider_mode": "mock"},
         }
+
+    async def complete_structured(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        return self._canned(contract, payload, **kwargs)
+
+    async def run_agent(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        return self._canned(contract, payload, **kwargs)
 
     def call_for(self, stage: str) -> dict[str, Any]:
         return next(call for call in self.calls if call["stage"] == stage)
@@ -410,9 +416,13 @@ def test_create_turn_returns_resolved_project_id_for_events_url(db: Database) ->
 class _RecordingRewriteGateway:
     def __init__(self, *, error: CoScienceError | None = None) -> None:
         self.error = error
+        self.contract: Any = None
+        self.payload: dict[str, Any] = {}
         self.kwargs: dict[str, Any] = {}
 
-    async def complete_json(self, **kwargs: Any) -> dict[str, Any]:
+    async def complete_structured(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        self.contract = contract
+        self.payload = payload
         self.kwargs = kwargs
         if self.error is not None:
             raise self.error
@@ -436,6 +446,7 @@ async def test_rewrite_question_forwards_turn_run_context() -> None:
     )
 
     assert result.source == "model+local", result
+    assert gateway.contract == "query_rewrite"
     assert gateway.kwargs["cancel_event"] is cancel_event
     assert gateway.kwargs["deadline_at"] == deadline_at
     assert gateway.kwargs["run_id"] == "run_turn_1"
@@ -456,19 +467,27 @@ async def test_rewrite_question_propagates_cancelled_instead_of_local_fallback()
     assert caught.value.code == "CANCELLED"
 
 
-async def test_rewrite_model_call_is_attributed_to_the_turn(db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_rewrite_model_call_is_attributed_to_the_turn(db: Database) -> None:
     settings = Settings(
         mode="mock",
         data_dir=db.settings.data_dir,
         log_dir=db.settings.log_dir,
-        llm_base_url="http://127.0.0.1:9/mock/v1",
+        llm_model="coscience-mock-1",
     )
-    gateway = ModelGateway(settings, db, "token")
 
-    async def fake_request(*args: Any, **kwargs: Any) -> AdapterResponse:
-        return AdapterResponse(content='{"keywords": ["feedback"]}', model_id="mock-model")
+    class _RewriteFake(FakeAiRuntimeClient):
+        async def generate(self, request: Any, **kwargs: Any) -> Any:
+            self.queue(
+                request.request_id,
+                result=fake_structured_result(
+                    {"keywords": ["feedback", "学习"]},
+                    tool_name="submit_keywords",
+                    model=settings.llm_model,
+                ),
+            )
+            return await super().generate(request, **kwargs)
 
-    monkeypatch.setattr(gateway, "_request", fake_request)
+    gateway = ModelGateway(settings, db, "token", ai_client=_RewriteFake(mode="mock"))
 
     result = await rewrite_service.rewrite_question(
         gateway,
@@ -491,11 +510,13 @@ class _CancelledRewriteGateway:
     def __init__(self) -> None:
         self.stages: list[str] = []
 
-    async def complete_json(self, **kwargs: Any) -> dict[str, Any]:
-        self.stages.append(kwargs["stage"])
-        if kwargs["stage"] == "query_rewrite":
-            raise CoScienceError("CANCELLED")
-        return {"statements": [], "_meta": {"provider_mode": "mock", "model_call_id": "mc_chat"}}
+    async def complete_structured(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        self.stages.append(str(contract))
+        raise CoScienceError("CANCELLED")
+
+    async def run_agent(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        self.stages.append(str(contract))
+        raise AssertionError("a cancelled rewrite must not call the answer model")
 
 
 async def test_cancelled_rewrite_cancels_the_turn_without_calling_the_answer_model(db: Database) -> None:

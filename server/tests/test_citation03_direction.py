@@ -404,10 +404,12 @@ class _StubGateway:
         self.response = response
         self.calls: list[dict[str, Any]] = []
 
-    async def complete_json(self, **kwargs: Any) -> dict[str, Any]:
-        self.calls.append(kwargs)
-        if kwargs["stage"] == "query_rewrite":
-            return {"keywords": [], "_meta": {"model_call_id": "mc_rewrite", "provider_mode": "mock"}}
+    async def complete_structured(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        self.calls.append({"stage": contract, "payload": payload, **kwargs})
+        return {"keywords": [], "_meta": {"model_call_id": "mc_rewrite", "provider_mode": "mock"}}
+
+    async def run_agent(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        self.calls.append({"stage": contract, "payload": payload, **kwargs})
         return {**self.response, "_meta": {"model_call_id": "mc_chat", "provider_mode": "mock"}}
 
 

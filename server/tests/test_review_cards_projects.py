@@ -41,6 +41,7 @@ from app.services import templates as templates_service
 from app.services.keywords import keywords_for
 from app.services.paper_cards import SUMMARY_SLOTS, generate_paper_card
 from app.services.templates import content_hash, create_template, patch_template, resolve_template, template_fields
+from tests.test_ai_card_matrix_integration import card_group_arguments
 
 QUOTE = "alpha beta gamma delta epsilon"
 
@@ -132,9 +133,10 @@ class _SummaryGateway:
     def __init__(self, sentences: list[dict[str, Any]]) -> None:
         self.sentences = sentences
 
-    async def complete_json(self, *, stage, payload, alias_map, project_id, **kwargs):
-        assert stage == "paper_card"
-        return {
+    async def complete_structured(self, contract, payload, **kwargs):
+        assert contract.stage == "paper_card"
+        aliases = [item["alias"] for item in payload.get("evidence", []) if item.get("alias")]
+        raw = {
             "_meta": {
                 "model_id": "review-fake",
                 "prompt_hash": "review-hash",
@@ -143,8 +145,32 @@ class _SummaryGateway:
             },
             "document_id": payload.get("document_id"),
             "summary_sentences": [dict(sentence) for sentence in self.sentences],
-            "template_fields": [],
+            "template_fields": [
+                {
+                    "key": entry["key"],
+                    "text": f"{entry['key']} 的提取。",
+                    "evidence_ids": aliases[:1],
+                    "statement_type": "direct" if aliases else "not_reported",
+                    "verification_note": "",
+                }
+                for entry in (payload.get("template") or {}).get("fields", [])
+            ],
+            **{
+                field: []
+                for field in (
+                    "background_and_problem",
+                    "core_contribution",
+                    "theoretical_framework",
+                    "methods",
+                    "sample_and_data",
+                    "main_results",
+                    "conclusions",
+                    "limitations",
+                    "applicability",
+                )
+            },
         }
+        return card_group_arguments(raw, payload["group"], payload)
 
 
 # ---------------------------------------------------------------------------

@@ -139,6 +139,10 @@ class Block(Base):
     block_no: Mapped[int] = mapped_column(Integer, default=0)
     reading_order: Mapped[int] = mapped_column(Integer, default=0)
     kind: Mapped[str] = mapped_column(String(20), default="text")
+    # Structural type from the tiered parser (design §4.4). Nullable on
+    # purpose: legacy pdfplumber, adapter-3 and archive-restore rows keep NULL
+    # and the reader falls back to the old kind/indexed behaviour.
+    block_type: Mapped[str | None] = mapped_column(String(24), nullable=True)
     bbox_json: Mapped[list[float]] = mapped_column(JSON, default=list)
     char_start: Mapped[int] = mapped_column(Integer, default=0)
     char_end: Mapped[int] = mapped_column(Integer, default=0)

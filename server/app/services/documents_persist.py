@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
+import math
 import pathlib
+import re
 import threading
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from sqlalchemy import event, select, text
@@ -16,7 +20,9 @@ from ..config import Settings
 from ..errors import CoScienceError
 from ..ids import new_id
 from ..models import Artifact, Block, Document, Evidence, Page, PaperCard, ParseRun, Revision
+from ..parsing.block_semantics import BLOCK_TYPES
 from ..parsing.pdf import PARSER_MAJOR, PARSER_NAME, PARSER_VERSION, normalize_quote, quote_hash
+from ..parsing.pdf_router import DOCUMENT_ROUTE_VALUES, REASON_CODES, ROUTE_VALUES
 from ..parsing.pool import parse_sync
 from .evidence import build_evidence_id
 
@@ -45,6 +51,259 @@ _PARSE_LOCK_DEPTH_KEY = "documents_persist.parse_lock_depth"
 
 _MANUAL_STATES = {"invalid", "superseded"}
 _FAILED_QUALITY_BY_CODE = {"PDF_CORRUPTED": "corrupted", "PDF_ENCRYPTED": "encrypted"}
+
+# Routing diagnostics are audit metadata, never page content. The adapter
+# already emits only route/reason values, but persistence re-applies the
+# whitelist so a malformed or future payload cannot smuggle text, bbox,
+# titles, authors, paths or secrets into ``Artifact.metadata_json``.
+_ROUTING_MAX_PAGES = 200
+_ROUTING_MAX_CHUNKS = 32
+_ROUTING_MAX_REASONS = 8
+_ROUTING_MAX_BYTES = 64 * 1024
+_ROUTING_MAX_CHUNK_PAGES = 10_000
+_ROUTING_TIERS = frozenset({"flash", "basic", "standard", "ocr"})
+_ROUTING_PARSE_MODES = frozenset({"txt", "auto", "ocr"})
+_ROUTING_ARBITRATIONS = frozenset({"kept_higher", "kept_lower", "escalation_failed"})
+_ROUTING_CHUNK_ID = re.compile(r"c\d{1,6}")
+_ROUTING_DOCUMENT_WARNINGS = frozenset({"probe_failed", "visual_unverified"})
+_ROUTING_WARNING_CODES = frozenset(REASON_CODES) | _ROUTING_DOCUMENT_WARNINGS
+
+
+def _routing_int(value: Any, *, maximum: int = 10_000_000) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < 0 or value > maximum:
+        return None
+    return value
+
+
+def _routing_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number < 0.0 or number > 1.0:
+        return None
+    return round(number, 4)
+
+
+def _routing_token(value: Any, limit: int) -> str | None:
+    """A short identifier/version string, or None when it is not one.
+
+    Restricting the alphabet is what keeps free-form text (and therefore PII)
+    out of the diagnostic blob even when the routing mapping is untrusted.
+    """
+    if not isinstance(value, str):
+        return None
+    token = value.strip()
+    if not token or len(token) > limit:
+        return None
+    if not all(ch.isalnum() or ch in "._-" for ch in token):
+        return None
+    return token
+
+
+def _routing_version(value: Any) -> str | None:
+    """A version token always contains a digit and stays lowercase.
+
+    ``tiered-1``, ``probe-1``, ``4.2.3`` and ``4.2.3-adapter-4`` qualify;
+    free-form names and mixed-case text do not.
+    """
+    token = _routing_token(value, 40)
+    if token is None or token != token.lower() or not any(ch.isdigit() for ch in token):
+        return None
+    return token
+
+
+def _routing_chunk_id(value: Any) -> str | None:
+    token = _routing_token(value, 24)
+    if token is None or _ROUTING_CHUNK_ID.fullmatch(token) is None:
+        return None
+    return token
+
+
+def _routing_page_entries(raw: Any) -> tuple[list[dict[str, Any]], bool]:
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return [], False
+    entries: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        page_index = _routing_int(item.get("page_index"))
+        route = item.get("route")
+        if page_index is None or not isinstance(route, str) or route not in ROUTE_VALUES:
+            continue
+        reasons: list[str] = []
+        raw_reasons = item.get("reasons")
+        if isinstance(raw_reasons, Sequence) and not isinstance(raw_reasons, (str, bytes)):
+            for reason in raw_reasons:
+                if isinstance(reason, str) and reason in REASON_CODES and reason not in reasons:
+                    reasons.append(reason)
+        entry: dict[str, Any] = {
+            "page_index": page_index,
+            "route": route,
+            "reasons": reasons[:_ROUTING_MAX_REASONS],
+        }
+        chunk_id = _routing_chunk_id(item.get("chunk_id"))
+        if chunk_id is not None:
+            entry["chunk_id"] = chunk_id
+        recall = _routing_float(item.get("recall"))
+        if recall is not None:
+            entry["recall"] = recall
+        for key in ("tables", "equations"):
+            number = _routing_int(item.get(key))
+            if number is not None:
+                entry[key] = number
+        escalated_to = item.get("escalated_to")
+        if isinstance(escalated_to, str) and escalated_to in ROUTE_VALUES:
+            entry["escalated_to"] = escalated_to
+        arbitration = item.get("arbitration")
+        if isinstance(arbitration, str) and arbitration in _ROUTING_ARBITRATIONS:
+            entry["arbitration"] = arbitration
+        entries.append(entry)
+    truncated = len(entries) > _ROUTING_MAX_PAGES
+    return entries[:_ROUTING_MAX_PAGES], truncated
+
+
+def _routing_chunks(raw: Any) -> tuple[list[dict[str, Any]], bool]:
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return [], False
+    chunks: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        entry: dict[str, Any] = {}
+        chunk_id = _routing_chunk_id(item.get("id"))
+        if chunk_id is not None:
+            entry["id"] = chunk_id
+        pages = item.get("pages")
+        if isinstance(pages, Sequence) and not isinstance(pages, (str, bytes)):
+            clean_pages = sorted(
+                {
+                    page_index
+                    for page_index in (_routing_int(page) for page in pages)
+                    if page_index is not None
+                }
+            )[:_ROUTING_MAX_CHUNK_PAGES]
+            if clean_pages:
+                entry["pages"] = clean_pages
+        tier = item.get("tier")
+        if isinstance(tier, str) and tier in _ROUTING_TIERS:
+            entry["tier"] = tier
+        parse_mode = item.get("parse_mode")
+        if isinstance(parse_mode, str) and parse_mode in _ROUTING_PARSE_MODES:
+            entry["parse_mode"] = parse_mode
+        duration_ms = _routing_int(item.get("duration_ms"))
+        if duration_ms is not None:
+            entry["duration_ms"] = duration_ms
+        if entry.get("id") is not None:
+            chunks.append(entry)
+    truncated = len(chunks) > _ROUTING_MAX_CHUNKS
+    return chunks[:_ROUTING_MAX_CHUNKS], truncated
+
+
+def _sanitize_routing(routing: Any, page_count: int) -> dict[str, Any] | None:
+    """Whitelist and bound the routing diagnostic stored on the parse artifact."""
+    if not isinstance(routing, Mapping):
+        return None
+    clean: dict[str, Any] = {}
+    for key in ("version", "probe_version", "mineru_version", "adapter_version"):
+        token = _routing_version(routing.get(key))
+        if token is not None:
+            clean[key] = token
+    document_route = routing.get("document_route")
+    if isinstance(document_route, str) and document_route in DOCUMENT_ROUTE_VALUES:
+        clean["document_route"] = document_route
+
+    raw_counts = routing.get("counts")
+    if isinstance(raw_counts, Mapping):
+        counts = {
+            route: number
+            for route in ROUTE_VALUES
+            if (number := _routing_int(raw_counts.get(route))) is not None
+        }
+        if counts:
+            clean["counts"] = counts
+
+    raw_routes = routing.get("page_routes")
+    if isinstance(raw_routes, Sequence) and not isinstance(raw_routes, (str, bytes)):
+        routes = [
+            route if isinstance(route, str) and route in ROUTE_VALUES else "unavailable"
+            for route in raw_routes
+        ]
+        if page_count > 0:
+            routes = routes[:page_count]
+        if routes:
+            clean["page_routes"] = routes
+
+    chunks, chunks_truncated = _routing_chunks(routing.get("chunks"))
+    if chunks:
+        clean["chunks"] = chunks
+    pages, pages_truncated = _routing_page_entries(routing.get("pages"))
+    if pages:
+        clean["pages"] = pages
+
+    raw_warnings = routing.get("warnings")
+    if isinstance(raw_warnings, Mapping):
+        warnings = {
+            str(key): number
+            for key, value in raw_warnings.items()
+            if isinstance(key, str) and key in _ROUTING_WARNING_CODES and (number := _routing_int(value)) is not None
+        }
+        if warnings:
+            clean["warnings"] = warnings
+    if not clean:
+        return None
+    clean["truncated"] = bool(routing.get("truncated")) or chunks_truncated or pages_truncated
+    return clean
+
+
+def _routing_size(routing: Mapping[str, Any]) -> int:
+    return len(json.dumps(routing, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _bounded_routing(routing: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep the diagnostic under 64 KiB, dropping detail before identity.
+
+    Counts and warnings survive; per-page entries, chunks and (only in the
+    pathological case) the per-page route array are dropped and ``truncated``
+    records that the diagnostic is incomplete.
+    """
+    bounded = dict(routing)
+    if _routing_size(bounded) <= _ROUTING_MAX_BYTES:
+        return bounded
+    bounded["truncated"] = True
+    for key in ("pages", "chunks", "page_routes"):
+        bounded.pop(key, None)
+        if _routing_size(bounded) <= _ROUTING_MAX_BYTES:
+            return bounded
+    return bounded
+
+
+def _parse_artifact_metadata(
+    parsed: Mapping[str, Any],
+    *,
+    page_count: int,
+    block_count: int,
+    evidence_count: int,
+    new_evidence_count: int,
+    superseded_count: int,
+    run_id: str | None,
+    parse_run_id: str,
+) -> dict[str, Any]:
+    metadata: dict[str, Any] = {
+        "pages": page_count,
+        "blocks": block_count,
+        "evidence": evidence_count,
+        "new_evidence": new_evidence_count,
+        "superseded": superseded_count,
+        "run_id": run_id,
+        "parse_run_id": parse_run_id,
+    }
+    declared_pages = _routing_int(parsed.get("page_count"))
+    routing = _sanitize_routing(parsed.get("routing"), declared_pages or page_count)
+    if routing is not None:
+        metadata["routing"] = _bounded_routing(routing)
+    return metadata
 
 
 def _release_parse_lock(session: Session) -> None:
@@ -266,6 +525,11 @@ def _persist_parse_locked(
             block_text = block_data.get("text", "")
             block_char_start = int(block_data.get("char_start", 0))
             block_char_end = int(block_data.get("char_end", len(block_text)))
+            block_type = block_data.get("block_type")
+            if not isinstance(block_type, str) or block_type not in BLOCK_TYPES:
+                # Legacy and restore payloads carry no structural type; the
+                # nullable column keeps them on the old reader path.
+                block_type = None
             block_id = new_id("blk")
             block_rows.append(
                 {
@@ -276,6 +540,7 @@ def _persist_parse_locked(
                     "block_no": block_data["block_no"],
                     "reading_order": block_data["reading_order"],
                     "kind": block_data.get("kind", "text"),
+                    "block_type": block_type,
                     "bbox_json": block_data.get("bbox", []),
                     "char_start": block_char_start,
                     "char_end": block_char_end,
@@ -500,6 +765,13 @@ def _persist_parse_locked(
     document.status = "analyzed" if keep_current_cards else parse_status
 
     artifact_id = new_id("art")
+    # The previous parse artifacts stay readable for history; only the current
+    # pointer moves so "current parse" queries stay deterministic.
+    session.execute(
+        Artifact.__table__.update()
+        .where(Artifact.kind == "parse", Artifact.key == document_id, Artifact.is_current.is_(True))
+        .values(is_current=False)
+    )
     session.execute(
         sa_insert(Artifact.__table__).values(
             id=artifact_id,
@@ -510,15 +782,16 @@ def _persist_parse_locked(
             validity_key=hashlib.sha256(f"{document.file_sha256}:{parser_version}".encode()).hexdigest(),
             validated_at=now,
             is_current=True,
-            metadata_json={
-                "pages": len(page_rows),
-                "blocks": len(block_rows),
-                "evidence": len(fts_rows),
-                "new_evidence": len(evidence_rows),
-                "superseded": len(stale_ids),
-                "run_id": run_id,
-                "parse_run_id": parse_run_id,
-            },
+            metadata_json=_parse_artifact_metadata(
+                parsed,
+                page_count=len(page_rows),
+                block_count=len(block_rows),
+                evidence_count=len(fts_rows),
+                new_evidence_count=len(evidence_rows),
+                superseded_count=len(stale_ids),
+                run_id=run_id,
+                parse_run_id=parse_run_id,
+            ),
             created_at=now,
         )
     )

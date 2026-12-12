@@ -128,7 +128,12 @@ def paper_card(payload: dict[str, Any], fault: str | None = None) -> dict[str, A
     title = payload.get("title") or payload.get("paper_no") or "该论文"
 
     def item(index: int, prefix: str = "") -> dict[str, Any]:
-        return {"text": f"{prefix}{_snippet(evidence, index, 90)}", "evidence_ids": _alias(evidence, index)}
+        return {
+            "text": f"{prefix}{_snippet(evidence, index, 90)}",
+            "evidence_ids": _alias(evidence, index),
+            "statement_type": "direct",
+            "verification_note": "",
+        }
 
     card = {
         "schema_version": "1.0",
@@ -160,11 +165,41 @@ def paper_card(payload: dict[str, Any], fault: str | None = None) -> dict[str, A
         "limitations": [item(4, "局限：")],
         "applicability": [item(4, "适用边界：")],
         "summary_sentences": [
-            {"slot": "problem", "text": f"{title} 关注：{_snippet(evidence, 0, 55)}", "evidence_ids": _alias(evidence, 0)},
-            {"slot": "method", "text": f"方法上，{_snippet(evidence, 1, 55)}", "evidence_ids": _alias(evidence, 1)},
-            {"slot": "data", "text": f"数据方面，{_snippet(evidence, 2, 55)}", "evidence_ids": _alias(evidence, 2)},
-            {"slot": "result", "text": f"结果方面，{_snippet(evidence, 3, 55)}", "evidence_ids": _alias(evidence, 3)},
-            {"slot": "conclusion_limit", "text": f"结论与局限：{_snippet(evidence, 4, 50)}", "evidence_ids": _alias(evidence, 4)},
+            {
+                "slot": "problem",
+                "text": f"{title} 关注：{_snippet(evidence, 0, 55)}",
+                "evidence_ids": _alias(evidence, 0),
+                "statement_type": "direct",
+                "verification_note": "",
+            },
+            {
+                "slot": "method",
+                "text": f"方法上，{_snippet(evidence, 1, 55)}",
+                "evidence_ids": _alias(evidence, 1),
+                "statement_type": "direct",
+                "verification_note": "",
+            },
+            {
+                "slot": "data",
+                "text": f"数据方面，{_snippet(evidence, 2, 55)}",
+                "evidence_ids": _alias(evidence, 2),
+                "statement_type": "direct",
+                "verification_note": "",
+            },
+            {
+                "slot": "result",
+                "text": f"结果方面，{_snippet(evidence, 3, 55)}",
+                "evidence_ids": _alias(evidence, 3),
+                "statement_type": "direct",
+                "verification_note": "",
+            },
+            {
+                "slot": "conclusion_limit",
+                "text": f"结论与局限：{_snippet(evidence, 4, 50)}",
+                "evidence_ids": _alias(evidence, 4),
+                "statement_type": "direct",
+                "verification_note": "",
+            },
         ],
     }
     if fault == "rewrite_numbers":
@@ -179,6 +214,7 @@ def paper_card(payload: dict[str, Any], fault: str | None = None) -> dict[str, A
             "text": "未报告研究局限。",
             "evidence_ids": [],
             "statement_type": "not_reported",
+            "verification_note": "",
         }
     # Template fields cover every field this request asked for (the default
     # template's eight fields included), each citing only its own source
@@ -195,6 +231,7 @@ def paper_card(payload: dict[str, Any], fault: str | None = None) -> dict[str, A
                     "text": _field_text(field, evidence, alias),
                     "evidence_ids": [alias],
                     "statement_type": "direct",
+                    "verification_note": "",
                 }
             )
         else:
@@ -204,9 +241,23 @@ def paper_card(payload: dict[str, Any], fault: str | None = None) -> dict[str, A
                     "text": "该来源在本文中没有可用证据。",
                     "evidence_ids": [],
                     "statement_type": "not_reported",
+                    "verification_note": "",
                 }
             )
-    return _with_fault(card, fault)
+    card = _with_fault(card, fault)
+    group = payload.get("group") if isinstance(payload.get("group"), dict) else {}
+    group_kind = str(group.get("kind") or payload.get("group_kind") or "")
+    if group_kind == "fields":
+        # A fields group asks only for the standard fields listed in group.keys;
+        # the whole-card mock would otherwise leave the strict fields object empty.
+        keys = group.get("keys") or payload.get("group_keys") or ()
+        document_ids = group.get("document_ids") or payload.get("document_ids") or ()
+        return {
+            "schema_version": card.get("schema_version"),
+            "document_id": card.get("document_id") or next(iter(document_ids), None),
+            "fields": {str(key): card.get(str(key), []) for key in keys},
+        }
+    return card
 
 
 def matrix(payload: dict[str, Any], fault: str | None = None) -> dict[str, Any]:
@@ -298,7 +349,7 @@ def matrix(payload: dict[str, Any], fault: str | None = None) -> dict[str, Any]:
                 {
                     "dimension_key": dimension,
                     "relation": "genuine_difference",
-                    "comparability": "partially_comparable",
+                    "comparability": "limited",
                     "rationale": f"两篇论文对「{DIMENSION_LABELS.get(dimension, dimension)}」的定义与测量方式不同，属于真实观点差异而非直接冲突。",
                     "sides": [
                         {
@@ -317,7 +368,13 @@ def matrix(payload: dict[str, Any], fault: str | None = None) -> dict[str, Any]:
                 }
             )
 
-    result = {"schema_version": "1.0", "dimensions": dimensions, "cells": cells, "difference_groups": groups}
+    result = {
+        "schema_version": "1.0",
+        "dimensions": dimensions,
+        "cells": cells,
+        "groups": groups,
+        "difference_groups": groups,
+    }
     if fault == "one_sided_difference" and groups:
         groups[0]["sides"] = groups[0]["sides"][:1]
     if fault == "only_consistent":

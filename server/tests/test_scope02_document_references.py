@@ -166,15 +166,21 @@ class _StubGateway:
         self.responses = responses
         self.calls: list[dict[str, Any]] = []
 
-    async def complete_json(self, **kwargs: Any) -> dict[str, Any]:
-        self.calls.append(kwargs)
-        stage = kwargs["stage"]
+    def _canned(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        stage = contract if isinstance(contract, str) else contract.stage
+        self.calls.append({"stage": stage, "payload": payload, **kwargs})
         if stage not in self.responses:
             raise AssertionError(f"unexpected model stage: {stage}")
         return {
             **self.responses[stage],
             "_meta": {"model_call_id": f"mc_{stage}", "provider_mode": "mock"},
         }
+
+    async def complete_structured(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        return self._canned(contract, payload, **kwargs)
+
+    async def run_agent(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        return self._canned(contract, payload, **kwargs)
 
     def call_for(self, stage: str) -> dict[str, Any]:
         return next(call for call in self.calls if call["stage"] == stage)

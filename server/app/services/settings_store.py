@@ -17,7 +17,10 @@ from ..errors import CoScienceError
 from ..models import Setting
 
 KEY = "llm_runtime"
+META_KEY = "ai_runtime_meta"
 ALLOWED_MODES = {"live", "mock", "replay"}
+ALLOWED_PROTOCOLS = {"openai-chat", "openai-responses", "anthropic"}
+ALLOWED_EFFORTS = {"", "low", "high", "max"}
 
 
 def _reject(message: str) -> None:
@@ -80,29 +83,65 @@ def _sanitized_stored(value: Any) -> dict[str, Any]:
     return cleaned
 
 
+def _sanitized_meta(value: Any) -> dict[str, Any]:
+    """The persisted provider metadata: public identifiers only."""
+    if not isinstance(value, dict):
+        return {}
+    cleaned: dict[str, Any] = {}
+    provider_id = value.get("provider_id")
+    if isinstance(provider_id, str) and provider_id.strip() and len(provider_id) <= 120:
+        cleaned["provider_id"] = provider_id.strip()
+    protocol = value.get("protocol")
+    if isinstance(protocol, str) and protocol in ALLOWED_PROTOCOLS:
+        cleaned["protocol"] = protocol
+    effort = value.get("reasoning_effort")
+    if isinstance(effort, str) and effort in ALLOWED_EFFORTS:
+        cleaned["reasoning_effort"] = effort
+    revision = value.get("config_revision")
+    if isinstance(revision, str) and len(revision) <= 64:
+        cleaned["config_revision"] = revision
+    return cleaned
+
+
 def load_runtime_settings(session: Session, settings: Settings) -> dict[str, Any]:
     row = session.get(Setting, KEY)
-    if row is None:
-        return {}
-    raw = row.value_json
-    data = _sanitized_stored(raw)
-    if not isinstance(raw, dict) or raw != data:
-        # Repair legacy junk once at startup; api_key and unknown keys are
-        # never carried into a later save or log line.
-        row.value_json = data
-    base_url = data.get("base_url")
-    model = data.get("model")
-    mode = data.get("mode")
-    if isinstance(base_url, str):
-        settings.llm_base_url = base_url
-    if isinstance(model, str):
-        settings.llm_model = model
-    if isinstance(mode, str) and mode in ALLOWED_MODES:
-        if not settings.allow_mock:
-            settings.mode = "live"
-        else:
-            # Browser tests may use mock; a live-only desktop never takes this path.
-            settings.mode = mode if mode != "live" or settings.live_configured else "mock"
+    if row is not None:
+        raw = row.value_json
+        data = _sanitized_stored(raw)
+        if not isinstance(raw, dict) or raw != data:
+            # Repair legacy junk once at startup; api_key and unknown keys are
+            # never carried into a later save or log line.
+            row.value_json = data
+        base_url = data.get("base_url")
+        model = data.get("model")
+        mode = data.get("mode")
+        if isinstance(base_url, str):
+            settings.llm_base_url = base_url
+        if isinstance(model, str):
+            settings.llm_model = model
+        if isinstance(mode, str) and mode in ALLOWED_MODES:
+            if not settings.allow_mock:
+                settings.mode = "live"
+            else:
+                # Browser tests may use mock; a live-only desktop never takes this path.
+                settings.mode = mode if mode != "live" or settings.live_configured else "mock"
+    meta_row = session.get(Setting, META_KEY)
+    if meta_row is not None:
+        raw_meta = meta_row.value_json
+        meta = _sanitized_meta(raw_meta)
+        if not isinstance(raw_meta, dict) or raw_meta != meta:
+            meta_row.value_json = meta
+        if "provider_id" in meta:
+            # One authoritative provider id: the runtime profile and the legacy
+            # provider field must never disagree after a reload.
+            settings.llm_provider = meta["provider_id"]
+            settings.ai_runtime_provider_profile_id = meta["provider_id"]
+        if "protocol" in meta:
+            settings.llm_protocol = meta["protocol"]
+        if "reasoning_effort" in meta:
+            settings.llm_reasoning_effort = meta["reasoning_effort"]
+        if "config_revision" in meta:
+            settings.ai_runtime_config_revision = meta["config_revision"]
     return {"base_url": settings.llm_base_url, "model": settings.llm_model, "mode": settings.mode}
 
 
@@ -143,9 +182,20 @@ def ensure_transition_supported(
         candidate_model = candidate.llm_model if isinstance(candidate.llm_model, str) else ""
         if not candidate_model.strip():
             raise CoScienceError("MODEL_AUTH_FAILED", message="未配置模型名称（llm_model），无法启用 live 模式。")
+        runtime_url = candidate.ai_runtime_base_url if isinstance(candidate.ai_runtime_base_url, str) else ""
+        if runtime_url.strip():
+            try:
+                normalize_base_url(runtime_url)
+            except CoScienceError as error:
+                raise CoScienceError("MODEL_AUTH_FAILED", message=f"本地 AI runtime 地址不可用：{error.message}") from error
+            if candidate.ai_runtime_is_mock:
+                raise CoScienceError("MODEL_AUTH_FAILED", message="live 模式不能指向本地 Mock runtime。")
         candidate_key = candidate.llm_api_key if isinstance(candidate.llm_api_key, str) else ""
-        if not candidate_key.strip():
-            raise CoScienceError("MODEL_AUTH_FAILED", message="未配置模型密钥，无法启用 live 模式。")
+        if not candidate.ai_runtime_configured and not candidate_key.strip():
+            raise CoScienceError(
+                "MODEL_AUTH_FAILED",
+                message="未配置本地 AI runtime（地址与请求令牌），无法启用 live 模式。",
+            )
         if candidate.is_mock_endpoint:
             raise CoScienceError("MODEL_AUTH_FAILED", message="live 模式不能指向本地 Mock 端点。")
         if not candidate.live_configured:
@@ -198,20 +248,25 @@ def save_provider_runtime(
     protocol: Any,
     base_url: Any,
     model: Any,
-    headers: Any,
     reasoning_effort: Any,
-    api_key: Any,
+    config_revision: Any,
 ) -> dict[str, Any]:
+    """Persist the non-secret half of a provider switch.
+
+    Provider keys and custom authorization headers belong to the local AI
+    runtime and are injected by the desktop shell; they never pass through this
+    function, SQLite or the WebView.
+    """
     if not isinstance(provider_id, str) or not provider_id.strip():
         _reject("provider_id 必须是非空字符串。")
-    if not isinstance(protocol, str) or protocol not in {"openai-chat", "openai-responses", "anthropic"}:
+    if not isinstance(protocol, str) or protocol not in ALLOWED_PROTOCOLS:
         _reject("API 协议不合法。")
-    if not isinstance(headers, dict) or any(not isinstance(key, str) or not isinstance(value, str) for key, value in headers.items()):
-        _reject("headers 必须是字符串值对象。")
-    if not isinstance(reasoning_effort, str) or reasoning_effort not in {"", "low", "high", "max"}:
+    if not isinstance(reasoning_effort, str) or reasoning_effort not in ALLOWED_EFFORTS:
         _reject("思考强度不合法。")
-    if not isinstance(api_key, str):
-        _reject("api_key 必须是字符串；不使用密钥时传空字符串。")
+    if config_revision is None:
+        config_revision = ""
+    if not isinstance(config_revision, str) or len(config_revision) > 64:
+        _reject("config_revision 必须是长度不超过 64 的字符串。")
 
     validated_mode = validate_mode(mode)
     validated_base_url = normalize_base_url(base_url)
@@ -220,12 +275,12 @@ def save_provider_runtime(
         update={
             "mode": validated_mode,
             "llm_provider": provider_id.strip(),
+            "ai_runtime_provider_profile_id": provider_id.strip(),
             "llm_protocol": protocol,
             "llm_base_url": validated_base_url,
             "llm_model": validated_model,
-            "llm_headers": dict(headers),
             "llm_reasoning_effort": reasoning_effort,
-            "llm_api_key": api_key.strip() if validated_mode == "live" else "",
+            "ai_runtime_config_revision": config_revision.strip(),
         }
     )
     ensure_transition_supported(candidate)
@@ -237,13 +292,24 @@ def save_provider_runtime(
     value = _sanitized_stored(row.value_json)
     value.update({"mode": validated_mode, "base_url": validated_base_url, "model": validated_model})
     row.value_json = value
+    meta = {
+        "provider_id": provider_id.strip(),
+        "protocol": protocol,
+        "reasoning_effort": reasoning_effort,
+        "config_revision": config_revision.strip(),
+    }
+    meta_row = session.get(Setting, META_KEY)
+    if meta_row is None:
+        session.add(Setting(key=META_KEY, value_json=meta))
+    else:
+        meta_row.value_json = meta
 
     settings.mode = validated_mode
-    settings.llm_provider = candidate.llm_provider
-    settings.llm_protocol = candidate.llm_protocol
-    settings.llm_base_url = candidate.llm_base_url
-    settings.llm_model = candidate.llm_model
-    settings.llm_headers = candidate.llm_headers
-    settings.llm_reasoning_effort = candidate.llm_reasoning_effort
-    settings.llm_api_key = candidate.llm_api_key
+    settings.llm_provider = provider_id.strip()
+    settings.ai_runtime_provider_profile_id = provider_id.strip()
+    settings.llm_protocol = protocol
+    settings.llm_base_url = validated_base_url
+    settings.llm_model = validated_model
+    settings.llm_reasoning_effort = reasoning_effort
+    settings.ai_runtime_config_revision = config_revision.strip()
     return value

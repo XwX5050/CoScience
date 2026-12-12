@@ -15,6 +15,7 @@ from app.ai.errors import (
     is_unknown_outcome,
     ledger_state_for,
     map_runtime_error,
+    sanitize_error_detail,
     transport_error,
 )
 from app.errors import ERROR_CATALOG
@@ -430,3 +431,203 @@ def test_oversized_integer_digits_do_not_break_sanitization() -> None:
     serialized = json.dumps(mapped.detail, ensure_ascii=False, sort_keys=True, default=str).encode()
     assert len(serialized) <= 4096
     assert "9" * 100 not in serialized.decode()
+
+
+def test_public_sanitize_entry_matches_runtime_detail_mapping() -> None:
+    raw = {
+        "retry_after_ms": 5000,
+        "cancel_reason": "user",
+        "violations": [
+            {"field": "statements[0].text", "actual": "prefix sk-coscience-canary"},
+            "plain service violation",
+        ],
+        "prompt": "SECRET-PROMPT",
+        "provider_message": "SECRET-PROVIDER-BODY",
+    }
+    public = sanitize_error_detail(raw)
+    mapped = map_runtime_error(AiRuntimeError("TOOL_ARGUMENTS_INVALID", detail=raw))
+    assert public["retry_after_ms"] == mapped.detail["retry_after_ms"]
+    assert public["cancel_reason"] == mapped.detail["cancel_reason"]
+    assert public["violations"] == mapped.detail["violations"]
+    assert "prompt" not in public
+    assert "provider_message" not in public
+    assert "plain service violation" not in repr(public)
+    assert "SECRET-PROMPT" not in repr(public)
+    assert "SECRET-PROVIDER-BODY" not in repr(public)
+
+
+def test_public_sanitize_entry_shares_the_runtime_content_boundary() -> None:
+    raw = {
+        "violations": [
+            {
+                "field": "statements[0]",
+                "text": "SECRET-EVIDENCE",
+                "quote_raw": "SECRET-QUOTE",
+                "nested": {"prompt": "SECRET-PROMPT", "provider_message": "SECRET-BODY"},
+            }
+        ]
+    }
+    public = sanitize_error_detail(raw)
+    mapped = map_runtime_error(AiRuntimeError("TOOL_ARGUMENTS_INVALID", detail=raw))
+    for secret in ("SECRET-EVIDENCE", "SECRET-QUOTE", "SECRET-PROMPT", "SECRET-BODY"):
+        assert secret not in repr(public)
+        assert secret not in repr(mapped.to_problem())
+
+
+def test_public_sanitize_entry_accepts_task_keys_and_fallbacks() -> None:
+    detail = {
+        "stage": "paper_card",
+        "group_key": "template:0",
+        "finish_reason": "stop",
+        "reason": "template_validation",
+        "errors": ["字段 methods 引用了未提供的证据别名: E9"],
+        "violations": ["plain service violation"],
+        "prompt": "SECRET-PROMPT",
+        "provider_message": "SECRET-PROVIDER-BODY",
+        "api_key": "sk-coscience-canary",
+    }
+    allowed = {"stage", "group_key", "finish_reason", "attempts", "reason", "errors", "violations"}
+    public = sanitize_error_detail(
+        detail,
+        allowed_keys=allowed,
+        fallbacks={"attempts": 2},
+        service_diagnostics=True,
+    )
+    assert public["stage"] == "paper_card"
+    assert public["group_key"] == "template:0"
+    assert public["finish_reason"] == "stop"
+    assert public["attempts"] == 2
+    assert public["reason"] == "template_validation"
+    assert public["errors"] == ["字段 methods 引用了未提供的证据别名: E9"]
+    assert public["violations"] == ["plain service violation"]
+    assert "prompt" not in public
+    assert "provider_message" not in public
+    assert "api_key" not in public
+
+
+def test_public_sanitize_entry_bounds_payload() -> None:
+    huge = "x" * 1200
+    public = sanitize_error_detail(
+        {"violations": [{"field": huge, "actual": {"k": huge}} for _ in range(20)], "reason": "schema_error"},
+        allowed_keys={"violations", "reason"},
+        service_diagnostics=True,
+    )
+    serialized = json.dumps(public, ensure_ascii=False).encode()
+    assert len(serialized) <= 4096
+    assert public["truncated"] is True
+    assert "x" * 301 not in serialized.decode()
+
+
+def test_public_default_preserves_m17_runtime_semantics() -> None:
+    raw = {
+        "reason": "provider_controlled_reason",
+        "violations": ["RAW-EVIDENCE-TEXT", {"field": "safe"}],
+    }
+    public = sanitize_error_detail(raw)
+    mapped = map_runtime_error(AiRuntimeError("RATE_LIMITED", detail=raw))
+    assert public["reason"] == "runtime_error"
+    assert mapped.detail["reason"] == "runtime_error"
+    assert public["violations"] == [{"field": "safe"}]
+    assert mapped.detail["violations"] == [{"field": "safe"}]
+    assert "RAW-EVIDENCE-TEXT" not in repr(public)
+    assert "RAW-EVIDENCE-TEXT" not in repr(mapped.to_problem())
+
+
+def test_task_diagnostics_opt_into_freeform_reason_and_string_violations() -> None:
+    raw = {
+        "reason": "provider_controlled_reason",
+        "violations": ["RAW-EVIDENCE-TEXT", {"field": "safe"}],
+    }
+    public = sanitize_error_detail(
+        raw,
+        allowed_keys={"reason", "violations"},
+        service_diagnostics=True,
+    )
+    assert public["reason"] == "provider_controlled_reason"
+    assert public["violations"] == ["RAW-EVIDENCE-TEXT", {"field": "safe"}]
+
+
+def test_compound_credential_keys_redact_their_whole_value() -> None:
+    raw = {
+        "violations": [
+            {
+                "nested": {
+                    "provider_api_key": "plain-credential",
+                    "user_token": "plain-credential-2",
+                }
+            }
+        ]
+    }
+    public = sanitize_error_detail(raw)
+    mapped = map_runtime_error(AiRuntimeError("TOOL_ARGUMENTS_INVALID", detail=raw))
+    for text in (repr(public), repr(mapped.to_problem())):
+        assert "plain-credential" not in text
+    nested = public["violations"][0]["nested"]
+    assert nested
+    assert all(value == "[redacted]" for value in nested.values())
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "provider_body",
+        "provider_response",
+        "provider_message",
+        "provider_payload",
+        "provider_error_message",
+        "evidence_text",
+        "evidence_quote",
+        "evidence_content",
+        "raw_prompt",
+        "raw_response",
+        "raw_provider_body",
+        "raw_evidence_text",
+        "raw_model_response",
+        "prompt_text",
+        "response_body",
+        "response_text",
+        "quote_raw",
+        "page_text",
+        "page_content",
+        "messages",
+        "message",
+        "system_prompt",
+        "system_message",
+        "raw_body",
+        "request_body",
+        "body",
+        "response",
+        "text",
+        "quote",
+        "content",
+        "payload",
+        "model_output_text",
+    ],
+)
+def test_compound_content_keys_redact_their_whole_value(key: str) -> None:
+    marker = "RAW-CONTENT-MARKER"
+    raw = {"violations": [{"nested": {key: marker}}]}
+    public = sanitize_error_detail(raw)
+    assert marker not in repr(public)
+    nested = public["violations"][0]["nested"]
+    assert nested[key] == "[redacted]"
+
+
+def test_content_key_detection_keeps_safe_fields() -> None:
+    raw = {
+        "stage": "paper_card",
+        "group_key": "template:0",
+        "status": "partial",
+        "matrix_status": "complete",
+        "document_id": "doc_1",
+        "evidence_ids": ["ev_1"],
+        "verified": False,
+        "structure_ok": True,
+        "documents": 2,
+        "dimensions": 7,
+        "has_reasoning_content": True,
+        "content_hash": "0" * 64,
+        "content_type": "application/pdf",
+        "text_layer_ratio": 0.9,
+    }
+    assert sanitize_error_detail(raw, allowed_keys=set(raw)) == raw

@@ -174,15 +174,52 @@ def test_cross_project_evidence_rejected(client: httpx.Client, reviewed: dict[st
     assert other_doc not in content["used_document_ids"]
 
 
-def test_model_cannot_inject_quote_or_page(client: httpx.Client, reviewed: dict[str, Any]) -> None:
+async def test_model_cannot_inject_quote_or_page(
+    client: httpx.Client, live_server, reviewed: dict[str, Any]
+) -> None:
+    from app.errors import CoScienceError
+
     message = _ask(client, reviewed["project"]["id"], "P4 的延迟迁移结果如何？", scope={"fault": "fake_quote"})
     content = message["content"]
-    assert message["status"] == "complete", content
+    assert message["status"] == "failed", content
+    assert content["answer_status"] == "failed"
     assert "模型编造的引文" not in content["text"]
     for block in content["blocks"]:
         assert block.get("page") is None
         assert block.get("quote") is None
-    assert content.get("violations"), "expected a recorded violation for model-authored quote/page"
+    assert any(
+        block.get("type") == "error" and block.get("code") == "MODEL_SCHEMA_VIOLATION"
+        for block in content["blocks"]
+    ), content
+
+    # The new contract keeps model-authored quote/page fields out of the answer
+    # by rejecting them at L2; the violations must name both fields.
+    gateway = live_server["app"].state.gateway
+    with pytest.raises(CoScienceError) as caught:
+        await gateway.run_agent(
+            "chat",
+            {
+                "question": "P4 的延迟迁移结果如何？",
+                "evidence": [
+                    {
+                        "alias": "E1",
+                        "document_id": reviewed["documents"][3],
+                        "text": "结果显示延迟迁移效果有所衰减。",
+                    }
+                ],
+            },
+            alias_map={"E1": "EV-contract-fake-quote"},
+            project_id=reviewed["project"]["id"],
+            stream=True,
+            fault="fake_quote",
+        )
+    assert caught.value.code == "MODEL_SCHEMA_VIOLATION"
+    rejected = {
+        field
+        for violation in caught.value.detail.get("violations", [])
+        for field in violation.get("fields", [])
+    }
+    assert {"quote", "page"} <= rejected, caught.value.detail
 
 
 def test_understanding_diagnosis_finds_real_omission(client: httpx.Client, reviewed: dict[str, Any]) -> None:

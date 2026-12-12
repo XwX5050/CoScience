@@ -15,6 +15,7 @@ import httpx
 from sqlalchemy import func, select
 
 from tests.conftest import import_corpus, wait_task
+from tests.test_ai_card_matrix_integration import card_group_arguments, matrix_group_arguments
 
 CARD_FIELD_KEYS = [
     "background_and_problem",
@@ -54,7 +55,6 @@ MATRIX_RESULT_KEYS = {
     "model_call_id",
 }
 
-
 def _project(client: httpx.Client, name: str) -> dict:
     return client.post(
         "/api/v1/projects",
@@ -69,6 +69,8 @@ class _RecordingGateway:
         self.calls: list[dict] = []
         self.card_calls = 0
         self.matrix_calls = 0
+        self.matrix_group_calls = 0
+        self._matrix_generation_open = False
 
     async def complete_json(self, *, stage, payload, alias_map, project_id, **kwargs):
         self.calls.append({"stage": stage, "payload": payload, "alias_map": alias_map})
@@ -118,7 +120,7 @@ class _RecordingGateway:
             if left_aliases and right_aliases:
                 groups.append(
                     {
-                        "dimension_key": dimension_keys[0],
+                        "dimension_key": "main_conclusion",
                         "relation": "genuine_difference",
                         "comparability": "partially_comparable",
                         "rationale": "两篇观点不同。",
@@ -136,6 +138,82 @@ class _RecordingGateway:
             "difference_groups": groups,
         }
 
+
+
+    async def complete_structured(self, contract, payload, **kwargs):
+        group = payload["group"]
+        self.calls.append({"stage": contract.stage, "payload": payload, "group": group})
+        aliases = [item["alias"] for item in payload.get("evidence", []) if item.get("alias")]
+        if contract.stage == "paper_card":
+            from app.services.analysis import SUMMARY_SLOTS
+
+            self.card_calls += 1
+            raw = {
+                "_meta": {"model_id": "fake-model", "prompt_hash": "fake-prompt-hash", "provider_mode": "mock", "model_call_id": "mc-fake"},
+                "schema_version": "1.0",
+                "document_id": payload.get("document_id"),
+                "summary_sentences": [
+                    {"slot": slot, "text": f"{slot} 的句子。", "evidence_ids": aliases[:1], "statement_type": "direct"}
+                    for slot in SUMMARY_SLOTS
+                ],
+                **{
+                    field: [{"text": f"{field} 的内容。", "evidence_ids": aliases[:1], "statement_type": "direct"}]
+                    for field in CARD_FIELD_KEYS
+                },
+                "template_fields": [
+                    {"key": entry["key"], "text": f"{entry['key']} 的提取。", "evidence_ids": aliases[:1], "statement_type": "direct"}
+                    for entry in payload["template"]["fields"]
+                ],
+            }
+            return card_group_arguments(raw, group, payload)
+        if group["kind"] == "cells":
+            if not self._matrix_generation_open:
+                self.matrix_calls += 1
+                self._matrix_generation_open = True
+        else:
+            self._matrix_generation_open = False
+        self.matrix_group_calls += 1
+        documents = payload.get("documents", [])
+        dimension_keys = [item["key"] for item in payload.get("dimensions", [])]
+        cells = []
+        for document in documents:
+            doc_aliases = [item["alias"] for item in document.get("evidence", []) if item.get("alias")]
+            for key in dimension_keys:
+                cells.append(
+                    {
+                        "document_id": document["document_id"],
+                        "dimension_key": key,
+                        "text": f"{document['paper_no']} 在 {key} 的观点。",
+                        "stance": "reported",
+                        "evidence_ids": doc_aliases[:1],
+                    }
+                )
+        groups = []
+        if len(documents) >= 2 and "main_conclusion" in dimension_keys:
+            left, right = documents[0], documents[1]
+            left_aliases = [item["alias"] for item in left.get("evidence", []) if item.get("alias")]
+            right_aliases = [item["alias"] for item in right.get("evidence", []) if item.get("alias")]
+            if left_aliases and right_aliases:
+                groups.append(
+                    {
+                        "dimension_key": "main_conclusion",
+                        "relation": "genuine_difference",
+                        "comparability": "limited",
+                        "rationale": "两篇观点不同。",
+                        "sides": [
+                            {"document_id": left["document_id"], "position": "左", "evidence_ids": left_aliases[:1]},
+                            {"document_id": right["document_id"], "position": "右", "evidence_ids": right_aliases[:1]},
+                        ],
+                    }
+                )
+        raw = {
+            "_meta": {"model_id": "fake-model", "prompt_hash": "fake-prompt-hash", "provider_mode": "mock", "model_call_id": "mc-fake"},
+            "schema_version": "1.0",
+            "dimensions": dimension_keys,
+            "cells": cells,
+            "difference_groups": groups,
+        }
+        return matrix_group_arguments(raw, group)
 
 def _count(db, model, **filters) -> int:
     with db.session() as session:
@@ -290,7 +368,7 @@ async def test_paper_card_generation_through_analysis_facade(client: httpx.Clien
     assert set(result) == CARD_RESULT_KEYS
     assert result["document_id"] == document_id
     assert result["artifact_version"] == 1
-    assert gateway.card_calls == 1
+    assert gateway.card_calls >= 4, "分组卡片只发送摘要/字段/模板组，不发送整卡"
     assert gateway.matrix_calls == 0
     card = result["card"]
     assert [sentence["slot"] for sentence in card["summary_sentences"]] == [
@@ -310,7 +388,7 @@ async def test_paper_card_generation_through_analysis_facade(client: httpx.Clien
         "applicability",
         "limitation",
     ]
-    assert card["template"]["dependency_call_count"] == 1
+    assert card["template"]["dependency_call_count"] >= 4
     assert card["template"]["extraction_semantics_version"] == "2"
     assert all(evidence_id.startswith("EV-") for evidence_id in result["used_evidence"])
 
@@ -336,7 +414,7 @@ async def test_matrix_generation_through_analysis_facade(client: httpx.Client, l
     db = live_server["app"].state.db
     for document_id in document_ids:
         await generate_paper_card(db, gateway, project_id=project["id"], document_id=document_id)
-    assert gateway.card_calls == 2
+    assert gateway.card_calls >= 8
 
     result = await generate_matrix(db, gateway, project_id=project["id"], document_ids=document_ids)
 

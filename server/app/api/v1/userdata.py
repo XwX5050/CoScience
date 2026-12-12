@@ -90,10 +90,11 @@ async def create_note(request: Request, project_id: str, payload: dict[str, Any]
 @router.get("/settings")
 async def get_settings_view(request: Request) -> dict[str, Any]:
     settings = settings_for(request)
+    runtime = _runtime_snapshot(request)
     return {
         "mode": settings.mode,
         "live_configured": settings.live_configured,
-        "key_configured": bool(settings.llm_api_key),
+        "key_configured": bool(runtime.get("key_configured")),
         "model_id": settings.llm_model,
         "llm_model": settings.llm_model,
         "llm_base_url": settings.llm_base_url,
@@ -101,13 +102,24 @@ async def get_settings_view(request: Request) -> dict[str, Any]:
         "max_concurrency": settings.llm_max_concurrency,
         "data_dir": str(settings.data_dir),
         "parser": PARSER_NAME,
-        "transmission": "仅发送当前任务所需文本片段与证据别名，不上传整本 PDF。密钥只保存在系统钥匙串或进程环境变量中。",
+        "ai_runtime": runtime,
+        "transmission": "仅发送当前任务所需文本片段与证据别名，不上传整本 PDF。密钥由桌面 AI runtime 管理，Python 不读取也不保存密钥。",
     }
+
+
+def _runtime_snapshot(request: Request) -> dict[str, Any]:
+    snapshot = getattr(request.app.state, "ai_runtime", None)
+    return dict(snapshot) if isinstance(snapshot, dict) else {"status": "unavailable"}
 
 
 @router.put("/settings/provider")
 async def put_provider_settings(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
     settings = settings_for(request)
+    if "api_key" in payload or "headers" in payload:
+        raise CoScienceError(
+            "VALIDATION_FAILED",
+            message="密钥/自定义 header 由桌面 AI runtime 管理，不能通过设置接口保存。",
+        )
     with db_for(request).session() as session:
         saved = save_provider_runtime(
             session,
@@ -117,12 +129,29 @@ async def put_provider_settings(request: Request, payload: dict[str, Any]) -> di
             protocol=payload.get("protocol"),
             base_url=payload.get("base_url"),
             model=payload.get("model"),
-            headers=payload.get("headers"),
             reasoning_effort=payload.get("reasoning_effort"),
-            api_key=payload.get("api_key"),
+            config_revision=payload.get("config_revision"),
         )
+    await _sync_runtime(request)
     log("settings.provider_updated", mode=settings.mode, base_url_host=saved["base_url"].split("/")[2])
     return await get_settings_view(request)
+
+
+async def _sync_runtime(request: Request) -> None:
+    """Apply a mode/runtime change to the installed client and its snapshot.
+
+    Every settings entry point funnels through here so a mock/live/replay
+    switch replaces ``app.state.ai_client`` and ``gateway.ai_client`` together;
+    a same-mode change only refreshes health/capabilities.
+    """
+    sync = getattr(request.app.state, "sync_ai_runtime", None)
+    if sync is not None:
+        request.app.state.ai_runtime = await sync()
+        return
+    gateway = getattr(request.app.state, "gateway", None)
+    refresh = getattr(gateway, "refresh_runtime", None)
+    if refresh is not None:
+        request.app.state.ai_runtime = await refresh()
 
 
 @router.put("/settings")
@@ -140,5 +169,6 @@ async def put_settings(request: Request, payload: dict[str, Any]) -> dict[str, A
         validate_mode(mode)
     with db_for(request).session() as session:
         saved = save_runtime_settings(session, settings, mode=mode, base_url=base_url, model=model)
+    await _sync_runtime(request)
     log("settings.updated", mode=settings.mode, base_url_host=saved.get("base_url", "").split("/")[2] if saved.get("base_url") else "")
     return await get_settings_view(request)

@@ -93,12 +93,19 @@ class _StreamingGateway:
         self.text_calls: list[dict[str, Any]] = []
         self.json_calls: list[dict[str, Any]] = []
 
-    async def complete_json(self, **kwargs: Any) -> dict[str, Any]:
-        self.json_calls.append(kwargs)
-        if kwargs["stage"] == "query_rewrite":
-            return {"keywords": [], "_meta": {"model_call_id": "mc_rewrite", "provider_mode": "mock"}}
-        assert kwargs["stage"] == "chat", kwargs["stage"]
-        callback = kwargs.get("on_text_delta")
+    async def complete_structured(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        stage = contract if isinstance(contract, str) else contract.stage
+        self.json_calls.append({"stage": stage, "payload": payload, **kwargs})
+        assert stage == "query_rewrite", stage
+        return {"keywords": [], "_meta": {"model_call_id": "mc_rewrite", "provider_mode": "mock"}}
+
+    async def run_agent(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        stage = contract if isinstance(contract, str) else contract.stage
+        self.json_calls.append({"stage": stage, "payload": payload, **kwargs})
+        assert stage == "chat", stage
+        # The tool path streams raw tool arguments; a text delta would be a
+        # protocol preamble and must never reach the provisional snapshot.
+        callback = kwargs.get("on_tool_delta")
         for index, fragment in enumerate(self.json_fragments):
             if callback is not None:
                 callback(fragment)
@@ -112,8 +119,8 @@ class _StreamingGateway:
             raise self.error
         return {**answer_payload(), "_meta": {"model_call_id": "mc_chat", "provider_mode": "mock"}}
 
-    async def complete_text(self, **kwargs: Any) -> dict[str, Any]:
-        self.text_calls.append(kwargs)
+    async def complete_text_contract(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        self.text_calls.append({"stage": contract, "payload": payload, **kwargs})
         callback = kwargs.get("on_text_delta")
         for index, fragment in enumerate(self.text_fragments):
             if callback is not None:

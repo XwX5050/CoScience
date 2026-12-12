@@ -13,7 +13,9 @@ from ..models import Project, ResearchProfile
 # Bumped when card/matrix reasoning logic changes without a prompt or schema
 # change. Together with EXTRACTION_SEMANTICS_VERSION this makes the stage
 # fingerprint explicit instead of relying on an old artefact's own hash.
-STAGE_LOGIC_VERSIONS = {"paper_card": "1", "matrix": "1"}
+# Version 2 is the grouped contract rollout: pre-grouping cards and matrices are
+# readable but are never reused by the new pipeline.
+STAGE_LOGIC_VERSIONS = {"paper_card": "2", "matrix": "2"}
 
 
 def sha256(value: str) -> str:
@@ -56,17 +58,15 @@ def stage_fingerprint(stage: str) -> str:
     stage logic versions. An old card's stored ``prompt_hash`` is provenance
     only; hashing it again would make staleness self-consistent.
     """
-    from ..llm.gateway import SYSTEM_PROMPT
+    from ..ai.contracts import contract_hash
     from .templates import EXTRACTION_SEMANTICS_VERSION
 
-    if stage == "paper_card":
-        from .paper_cards import PAPER_CARD_SCHEMA as schema
-    elif stage == "matrix":
-        from .matrices import MATRIX_SCHEMA as schema
-    else:
+    if stage not in STAGE_LOGIC_VERSIONS:
         raise ValueError(f"unknown validity stage: {stage}")
     return sha256(
-        "\x1f".join([stage, SYSTEM_PROMPT, schema, EXTRACTION_SEMANTICS_VERSION, STAGE_LOGIC_VERSIONS[stage]])
+        "\x1f".join(
+            [stage, contract_hash(stage), EXTRACTION_SEMANTICS_VERSION, STAGE_LOGIC_VERSIONS[stage]]
+        )
     )
 
 
