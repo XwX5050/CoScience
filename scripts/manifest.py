@@ -40,6 +40,22 @@ MILESTONES = {
 }
 
 
+def security_canary_record() -> dict | None:
+    """The executed canary scope, never presented as the full §4.5 path."""
+    path = ROOT / "artifacts" / "security-canary.json"
+    if not path.exists():
+        return None
+    report = json.loads(path.read_text(encoding="utf-8"))
+    return {
+        "status": report.get("status"),
+        "scope": report.get("scope", "partial"),
+        "full_path_verified": False,
+        "executed_legs": report.get("executed_legs", []),
+        "unverified_legs": report.get("unverified_legs", []),
+        "source": "artifacts/security-canary.json",
+    }
+
+
 def ai_runtime_record() -> dict | None:
     """Runtime identity derived from the build record, never hand-written."""
     provenance_path = ROOT / "artifacts" / "build-provenance.json"
@@ -59,6 +75,8 @@ def ai_runtime_record() -> dict | None:
                 "binary_sha256": runtime.get("binary_sha256"),
                 "source_fingerprint": runtime.get("source", {}).get("fingerprint"),
                 "self_check": runtime.get("self_check"),
+                "unsigned_sha256": runtime.get("unsigned_sha256") or (runtime.get("build") or {}).get("unsigned_sha256"),
+                "signing": runtime.get("signing") or (runtime.get("build") or {}).get("signing"),
                 "source": "artifacts/build-provenance.json",
             }
     build_path = ROOT / "dist-ai" / "coscience-ai-runtime" / "build.json"
@@ -75,6 +93,8 @@ def ai_runtime_record() -> dict | None:
         "binary_sha256": build.get("sha256"),
         "source_fingerprint": build.get("source_fingerprint"),
         "self_check": build.get("self_check"),
+        "unsigned_sha256": build.get("unsigned_sha256"),
+        "signing": build.get("signing"),
         "source": "dist-ai/coscience-ai-runtime/build.json",
     }
 
@@ -143,6 +163,12 @@ def main() -> int:
     for item in items:
         latest[item["milestone"]] = item
 
+    canary = security_canary_record()
+    if canary and "security-canary" in latest:
+        latest["security-canary"]["scope"] = canary["scope"]
+        latest["security-canary"]["full_path_verified"] = False
+        latest["security-canary"]["unverified_legs"] = [entry.get("leg") for entry in canary["unverified_legs"]]
+
     if latest.get("benchmark-live-guard", {}).get("status") == "passed":
         # The earlier guard run (before --expect-exit existed) is superseded by
         # the same gate executed with an expected exit code of 2.
@@ -162,6 +188,7 @@ def main() -> int:
         "log_count": len(records),
         "items": items,
         "ai_runtime": runtime,
+        "security_canary": canary,
         "summary": {
             "milestones_expected": sorted(MILESTONES),
             "milestones_observed": sorted(latest),
@@ -169,6 +196,9 @@ def main() -> int:
             "failed": failed,
             "baseline_failures": baseline,
             "ai_runtime_verified": bool(runtime and (runtime.get("self_check") or {}).get("ok")),
+            "security_canary_scope": (canary or {}).get("scope", "unverified"),
+            "security_canary_full_path_verified": False,
+            "security_canary_unverified_legs": [entry.get("leg") for entry in (canary or {}).get("unverified_legs", [])],
             "real_model_verified": False,
             "performance_acceptance": "unverified",
             "note": "状态完全来自原始 JSONL 日志的 exit_code；未运行或失败的里程碑不会被写成通过。真实模型与真实论文现场验收仍为 unverified。",

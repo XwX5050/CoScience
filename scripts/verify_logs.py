@@ -100,7 +100,8 @@ def main() -> int:
             stdout_path = ROOT / latest_build["stdout_path"]
             if stdout_path.exists():
                 text = stdout_path.read_text(encoding="utf-8", errors="ignore")
-                if build.get("sha256") and build["sha256"] not in text:
+                recorded = [build.get("sha256"), build.get("unsigned_sha256")]
+                if not any(sha and sha in text for sha in recorded):
                     problems.append("ai-runtime-build 日志没有记录 build.json 中的二进制 sha256")
     elif args.require_ai_runtime:
         problems.append("缺少 dist-ai/coscience-ai-runtime/build.json")
@@ -153,6 +154,8 @@ def main() -> int:
         except sqlite3.Error:
             continue
 
+    canary_path = ROOT / "artifacts" / "security-canary.json"
+    canary = json.loads(canary_path.read_text(encoding="utf-8")) if canary_path.exists() else None
     total_logs = len(list(LOGS.glob("run-*.jsonl")))
     result = {
         "logs": total_logs,
@@ -164,6 +167,12 @@ def main() -> int:
             "observed": sorted(phase for phase in observed_phases if phase in AI_RUNTIME_PHASES),
             "missing": missing_phases,
             "failed": sorted(set(failed_phases)),
+        },
+        "security_canary": {
+            "status": (canary or {}).get("status", "missing"),
+            "scope": (canary or {}).get("scope", "unverified"),
+            "full_path_verified": False,
+            "unverified_legs": [entry.get("leg") for entry in (canary or {}).get("unverified_legs", [])],
         },
         "status": "passed" if not problems else "failed",
         "problems": problems[:40],

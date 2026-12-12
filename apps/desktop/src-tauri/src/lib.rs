@@ -140,22 +140,57 @@ struct ManagedChild {
 impl ManagedChild {
     fn spawn(command: &mut Command) -> std::io::Result<Self> {
         let child = command.spawn()?;
-        Ok(Self::from_child(child))
+        Self::from_child(child)
     }
 
+    /// On Windows a child that cannot be placed in a kill-on-close Job Object
+    /// is terminated immediately and the spawn fails: a silently unprotected
+    /// process tree would violate §11.1/§11.5.
     #[cfg(windows)]
-    fn from_child(child: Child) -> Self {
-        let job = windows_job::JobHandle::assign(&child);
-        Self { child, job }
+    fn from_child(mut child: Child) -> std::io::Result<Self> {
+        match windows_job::JobHandle::assign(&child) {
+            Ok(job) => Ok(Self { child, job: Some(job) }),
+            Err(failure) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(std::io::Error::other(failure.message()))
+            }
+        }
     }
 
     #[cfg(not(windows))]
-    fn from_child(child: Child) -> Self {
-        Self { child }
+    fn from_child(child: Child) -> std::io::Result<Self> {
+        Ok(Self { child })
     }
 
     fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
         self.child.try_wait()
+    }
+}
+
+/// Structured, user-visible Job Object failure. Defined outside the Windows
+/// module so the message contract is testable on every platform.
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+struct JobFailure {
+    operation: &'static str,
+    error: std::io::Error,
+}
+
+#[cfg(any(windows, test))]
+impl JobFailure {
+    fn new(operation: &'static str, error: std::io::Error) -> Self {
+        Self { operation, error }
+    }
+
+    fn message(&self) -> String {
+        match self.error.raw_os_error() {
+            Some(code) => format!(
+                "Windows Job Object {} 失败（OS error {code}）：{}",
+                self.operation, self.error
+            ),
+            None => format!("Windows Job Object {} 失败：{}", self.operation, self.error),
+        }
     }
 }
 
@@ -164,6 +199,7 @@ mod windows_job {
     //! Kill-on-close Job Object so children never outlive the desktop shell.
     use std::os::windows::io::AsRawHandle;
 
+    use super::JobFailure;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -174,11 +210,11 @@ mod windows_job {
     pub struct JobHandle(HANDLE);
 
     impl JobHandle {
-        pub fn assign(child: &std::process::Child) -> Option<Self> {
+        pub fn assign(child: &std::process::Child) -> Result<Self, JobFailure> {
             unsafe {
                 let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
                 if job.is_null() {
-                    return None;
+                    return Err(JobFailure::new("CreateJobObjectW", std::io::Error::last_os_error()));
                 }
                 let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
                 info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -188,12 +224,18 @@ mod windows_job {
                     &info as *const _ as *const core::ffi::c_void,
                     std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 );
-                let handle = child.as_raw_handle() as HANDLE;
-                if configured == 0 || AssignProcessToJobObject(job, handle) == 0 {
+                if configured == 0 {
+                    let error = std::io::Error::last_os_error();
                     CloseHandle(job);
-                    return None;
+                    return Err(JobFailure::new("SetInformationJobObject", error));
                 }
-                Some(Self(job))
+                let handle = child.as_raw_handle() as HANDLE;
+                if AssignProcessToJobObject(job, handle) == 0 {
+                    let error = std::io::Error::last_os_error();
+                    CloseHandle(job);
+                    return Err(JobFailure::new("AssignProcessToJobObject", error));
+                }
+                Ok(Self(job))
             }
         }
 
@@ -899,6 +941,54 @@ fn apply_python_provider(
     }
 }
 
+/// Variables the sidecars may inherit from the desktop process. Everything
+/// else (provider keys, OPENCODE_SESSION_ID, arbitrary developer secrets) is
+/// dropped: the runtime gets its key only through the admin loopback and
+/// Python never sees a provider secret at all.
+const HOST_ENVIRONMENT_WHITELIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "PATHEXT",
+    "COMSPEC",
+];
+
+fn host_environment() -> Vec<(String, String)> {
+    HOST_ENVIRONMENT_WHITELIST
+        .iter()
+        .filter_map(|name| {
+            std::env::var(name)
+                .ok()
+                .map(|value| ((*name).to_string(), value))
+        })
+        .collect()
+}
+
+/// Replaces the inherited environment with an explicit allowlist. Used for
+/// both sidecars so no ambient variable can leak into a child process.
+fn configure_isolated_command(command: &mut Command, environment: &[(String, String)]) {
+    command.env_clear();
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+}
+
+fn loopback_no_proxy() -> [(String, String); 2] {
+    [
+        ("NO_PROXY".to_string(), "127.0.0.1,localhost".to_string()),
+        ("no_proxy".to_string(), "127.0.0.1,localhost".to_string()),
+    ]
+}
+
 fn spawn_ai_runtime(
     app: &AppHandle,
     state: &AiRuntimeState,
@@ -924,13 +1014,19 @@ fn spawn_ai_runtime(
     let log_file_err = log_file.try_clone().map_err(|error| error.to_string())?;
 
     let mut command = Command::new(&binary);
+    let mut environment = host_environment();
+    environment.extend([
+        ("COSCIENCE_AI_PORT".to_string(), port.to_string()),
+        ("COSCIENCE_AI_TOKEN".to_string(), token.to_string()),
+        (
+            "COSCIENCE_AI_ADMIN_TOKEN".to_string(),
+            admin_token.to_string(),
+        ),
+        ("COSCIENCE_AI_LOG".to_string(), "info".to_string()),
+    ]);
+    environment.extend(loopback_no_proxy());
+    configure_isolated_command(&mut command, &environment);
     command
-        .env("COSCIENCE_AI_PORT", port.to_string())
-        .env("COSCIENCE_AI_TOKEN", token)
-        .env("COSCIENCE_AI_ADMIN_TOKEN", admin_token)
-        .env("COSCIENCE_AI_LOG", "info")
-        .env_remove("COSCIENCE_LLM_API_KEY")
-        .env_remove("COSCIENCE_LLM_HEADERS")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_file_err));
@@ -1044,12 +1140,10 @@ fn spawn_sidecar(
         cmd.current_dir(&root);
         cmd
     };
-    command
-        .env_remove("COSCIENCE_LLM_API_KEY")
-        .env_remove("COSCIENCE_LLM_HEADERS");
-    for (name, value) in sidecar_environment(&dir, &log_dir, spawn, runtime) {
-        command.env(name, value);
-    }
+    let mut environment = host_environment();
+    environment.extend(sidecar_environment(&dir, &log_dir, spawn, runtime));
+    environment.extend(loopback_no_proxy());
+    configure_isolated_command(&mut command, &environment);
     command
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_file_err));
@@ -1104,11 +1198,17 @@ fn signal_terminate(managed: &mut ManagedChild) -> bool {
 #[cfg(windows)]
 fn signal_terminate(managed: &mut ManagedChild) -> bool {
     // Windows has no SIGTERM for these children; closing the job object
-    // terminates the whole tree (kill-on-close).
-    if let Some(job) = managed.job.take() {
-        job.close();
-    } else {
-        let _ = managed.child.kill();
+    // terminates the whole tree (kill-on-close). Assignment failure already
+    // failed the spawn, so a missing job here is an explicit degraded event.
+    match managed.job.take() {
+        Some(job) => job.close(),
+        None => {
+            eprintln!(
+                "sidecar child {} has no Job Object; falling back to a single-process kill",
+                managed.child.id()
+            );
+            let _ = managed.child.kill();
+        }
     }
     false
 }
@@ -2634,6 +2734,74 @@ mod tests {
         );
         let text = body.to_string();
         assert!(!text.contains("sk-"));
+    }
+
+    #[test]
+    fn host_environment_whitelist_never_inherits_provider_secrets() {
+        std::env::set_var("OPENCODE_SESSION_ID", "opencode-session-canary");
+        std::env::set_var("COSCIENCE_PARENT_SECRET_CANARY", "parent-secret-canary");
+        let names: Vec<String> = host_environment().into_iter().map(|(name, _)| name).collect();
+        assert!(!names.iter().any(|name| name.contains("OPENCODE")));
+        assert!(!names.iter().any(|name| name.contains("CANARY")));
+        assert!(!names.iter().any(|name| name.contains("KEY")));
+        assert!(names.iter().any(|name| name == "PATH"));
+        std::env::remove_var("OPENCODE_SESSION_ID");
+        std::env::remove_var("COSCIENCE_PARENT_SECRET_CANARY");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_child_environment_is_whitelisted_end_to_end() {
+        std::env::set_var("OPENCODE_SESSION_ID", "parent-session-canary");
+        std::env::set_var("COSCIENCE_PARENT_SECRET_CANARY", "parent-secret-canary");
+        let spawn = SidecarSpawn {
+            port: 8765,
+            token: "py-token".into(),
+            ai_port: 8876,
+            ai_token: "ai-request-token".into(),
+            revision: "cfg_3_abcd".into(),
+        };
+        let mut environment = host_environment();
+        environment.extend(sidecar_environment(
+            Path::new("/tmp/coscience-data"),
+            Path::new("/tmp/coscience-logs"),
+            &spawn,
+            &runtime_config_for_test(),
+        ));
+        environment.extend(loopback_no_proxy());
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "env"]);
+        configure_isolated_command(&mut command, &environment);
+        let output = command.output().expect("spawn env child");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(!text.contains("OPENCODE_SESSION_ID"), "inherited OPENCODE_SESSION_ID: {text}");
+        assert!(!text.contains("parent-session-canary"), "inherited session secret: {text}");
+        assert!(!text.contains("COSCIENCE_PARENT_SECRET_CANARY"), "inherited arbitrary secret: {text}");
+        assert!(text.contains("COSCIENCE_AI_TOKEN=ai-request-token"));
+        assert!(text.contains("COSCIENCE_LLM_MODEL=deepseek-v4.1-flash"));
+        assert!(text.contains("NO_PROXY=127.0.0.1,localhost"));
+        assert!(text.lines().any(|line| line.starts_with("PATH=")), "PATH must be whitelisted");
+        std::env::remove_var("OPENCODE_SESSION_ID");
+        std::env::remove_var("COSCIENCE_PARENT_SECRET_CANARY");
+    }
+
+    #[test]
+    fn job_object_failure_is_explicit_and_actionable() {
+        let failure = JobFailure::new("AssignProcessToJobObject", std::io::Error::from_raw_os_error(5));
+        let message = failure.message();
+        assert!(message.contains("AssignProcessToJobObject"), "{message}");
+        assert!(message.contains("OS error 5"), "{message}");
+        assert!(message.contains("失败"), "{message}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_child_always_gets_a_job_object_or_spawn_fails() {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "exit", "0"]);
+        let mut child = ManagedChild::spawn(&mut command).expect("Job Object assignment must succeed");
+        assert!(child.job.is_some(), "a spawned child must be attached to a Job Object");
+        let _ = child.child.wait();
     }
 
     #[test]

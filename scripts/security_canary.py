@@ -48,6 +48,32 @@ REPORT = ARTIFACTS / "security-canary.json"
 RUNTIME_BINARY = ai_runtime_binary(ROOT)
 DIST_SIDECAR = ROOT / "dist-sidecar/coscience-sidecar/coscience-sidecar"
 VENV_PYTHON = ROOT / "server/.venv/bin/python"
+# §4.5 asks for a full product-path canary (Tauri startup/keychain, hot switch,
+# every Python stage, crash recovery, events and exports). This script only
+# drives the runtime protocol, Python startup/environment and durable files;
+# the business legs are deferred to SECURITY28 and must stay visibly unverified.
+UNVERIFIED_LEGS = [
+    ("tauri-startup-keychain", "Tauri 启动、钥匙串读取与设置页保存"),
+    ("hot-provider-switch", "provider 热切换与新 config revision 应用"),
+    ("python-chat", "Python chat/understanding 真实业务生成"),
+    ("python-card", "paper_card 分组生成"),
+    ("python-matrix", "matrix 单元格生成"),
+    ("python-materials", "materials 生成"),
+    ("python-report", "report 生成"),
+    ("runtime-crash-recovery", "runtime/Python 崩溃恢复与任务对账"),
+    ("events", "event 表真实事件写入"),
+    ("export", "项目导出文件生成"),
+]
+EXECUTED_LEGS = [
+    "runtime-self-check",
+    "runtime-health-admin-config",
+    "runtime-structured-generation",
+    "runtime-agent-generation",
+    "runtime-cancellation-reconciliation",
+    "python-startup-readiness",
+    "python-environment-scan",
+    "durable-sqlite-wal-logs-artifacts-scan",
+]
 SECRET_PATTERNS = [
     re.compile(r"sk-[A-Za-z0-9]{12,}"),
     re.compile(r"(?i)authorization:\s*bearer\s+[A-Za-z0-9._\-]{12,}"),
@@ -367,6 +393,23 @@ def main() -> int:
         return 1
     build = read_ai_runtime_build(ROOT) or {}
     record("runtime_binary", True, f"{RUNTIME_BINARY.name} sha256={build.get('sha256')}")
+    self_check = subprocess.run(
+        [str(RUNTIME_BINARY), "--self-check"],
+        env={"PATH": "/usr/bin:/bin", "HOME": str(pathlib.Path(tempfile.gettempdir())), "NO_PROXY": "127.0.0.1,localhost"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    self_check_payload: dict = {}
+    try:
+        self_check_payload = json.loads(self_check.stdout.strip().splitlines()[-1]) if self_check.stdout.strip() else {}
+    except ValueError:
+        self_check_payload = {}
+    record(
+        "runtime_self_check",
+        self_check.returncode == 0 and self_check_payload.get("protocol_version") == 1,
+        self_check.stdout.strip()[:200] if self_check.returncode == 0 else self_check.stderr.strip()[:200],
+    )
 
     data_dir = pathlib.Path(tempfile.mkdtemp(prefix="coscience-canary-"))
     settings_path = data_dir / "settings.json"
@@ -620,7 +663,8 @@ def main() -> int:
         if not args.keep_data:
             shutil.rmtree(data_dir, ignore_errors=True)
 
-    status = "failed" if problems else ("passed" if all(check.get("detail") != "unverified: 缺少 dist-sidecar 与 server/.venv" for check in checks) else "unverified")
+    # Executed checks may pass, but the §4.5 business path is not driven here.
+    status = "failed" if problems else "partial"
     report = {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "status": status,
@@ -638,6 +682,13 @@ def main() -> int:
         ],
         "python_leg": "verified" if any(check["check"] == "python_environment_no_secrets" and check["ok"] for check in checks) else "unverified",
         "unverified": [] if problems else [check["check"] for check in checks if "unverified" in check.get("detail", "")],
+        "scope": "partial",
+        "full_path_verified": False,
+        "executed_legs": EXECUTED_LEGS,
+        "unverified_legs": [
+            {"leg": leg, "reason": "SECURITY28 在 M20–M22/M24 合入后执行完整真实业务 canary；本脚本不驱动该路径"}
+            for leg, _ in UNVERIFIED_LEGS
+        ],
     }
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(report, ensure_ascii=False, indent=2)
@@ -646,7 +697,20 @@ def main() -> int:
         report["status"] = "failed"
         payload = json.dumps({**report, "checks": [], "problems": problems}, ensure_ascii=False, indent=2)
     REPORT.write_text(payload, encoding="utf-8")
-    print(json.dumps({"status": status, "checks": len(checks), "problems": len(problems), "report": str(REPORT.relative_to(ROOT))}, ensure_ascii=False))
+    print(
+        json.dumps(
+            {
+                "status": status,
+                "scope": "partial",
+                "full_path_verified": False,
+                "unverified_legs": len(UNVERIFIED_LEGS),
+                "checks": len(checks),
+                "problems": len(problems),
+                "report": str(REPORT.relative_to(ROOT)),
+            },
+            ensure_ascii=False,
+        )
+    )
     if problems:
         for problem in problems[:10]:
             print(" -", problem, file=sys.stderr)

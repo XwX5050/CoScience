@@ -56,6 +56,40 @@ def ai_runtime_self_check(binary: pathlib.Path) -> dict:
     return {"ok": process.returncode == 0 and payload.get("protocol_version") == 1, "exit_code": process.returncode, "payload": payload, "stderr": process.stderr.strip()[:300]}
 
 
+def codesign_authority(path: pathlib.Path) -> str | None:
+    process = subprocess.run(["codesign", "-dv", "--verbose=4", str(path)], capture_output=True, text=True)
+    output = f"{process.stdout}\n{process.stderr}"
+    for line in output.splitlines():
+        if line.startswith("Authority="):
+            return line.split("=", 1)[1].strip()
+    return None
+
+
+def nested_runtime_signing_check(binary: pathlib.Path, app: pathlib.Path) -> dict:
+    """The nested runtime must carry the same non-adhoc authority as the app."""
+    if sys.platform != "darwin":
+        return {"ok": True, "skipped": "非 macOS"}
+    if not binary.is_file():
+        return {"ok": False, "problem": "缺少内嵌 AI runtime"}
+    verified = subprocess.run(["codesign", "--verify", "--strict", str(binary)], capture_output=True, text=True)
+    authority = codesign_authority(binary)
+    app_authority = codesign_authority(app)
+    ok = (
+        verified.returncode == 0
+        and bool(authority)
+        and authority.lower() != "adhoc"
+        and bool(app_authority)
+        and authority == app_authority
+    )
+    return {
+        "ok": ok,
+        "verified": verified.returncode == 0,
+        "authority": authority,
+        "app_authority": app_authority,
+        "stderr": verified.stderr.strip()[-300:],
+    }
+
+
 def wait_ai_health(port: int, timeout: float = 15.0) -> dict | None:
     import urllib.request
 
@@ -363,6 +397,18 @@ def main() -> int:
             if runtime_probe.get("ok"):
                 shutil.rmtree(probe_dir, ignore_errors=True)
     checks.append({"check": "ai_runtime_loopback", "ok": runtime_probe.get("ok") is True, "detail": runtime_probe})
+    if args.skip_app:
+        checks.append(
+            {
+                "check": "ai_runtime_nested_signing",
+                "ok": True,
+                "skipped": True,
+                "note": "--skip-app：未验证 .app 内嵌 runtime 的签名 authority",
+            }
+        )
+    else:
+        nested_signing = nested_runtime_signing_check(runtime_binary, APP)
+        checks.append({"check": "ai_runtime_nested_signing", "ok": nested_signing.get("ok") is True, "detail": nested_signing})
 
     workflow: dict = {}
     ready = False
@@ -458,6 +504,8 @@ def main() -> int:
             "protocol_version": runtime_build.get("protocol_version"),
             "target": runtime_build.get("target"),
             "binary_sha256": runtime_build.get("sha256"),
+            "unsigned_sha256": runtime_build.get("unsigned_sha256"),
+            "signing": runtime_build.get("signing"),
         },
         "checks": checks,
         "workflow": workflow,

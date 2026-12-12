@@ -167,6 +167,8 @@ def ai_runtime_record(root: pathlib.Path = ROOT) -> dict:
         "source": source,
         "sha256": sha256_artifact(directory),
         "binary_sha256": binary_sha,
+        "unsigned_sha256": build.get("unsigned_sha256"),
+        "signing": build.get("signing"),
         "version": build.get("runtime_version"),
         "protocol_version": build.get("protocol_version"),
         "target": build.get("target"),
@@ -198,6 +200,21 @@ def verify_ai_runtime(root: pathlib.Path = ROOT) -> list[str]:
     if build.get("source_fingerprint") not in (None, current["fingerprint"]):
         problems.append("AI runtime 源码指纹与 build.json 不一致（源码变化但 runtime 未重建）")
     return problems
+
+
+def ai_runtime_skip_problem(root: pathlib.Path = ROOT) -> str | None:
+    """A skip is only valid when the artifact is present and self-consistent."""
+    directory = ai_runtime_dir(root)
+    if not directory.is_dir():
+        return f"缺少 AI runtime 产物目录: {AI_RUNTIME_DIR}"
+    binary = ai_runtime_binary(root)
+    if not binary.is_file():
+        return f"缺少 AI runtime 二进制: {binary.relative_to(root)}"
+    build = read_ai_runtime_build(root)
+    if build is None:
+        return f"缺少 AI runtime build.json: {AI_RUNTIME_DIR}/build.json"
+    problems = verify_ai_runtime(root)
+    return "；".join(problems) if problems else None
 
 
 def _verify_ai_runtime(root: pathlib.Path, record: dict) -> list[str]:

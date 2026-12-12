@@ -300,6 +300,69 @@ def _build_module():
     return module
 
 
+def test_missing_runtime_artifacts_fail_skip_reuse(tmp_path: pathlib.Path) -> None:
+    module = _module()
+    for name in ("missing_dir", "missing_binary", "missing_build", "tampered_binary"):
+        root = tmp_path / name
+        runtime = _install_fake_ai_runtime(root, module)
+        assert runtime["binary_sha256"]
+        assert module.ai_runtime_skip_problem(root) is None
+        binary = module.ai_runtime_binary(root)
+        build = module.ai_runtime_dir(root) / "build.json"
+        if name == "missing_dir":
+            import shutil
+
+            shutil.rmtree(module.ai_runtime_dir(root))
+            assert "产物目录" in (module.ai_runtime_skip_problem(root) or "")
+        elif name == "missing_binary":
+            binary.unlink()
+            assert "二进制" in (module.ai_runtime_skip_problem(root) or "")
+        elif name == "missing_build":
+            build.unlink()
+            assert "build.json" in (module.ai_runtime_skip_problem(root) or "")
+        else:
+            binary.write_bytes(b"tampered")
+            assert "sha256" in (module.ai_runtime_skip_problem(root) or "")
+
+
+def test_cli_rejects_skip_reuse_when_the_runtime_artifact_is_gone(tmp_path: pathlib.Path) -> None:
+    import shutil
+    import subprocess
+    import sys
+
+    root = pathlib.Path(__file__).resolve().parents[2]
+    module = _module()
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for name in ("build_release.py", "provenance.py", "build_ai_runtime.py"):
+        shutil.copy(root / "scripts" / name, scripts / name)
+    runtime = _install_fake_ai_runtime(tmp_path, module)
+    source = module.compute_fingerprint(tmp_path)
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts/build-provenance.json").write_text(
+        json.dumps(
+            {
+                "build_complete": True,
+                "source": source,
+                "ai_runtime": runtime,
+                "sidecar": {"source": module.compute_fingerprint(tmp_path, module.SIDECAR_GLOBS)},
+                "app": {"source": source},
+            }
+        ),
+        encoding="utf-8",
+    )
+    shutil.rmtree(module.ai_runtime_dir(tmp_path))
+    result = subprocess.run(
+        [sys.executable, str(scripts / "build_release.py"), "--skip-ai-runtime"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2, result.stderr
+    assert "不能跳过 AI runtime" in result.stderr
+    assert "产物目录" in result.stderr
+
+
 def test_build_targets_and_artifact_names_follow_the_design_matrix() -> None:
     module = _build_module()
     assert module.target_for_platform("darwin", "arm64") == "bun-darwin-arm64"
@@ -322,6 +385,34 @@ def test_build_metadata_matches_the_runtime_types() -> None:
     assert metadata["protocol_version"] == 1
     assert metadata["pi_versions"]["pi_ai"] == "1.9.1"
     assert metadata["pi_versions"]["pi_agent_core"] == "1.9.1"
+
+
+def test_build_release_nested_signs_the_runtime_before_packaging() -> None:
+    import importlib.util
+    import json
+
+    root = pathlib.Path(__file__).resolve().parents[2]
+    source = (root / "scripts/build_release.py").read_text(encoding="utf-8")
+    main_at = source.index("def main() -> int:")
+    build_at = source.index("build_ai_runtime_stage()", main_at)
+    sign_at = source.index("sign_ai_runtime_dist()", build_at)
+    sidecar_at = source.index("build_sidecar()", sign_at)
+    assert build_at < sign_at < sidecar_at
+    assert "unsigned_sha256" in source
+    assert '["codesign", "--force", "--options", "runtime"' in source
+
+    spec = importlib.util.spec_from_file_location("build_release_signing", root / "scripts/build_release.py")
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    config = json.loads((root / "apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
+    assert module.signing_identity() == config["bundle"]["macOS"]["signingIdentity"]
+
+    verifier = (root / "scripts/verify_bundle.py").read_text(encoding="utf-8")
+    assert "ai_runtime_nested_signing" in verifier
+    assert "codesign_authority" in verifier
+    logs = (root / "scripts/verify_logs.py").read_text(encoding="utf-8")
+    assert "unsigned_sha256" in logs
 
 
 def test_build_release_builds_the_runtime_before_sidecar_and_app() -> None:
