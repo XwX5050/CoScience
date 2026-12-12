@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
+from app import observability
 from app.config import Settings
 from app.db import Database
 from app.errors import CoScienceError
@@ -512,6 +513,52 @@ async def test_card_failure_redacts_compound_credential_keys(error_env, monkeypa
         view = task_detail(session, task.id)
     api_step = next(item for item in view["steps"] if item["id"] == step.id)
     assert "plain-credential" not in _serialized(api_step["detail"])
+
+
+async def test_card_failure_redacts_raw_content_keys_in_sqlite_api_and_log(error_env, monkeypatch) -> None:
+    runner, db, settings = error_env
+    monkeypatch.setattr(observability, "_LOGGER", observability.JsonlLogger(settings.log_dir))
+    task = _enqueue(runner, [DOCS[0]])
+    markers = {
+        "provider_body": "RAW-PROVIDER-BODY",
+        "evidence_text": "RAW-EVIDENCE-TEXT",
+        "raw_prompt": "RAW-PROMPT",
+        "provider_response": "RAW-PROVIDER-RESPONSE",
+    }
+
+    async def fake_generate(db_arg, gateway_arg, *, project_id, document_id, **kwargs):
+        raise CoScienceError("MODEL_SCHEMA_VIOLATION", detail={"violations": [{"nested": markers}]})
+
+    monkeypatch.setattr(tasks_module, "generate_paper_card", fake_generate)
+    await asyncio.wait_for(
+        runner._run_card(task.id, _step_view(db, task.id, "card", DOCS[0]), None, {}, None, None),
+        timeout=5,
+    )
+
+    expected = {key: "[redacted]" for key in markers}
+    step = _step_row(db, task.id, "card", DOCS[0])
+    assert step.detail_json["violations"][0]["nested"] == expected
+    sqlite_text = _serialized(step.detail_json)
+    for marker in markers.values():
+        assert marker not in sqlite_text
+
+    with db.session() as session:
+        view = task_detail(session, task.id)
+    api_step = next(item for item in view["steps"] if item["id"] == step.id)
+    assert api_step["detail"]["violations"][0]["nested"] == expected
+    api_text = _serialized(api_step["detail"])
+    for marker in markers.values():
+        assert marker not in api_text
+
+    log_path = settings.log_dir / "sidecar.jsonl"
+    assert log_path.exists()
+    records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    card_logs = [record for record in records if record.get("event") == "task.card_failed"]
+    assert card_logs
+    log_text = json.dumps(card_logs[-1], ensure_ascii=False)
+    for marker in markers.values():
+        assert marker not in log_text
+    assert "[redacted]" in log_text
 
 
 async def test_matrix_failure_redacts_compound_credential_keys(error_env, monkeypatch) -> None:

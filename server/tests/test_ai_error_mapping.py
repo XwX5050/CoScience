@@ -565,3 +565,69 @@ def test_compound_credential_keys_redact_their_whole_value() -> None:
     nested = public["violations"][0]["nested"]
     assert nested
     assert all(value == "[redacted]" for value in nested.values())
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "provider_body",
+        "provider_response",
+        "provider_message",
+        "provider_payload",
+        "provider_error_message",
+        "evidence_text",
+        "evidence_quote",
+        "evidence_content",
+        "raw_prompt",
+        "raw_response",
+        "raw_provider_body",
+        "raw_evidence_text",
+        "raw_model_response",
+        "prompt_text",
+        "response_body",
+        "response_text",
+        "quote_raw",
+        "page_text",
+        "page_content",
+        "messages",
+        "message",
+        "system_prompt",
+        "system_message",
+        "raw_body",
+        "request_body",
+        "body",
+        "response",
+        "text",
+        "quote",
+        "content",
+        "payload",
+        "model_output_text",
+    ],
+)
+def test_compound_content_keys_redact_their_whole_value(key: str) -> None:
+    marker = "RAW-CONTENT-MARKER"
+    raw = {"violations": [{"nested": {key: marker}}]}
+    public = sanitize_error_detail(raw)
+    assert marker not in repr(public)
+    nested = public["violations"][0]["nested"]
+    assert nested[key] == "[redacted]"
+
+
+def test_content_key_detection_keeps_safe_fields() -> None:
+    raw = {
+        "stage": "paper_card",
+        "group_key": "template:0",
+        "status": "partial",
+        "matrix_status": "complete",
+        "document_id": "doc_1",
+        "evidence_ids": ["ev_1"],
+        "verified": False,
+        "structure_ok": True,
+        "documents": 2,
+        "dimensions": 7,
+        "has_reasoning_content": True,
+        "content_hash": "0" * 64,
+        "content_type": "application/pdf",
+        "text_layer_ratio": 0.9,
+    }
+    assert sanitize_error_detail(raw, allowed_keys=set(raw)) == raw

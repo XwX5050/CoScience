@@ -189,6 +189,9 @@ _CREDENTIAL_ASSIGNMENT = re.compile(
 )
 # Content that must never be copied out of an error detail, even under a
 # whitelisted key. Keys are compared after removing separators and lowercasing.
+# Exact names are listed for clarity; the suffix/component rules below also
+# cover compound forms such as provider_body, evidence_text, raw_prompt and
+# provider_response.
 _CONTENT_KEYS: frozenset[str] = frozenset(
     {
         "text",
@@ -199,10 +202,78 @@ _CONTENT_KEYS: frozenset[str] = frozenset(
         "prompttext",
         "systemprompt",
         "providermessage",
+        "providerbody",
+        "providerresponse",
+        "providerpayload",
         "rawbody",
+        "rawprompt",
+        "rawresponse",
+        "rawproviderbody",
+        "evidencetext",
+        "evidencequote",
+        "evidencecontent",
+        "rawevidencetext",
         "body",
         "response",
+        "message",
         "messages",
+        "payload",
+        "responsebody",
+        "pagetext",
+    }
+)
+_CONTENT_SUFFIXES: tuple[str, ...] = (
+    "text",
+    "quote",
+    "quoteraw",
+    "content",
+    "prompt",
+    "prompttext",
+    "body",
+    "response",
+    "message",
+    "messages",
+    "payload",
+)
+_CONTENT_COMPONENTS: frozenset[str] = frozenset(
+    {
+        "text",
+        "quote",
+        "content",
+        "prompt",
+        "body",
+        "response",
+        "message",
+        "messages",
+        "payload",
+    }
+)
+# Identifier/metric names that happen to contain a content word are safe.
+_CONTENT_SAFE_SUFFIXES: tuple[str, ...] = (
+    "id",
+    "ids",
+    "hash",
+    "type",
+    "length",
+    "size",
+    "bytes",
+    "count",
+    "ratio",
+    "status",
+    "ok",
+    "verified",
+    "code",
+    "name",
+    "version",
+    "index",
+    "ms",
+    "at",
+)
+_CONTENT_SAFE_KEYS: frozenset[str] = frozenset(
+    {
+        "hasreasoningcontent",
+        "contenthash",
+        "contenttype",
     }
 )
 _SAFE_REASON_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -603,8 +674,26 @@ def _is_sensitive_key(key: Any) -> bool:
     return bool(parts & _SENSITIVE_KEY_COMPONENTS)
 
 
+def _is_content_key(key: Any) -> bool:
+    normalized = _normalized_key(key)
+    if normalized in _CONTENT_SAFE_KEYS:
+        return False
+    if normalized in _CONTENT_KEYS:
+        return True
+    if any(normalized.endswith(suffix) for suffix in _CONTENT_SAFE_SUFFIXES):
+        return False
+    if any(normalized.endswith(suffix) for suffix in _CONTENT_SUFFIXES):
+        return True
+    parts = {
+        _KEY_SEPARATORS.sub("", part.lower())
+        for part in re.split(r"[^A-Za-z0-9]+", _stringify(key))
+        if part
+    }
+    return bool(parts & _CONTENT_COMPONENTS)
+
+
 def _sanitize_keyed_value(key: Any, value: Any, depth: int = 0) -> Any:
-    if _is_sensitive_key(key) or _normalized_key(key) in _CONTENT_KEYS:
+    if _is_sensitive_key(key) or _is_content_key(key):
         return "[redacted]"
     return _sanitize_value(value, depth)
 
@@ -774,7 +863,7 @@ def sanitize_error_detail(
     for key, value in raw.items():
         if not isinstance(key, str) or key not in allowed:
             continue
-        if _is_sensitive_key(key) or _normalized_key(key) in _CONTENT_KEYS:
+        if _is_sensitive_key(key) or _is_content_key(key):
             cleaned[key] = "[redacted]"
             continue
         sanitized = _sanitize_allowed_field(key, value, service_diagnostics=service_diagnostics)
@@ -784,7 +873,7 @@ def sanitize_error_detail(
         for key, value in fallbacks.items():
             if not isinstance(key, str) or key in cleaned or key not in allowed:
                 continue
-            if _is_sensitive_key(key) or _normalized_key(key) in _CONTENT_KEYS:
+            if _is_sensitive_key(key) or _is_content_key(key):
                 cleaned[key] = "[redacted]"
                 continue
             sanitized = _sanitize_allowed_field(key, value, service_diagnostics=service_diagnostics)
