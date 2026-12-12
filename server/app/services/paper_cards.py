@@ -940,6 +940,22 @@ def _checkpoint_card_results(
     return summary, fields
 
 
+async def _await_with_deadline(awaitable: Any, deadline_at: dt.datetime | None) -> Any:
+    """Never let one structured call outlive the task's remaining budget."""
+    if deadline_at is None:
+        return await awaitable
+    deadline = deadline_at if deadline_at.tzinfo is not None else deadline_at.replace(tzinfo=dt.UTC)
+    remaining = (deadline - dt.datetime.now(dt.UTC)).total_seconds()
+    if remaining <= 0.1:
+        if asyncio.iscoroutine(awaitable):
+            awaitable.close()
+        raise CoScienceError("DEADLINE_EXCEEDED")
+    try:
+        return await asyncio.wait_for(awaitable, timeout=remaining)
+    except TimeoutError:
+        raise CoScienceError("DEADLINE_EXCEEDED") from None
+
+
 async def _execute_card_group(
     ctx: _CardGroupContext,
     plan: GroupPlan,
@@ -977,18 +993,21 @@ async def _execute_card_group(
                 raise CoScienceError("DEADLINE_EXCEEDED")
         attempts += 1
         try:
-            result = await ctx.gateway.complete_structured(
-                ctx.contract,
-                group_payload,
-                alias_map=ctx.alias_map.as_dict(),
-                project_id=ctx.project_id,
-                run_id=ctx.run_id,
-                task_step_id=ctx.task_step_id,
-                group_key=plan.group_key,
-                deadline_at=ctx.deadline_at,
-                **({"fault": ctx.fault} if ctx.fault else {}),
-                cancel_event=ctx.cancel_event,
-                length_recovery=plan.length_recovery,
+            result = await _await_with_deadline(
+                ctx.gateway.complete_structured(
+                    ctx.contract,
+                    group_payload,
+                    alias_map=ctx.alias_map.as_dict(),
+                    project_id=ctx.project_id,
+                    run_id=ctx.run_id,
+                    task_step_id=ctx.task_step_id,
+                    group_key=plan.group_key,
+                    deadline_at=ctx.deadline_at,
+                    **({"fault": ctx.fault} if ctx.fault else {}),
+                    cancel_event=ctx.cancel_event,
+                    length_recovery=plan.length_recovery,
+                ),
+                ctx.deadline_at,
             )
             if not isinstance(result, dict):
                 raise _card_group_violation(
