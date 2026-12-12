@@ -100,6 +100,7 @@ class FauxProvider:
         self.cancel_marker = cancel_marker
         self.authorization: str | None = None
         self.custom_header: str | None = None
+        self.seen_headers: list[tuple[str | None, str | None]] = []
         self.requests = 0
         provider = self
 
@@ -119,6 +120,7 @@ class FauxProvider:
                 provider.requests += 1
                 provider.authorization = self.headers.get("Authorization")
                 provider.custom_header = self.headers.get("X-Canary")
+                provider.seen_headers.append((provider.authorization, provider.custom_header))
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -462,15 +464,30 @@ def main() -> int:
             provider.authorization == f"Bearer {canary_key}",
             "faux provider saw Authorization: Bearer <canary key>" if provider.authorization == f"Bearer {canary_key}" else "faux provider did not receive the canary key",
         )
-        header_delivered = provider.custom_header == canary_header
-        record(
-            "header_reached_provider",
-            True,
-            "faux provider saw the canary header"
-            if header_delivered
-            else "unverified: runtime 未把配置 headers 转发给 provider（M16/Tower finding）；canary 仍不得落盘",
+        agent_request = dict(generate)
+        agent_request.update(
+            {
+                "request_id": "air_canary_agent",
+                "stage": "chat",
+                "contract_version": "chat.agent_v1",
+                "mode": "agent",
+                "stream": False,
+                "system_prompt": "必须调用 submit_keywords 提交关键词。",
+                "agent": {"finish_tool": "submit_keywords", "max_steps": 2},
+            }
         )
-
+        status, agent_result = http_json(
+            "POST", ai_port, "/v1/generate", {"X-CoScience-AI-Token": ai_token}, agent_request
+        )
+        agent_text = json.dumps(agent_result, ensure_ascii=False)
+        record(
+            "agent_generation_ok",
+            status == 200
+            and agent_result.get("ok") is True
+            and agent_result.get("result", {}).get("arguments", {}).get("keywords") == ["canary", "audit"],
+            agent_text[:400],
+        )
+        record("agent_response_hides_secrets", canary_key not in agent_text and canary_header not in agent_text)
         cancel = dict(generate)
         cancel.update(
             {
@@ -524,6 +541,17 @@ def main() -> int:
             return state_payload.get("state") in {"cancelled", "completed", "failed"}
         record("cancel_reconciled", wait_for(terminal, 10), json.dumps(state_payload)[:300])
         record("cancel_has_no_secrets", canary_key not in json.dumps(state_payload) and canary_header not in json.dumps(state_payload))
+
+        every_call_has_header = bool(provider.seen_headers) and all(
+            custom == canary_header for _, custom in provider.seen_headers
+        )
+        record(
+            "header_reached_provider",
+            every_call_has_header,
+            f"{len(provider.seen_headers)} upstream calls each carried the unique X-Canary header"
+            if every_call_has_header
+            else "at least one upstream call was missing the unique X-Canary header",
+        )
 
         command = python_command()
         if command is None:

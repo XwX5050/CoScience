@@ -319,6 +319,7 @@ def test_structured_generation_returns_tool_arguments(runtime: Runtime) -> None:
     text = json.dumps(payload)
     assert CANARY_KEY not in text and CANARY_HEADER not in text
     assert runtime.provider.authorization == f"Bearer {CANARY_KEY}"
+    assert runtime.provider.custom_header == CANARY_HEADER
 
 
 def test_sse_stream_has_one_terminal_done(runtime: Runtime) -> None:
