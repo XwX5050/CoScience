@@ -309,13 +309,11 @@ def test_cross_side_evidence_never_surfaces_as_real_difference(client: httpx.Cli
         json={"document_ids": docs, "faults": {"matrix": "cross_side_evidence"}},
     )
     task = wait_task(client, response.json()["task_id"])
-    matrix_ref = client.get(f"/api/v1/projects/{project_id}").json()["matrix"]
-    matrix = client.get(f"/api/v1/matrices/{matrix_ref['id']}").json()
-    for group in matrix["difference_groups"]:
-        for side in group["sides"]:
-            for evidence_id in side["evidence_ids"]:
-                assert client.get(f"/api/v1/evidence/{evidence_id}").json()["document_id"] == side["document_id"]
-    assert task["state"] in ("complete", "partial")
+    matrix_step = next(step for step in task["steps"] if step["stage"] == "matrix")
+    assert matrix_step["state"] == "failed", task
+    assert matrix_step["error_code"] == "MODEL_SCHEMA_VIOLATION", matrix_step
+    # A cross-paper side is rejected at the group boundary, never published.
+    assert client.get(f"/api/v1/projects/{project_id}").json()["matrix"] is None
 
 
 # --------------------------------------------------------------------------
