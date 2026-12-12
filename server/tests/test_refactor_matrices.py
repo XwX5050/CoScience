@@ -12,6 +12,7 @@ import pathlib
 from typing import Any
 
 import httpx
+import pytest
 from sqlalchemy import event, func, select
 
 from app.errors import CoScienceError
@@ -32,6 +33,7 @@ from app.services.analysis import SUMMARY_SLOTS, generate_matrix, generate_paper
 from app.services.evidence import build_evidence_id
 from app.services.matrices import MATRIX_SCHEMA
 from tests.conftest import import_corpus, wait_task
+from tests.test_ai_card_matrix_integration import card_group_arguments, matrix_group_arguments
 
 FIELDS = [
     {"key": "core_claim", "label": "核心论点", "source": "body", "depends_on": []},
@@ -90,6 +92,8 @@ class _ScriptedGateway:
     def __init__(self) -> None:
         self.card_calls = 0
         self.matrix_calls = 0
+        self.matrix_group_calls = 0
+        self._matrix_generation_open = False
         self.matrix_payloads: list[dict[str, Any]] = []
         self.alias_maps: list[dict[str, str]] = []
         self.matrix_builder = None
@@ -118,6 +122,53 @@ class _ScriptedGateway:
         if self.matrix_builder is not None:
             return self.matrix_builder(payload)
         return _default_matrix(payload)
+
+    async def complete_structured(self, contract, payload, **kwargs):
+        group = payload["group"]
+        alias_map = dict(kwargs.get("alias_map") or {})
+        if contract.stage == "paper_card":
+            self.card_calls += 1
+            aliases = [item["alias"] for item in payload.get("evidence", []) if item.get("alias")]
+            fields = [field["key"] for field in payload["template"]["fields"]]
+            raw = {
+                "_meta": {"model_id": "card-fake", "prompt_hash": "card-hash", "provider_mode": "mock", "model_call_id": "mc-card"},
+                "schema_version": "1.0",
+                "document_id": payload.get("document_id"),
+                "summary_sentences": [
+                    {"slot": slot, "text": f"{slot} 的句子。", "evidence_ids": aliases[:1], "statement_type": "direct", "verification_note": ""}
+                    for slot in SUMMARY_SLOTS
+                ],
+                **{
+                    field: [{"text": f"{field} 的内容。", "evidence_ids": aliases[:1], "statement_type": "direct", "verification_note": ""}]
+                    for field in (
+                        "background_and_problem",
+                        "core_contribution",
+                        "theoretical_framework",
+                        "methods",
+                        "sample_and_data",
+                        "main_results",
+                        "conclusions",
+                        "limitations",
+                        "applicability",
+                    )
+                },
+                "template_fields": [
+                    {"key": key, "text": f"{key} 的卡片提取。", "evidence_ids": aliases[:1], "statement_type": "direct", "verification_note": ""}
+                    for key in fields
+                ],
+            }
+            return card_group_arguments(raw, group, payload)
+        if group["kind"] == "cells":
+            if not self._matrix_generation_open:
+                self.matrix_calls += 1
+                self._matrix_generation_open = True
+        else:
+            self._matrix_generation_open = False
+        self.matrix_group_calls += 1
+        self.matrix_payloads.append(copy.deepcopy(payload))
+        self.alias_maps.append(dict(alias_map))
+        raw = self.matrix_builder(payload) if self.matrix_builder is not None else _default_matrix(payload)
+        return matrix_group_arguments(raw, group)
 
 
 def _import_parsed(client: httpx.Client, project_id: str, path: pathlib.Path) -> str:
@@ -284,8 +335,10 @@ async def test_cross_paper_cell_evidence_is_rejected(client: httpx.Client, live_
 # ---------------------------------------------------------------------------
 
 
-async def test_difference_sides_are_deduplicated_by_document(client: httpx.Client, live_server, corpus: list[pathlib.Path]) -> None:
-    env = await _prepare(client, live_server, corpus, name="差异侧去重", fields=FIELDS)
+async def test_three_sided_difference_group_is_a_schema_violation(
+    client: httpx.Client, live_server, corpus: list[pathlib.Path]
+) -> None:
+    env = await _prepare(client, live_server, corpus, name="差异侧越界", fields=FIELDS)
 
     def builder(payload: dict[str, Any]) -> dict[str, Any]:
         result = _default_matrix(payload)
@@ -297,7 +350,7 @@ async def test_difference_sides_are_deduplicated_by_document(client: httpx.Clien
                 "dimension_key": "core_claim",
                 "relation": "genuine_difference",
                 "comparability": "comparable",
-                "rationale": "左侧重复出现。",
+                "rationale": "三侧超出契约。",
                 "sides": [
                     {"document_id": left["document_id"], "position": "A 第一次", "evidence_ids": left_aliases[:1]},
                     {"document_id": left["document_id"], "position": "A 第二次", "evidence_ids": left_aliases[1:2] or left_aliases[:1]},
@@ -308,18 +361,17 @@ async def test_difference_sides_are_deduplicated_by_document(client: httpx.Clien
         return result
 
     env["gateway"].matrix_builder = builder
-    result = await _generate(client, env)
-    groups = _matrix_view(client, result["matrix_id"])["difference_groups"]
-    assert len(groups) == 1, groups
-    sides = groups[0]["sides"]
-    assert [side["document_id"] for side in sides] == env["documents"]
-    assert [side["position"] for side in sides] == ["A 第一次", "B 唯一"]
+    before = _count(env["db"], Matrix)
+    with pytest.raises(CoScienceError) as excinfo:
+        await _generate(client, env)
+    assert excinfo.value.code == "MODEL_SCHEMA_VIOLATION"
+    assert _count(env["db"], Matrix) == before
 
 
-async def test_zero_side_group_is_skipped_and_single_insufficient_side_is_kept(
+async def test_one_sided_difference_group_is_a_schema_violation(
     client: httpx.Client, live_server, corpus: list[pathlib.Path]
 ) -> None:
-    env = await _prepare(client, live_server, corpus, name="零边差异组", fields=FIELDS)
+    env = await _prepare(client, live_server, corpus, name="单边差异组", fields=FIELDS)
 
     def builder(payload: dict[str, Any]) -> dict[str, Any]:
         result = _default_matrix(payload)
@@ -327,30 +379,21 @@ async def test_zero_side_group_is_skipped_and_single_insufficient_side_is_kept(
         left_alias = next(item["alias"] for item in left.get("evidence", []) if item.get("alias"))
         result["difference_groups"] = [
             {
-                "dimension_key": "limitation",
-                "relation": "genuine_difference",
-                "comparability": "comparable",
-                "rationale": "没有任何一侧，必须跳过。",
-                "sides": [],
-            },
-            {
                 "dimension_key": "core_claim",
                 "relation": "insufficient_evidence",
                 "comparability": "limited",
                 "rationale": "只有一侧可比较。",
                 "sides": [{"document_id": left["document_id"], "position": "单边立场", "evidence_ids": [left_alias]}],
-            },
+            }
         ]
         return result
 
     env["gateway"].matrix_builder = builder
-    result = await _generate(client, env)
-    groups = _matrix_view(client, result["matrix_id"])["difference_groups"]
-    assert [group["dimension_key"] for group in groups] == ["core_claim"], groups
-    assert groups[0]["relation"] == "insufficient_evidence"
-    assert len(groups[0]["sides"]) == 1
-    assert result["total_difference_groups"] == 1
-    assert result["difference_groups"] == 0
+    before = _count(env["db"], Matrix)
+    with pytest.raises(CoScienceError) as excinfo:
+        await _generate(client, env)
+    assert excinfo.value.code == "MODEL_SCHEMA_VIOLATION"
+    assert _count(env["db"], Matrix) == before
 
 
 # ---------------------------------------------------------------------------
@@ -362,35 +405,11 @@ def test_matrix_schema_declares_incomparable_relation() -> None:
     assert '"relation": "consistent|complementary|genuine_difference|conflict|incomparable"' in MATRIX_SCHEMA
 
 
-async def test_legacy_not_directly_comparable_relation_maps_to_incomparable(
-    client: httpx.Client, live_server, corpus: list[pathlib.Path]
-) -> None:
-    env = await _prepare(client, live_server, corpus, name="关系映射", fields=FIELDS)
+def test_legacy_not_directly_comparable_relation_maps_to_incomparable() -> None:
+    from app.services.matrices import normalize_relation
 
-    def builder(payload: dict[str, Any]) -> dict[str, Any]:
-        result = _default_matrix(payload)
-        left, right = payload["documents"][0], payload["documents"][1]
-        aliases = [item["alias"] for item in left.get("evidence", []) if item.get("alias")]
-        other = [item["alias"] for item in right.get("evidence", []) if item.get("alias")]
-        result["difference_groups"] = [
-            {
-                "dimension_key": "core_claim",
-                "relation": "not_directly_comparable",
-                "comparability": "not_directly_comparable",
-                "rationale": "研究对象不同，不可直接比较。",
-                "sides": [
-                    {"document_id": left["document_id"], "position": "左", "evidence_ids": aliases[:1]},
-                    {"document_id": right["document_id"], "position": "右", "evidence_ids": other[:1]},
-                ],
-            }
-        ]
-        return result
-
-    env["gateway"].matrix_builder = builder
-    result = await _generate(client, env)
-    groups = _matrix_view(client, result["matrix_id"])["difference_groups"]
-    assert len(groups) == 1, groups
-    assert groups[0]["relation"] == "incomparable"
+    assert normalize_relation("not_directly_comparable") == "incomparable"
+    assert normalize_relation("incomparable") == "incomparable"
 
 
 def test_no_raw_diagnostic_output_is_written() -> None:
@@ -594,17 +613,33 @@ async def test_legacy_card_semantics_prevents_old_cells_from_being_carried(
 # ---------------------------------------------------------------------------
 
 
-async def test_unknown_stance_is_clamped_and_reported_without_evidence_becomes_insufficient(
+async def test_unknown_stance_is_a_schema_violation(
     client: httpx.Client, live_server, corpus: list[pathlib.Path]
 ) -> None:
-    env = await _prepare(client, live_server, corpus, name="立场取值", fields=FIELDS)
+    env = await _prepare(client, live_server, corpus, name="非法立场", fields=FIELDS)
+
+    def builder(payload: dict[str, Any]) -> dict[str, Any]:
+        result = _default_matrix(payload)
+        result["cells"][0]["stance"] = "supported"
+        return result
+
+    env["gateway"].matrix_builder = builder
+    before = _count(env["db"], Matrix)
+    with pytest.raises(CoScienceError) as excinfo:
+        await _generate(client, env)
+    assert excinfo.value.code == "MODEL_SCHEMA_VIOLATION"
+    assert _count(env["db"], Matrix) == before
+
+
+async def test_reported_cell_without_evidence_is_downgraded_to_insufficient(
+    client: httpx.Client, live_server, corpus: list[pathlib.Path]
+) -> None:
+    env = await _prepare(client, live_server, corpus, name="缺证据立场", fields=FIELDS)
 
     def builder(payload: dict[str, Any]) -> dict[str, Any]:
         result = _default_matrix(payload)
         documents = payload["documents"]
         for cell in result["cells"]:
-            if cell["document_id"] == documents[0]["document_id"] and cell["dimension_key"] == "core_claim":
-                cell["stance"] = "supported"
             if cell["document_id"] == documents[1]["document_id"] and cell["dimension_key"] == "core_claim":
                 cell["stance"] = "reported"
                 cell["evidence_ids"] = []
@@ -616,23 +651,23 @@ async def test_unknown_stance_is_clamped_and_reported_without_evidence_becomes_i
         (cell["document_id"], cell["dimension_key"]): cell
         for cell in _matrix_view(client, result["matrix_id"])["cells"]
     }
-    assert cells[(env["documents"][0], "core_claim")]["stance"] == "insufficient_evidence"
     assert cells[(env["documents"][1], "core_claim")]["stance"] == "insufficient_evidence"
 
 
-async def test_not_reported_cell_clears_text_and_evidence(client: httpx.Client, live_server, corpus: list[pathlib.Path]) -> None:
+async def test_not_reported_cell_is_stored_empty(
+    client: httpx.Client, live_server, corpus: list[pathlib.Path]
+) -> None:
     fields = [*FIELDS, {"key": "unreported_probe", "label": "未测量维度", "source": "body", "depends_on": []}]
-    env = await _prepare(client, live_server, corpus, name="未报告清空", fields=fields)
+    env = await _prepare(client, live_server, corpus, name="未报告空值", fields=fields)
 
     def builder(payload: dict[str, Any]) -> dict[str, Any]:
         result = _default_matrix(payload)
         document = payload["documents"][0]
-        alias = next(item["alias"] for item in document.get("evidence", []) if item.get("alias"))
         for cell in result["cells"]:
             if cell["document_id"] == document["document_id"] and cell["dimension_key"] == "unreported_probe":
                 cell["stance"] = "not_reported"
-                cell["text"] = "这段文本不应被保留。"
-                cell["evidence_ids"] = [alias]
+                cell["text"] = ""
+                cell["evidence_ids"] = []
         return result
 
     env["gateway"].matrix_builder = builder
@@ -646,3 +681,28 @@ async def test_not_reported_cell_clears_text_and_evidence(client: httpx.Client, 
     assert cell["text"] == ""
     assert cell["evidence_ids"] == []
     assert cell["evidence_count"] == 0
+
+
+async def test_not_reported_cell_with_text_is_a_schema_violation(
+    client: httpx.Client, live_server, corpus: list[pathlib.Path]
+) -> None:
+    fields = [*FIELDS, {"key": "unreported_probe", "label": "未测量维度", "source": "body", "depends_on": []}]
+    env = await _prepare(client, live_server, corpus, name="未报告带文本", fields=fields)
+
+    def builder(payload: dict[str, Any]) -> dict[str, Any]:
+        result = _default_matrix(payload)
+        document = payload["documents"][0]
+        alias = next(item["alias"] for item in document.get("evidence", []) if item.get("alias"))
+        for cell in result["cells"]:
+            if cell["document_id"] == document["document_id"] and cell["dimension_key"] == "unreported_probe":
+                cell["stance"] = "not_reported"
+                cell["text"] = "这段文本不应被保留。"
+                cell["evidence_ids"] = [alias]
+        return result
+
+    env["gateway"].matrix_builder = builder
+    before = _count(env["db"], Matrix)
+    with pytest.raises(CoScienceError) as excinfo:
+        await _generate(client, env)
+    assert excinfo.value.code == "MODEL_SCHEMA_VIOLATION"
+    assert _count(env["db"], Matrix) == before

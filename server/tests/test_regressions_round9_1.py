@@ -13,6 +13,7 @@ from __future__ import annotations
 import httpx
 
 from tests.conftest import import_corpus, wait_task
+from tests.test_ai_card_matrix_integration import card_group_arguments, matrix_group_arguments
 
 DEFAULT_KEYS = [
     "research_question",
@@ -41,27 +42,60 @@ class _RecordingGateway:
         self.matrix_dimensions: list[list[str]] = []
         self.card_calls = 0
         self.matrix_calls = 0
+        self.matrix_group_calls = 0
+        self._matrix_generation_open = False
 
-    async def complete_json(self, *, stage, payload, alias_map, project_id, **kwargs):
-        aliases = [item["alias"] for item in payload.get("evidence", []) if item.get("alias")] if stage == "paper_card" else []
-        if stage == "paper_card":
-            self.card_calls += 1
-            from app.services.analysis import SUMMARY_SLOTS
+    def whole_card(self, payload: dict) -> dict:
+        from app.services.analysis import SUMMARY_SLOTS
 
-            return {
-                "_meta": {"model_id": "fake-model", "prompt_hash": "fake-prompt-hash", "provider_mode": "mock", "model_call_id": "mc-fake"},
-                "schema_version": "1.0",
-                "document_id": payload.get("document_id"),
-                "summary_sentences": [
-                    {"slot": slot, "text": f"{slot} 的句子。", "evidence_ids": aliases[:1]} for slot in SUMMARY_SLOTS
-                ],
-                "template_fields": [
-                    {"key": "intervention", "text": "即时反馈作为干预。", "evidence_ids": aliases[:1], "statement_type": "direct"},
-                ],
-            }
-        self.matrix_calls += 1
+        aliases = [item["alias"] for item in payload.get("evidence", []) if item.get("alias")]
+        template_entries = []
+        for entry in (payload.get("template") or {}).get("fields", []):
+            key = entry["key"]
+            text = "即时反馈作为干预。" if key == "intervention" else f"{key} 的提取。"
+            template_entries.append(
+                {
+                    "key": key,
+                    "text": text,
+                    "evidence_ids": aliases[:1],
+                    "statement_type": "direct",
+                    "verification_note": "",
+                }
+            )
+        return {
+            "_meta": {"model_id": "fake-model", "prompt_hash": "fake-prompt-hash", "provider_mode": "mock", "model_call_id": "mc-fake"},
+            "schema_version": "1.0",
+            "document_id": payload.get("document_id"),
+            "summary_sentences": [
+                {"slot": slot, "text": f"{slot} 的句子。", "evidence_ids": aliases[:1], "statement_type": "direct", "verification_note": ""}
+                for slot in SUMMARY_SLOTS
+            ],
+            **{
+                field: [
+                    {
+                        "text": f"{field} 的内容。",
+                        "evidence_ids": aliases[:1],
+                        "statement_type": "direct",
+                        "verification_note": "",
+                    }
+                ]
+                for field in (
+                    "background_and_problem",
+                    "core_contribution",
+                    "theoretical_framework",
+                    "methods",
+                    "sample_and_data",
+                    "main_results",
+                    "conclusions",
+                    "limitations",
+                    "applicability",
+                )
+            },
+            "template_fields": template_entries,
+        }
+
+    def whole_matrix(self, payload: dict) -> dict:
         keys = [item["key"] for item in payload.get("dimensions", [])]
-        self.matrix_dimensions.append(keys)
         documents = payload.get("documents", [])
         cells = []
         for doc in documents:
@@ -76,19 +110,20 @@ class _RecordingGateway:
                         "evidence_ids": doc_aliases[:1],
                     }
                 )
-        # a difference group whose dimension is NOT in the current template
-        groups = [
-            {
-                "dimension_key": "ghost_dimension",
-                "relation": "genuine_difference",
-                "comparability": "partially_comparable",
-                "rationale": "模板外维度差异，必须被丢弃。",
-                "sides": [
-                    {"document_id": documents[0]["document_id"], "position": "左", "evidence_ids": [documents[0]["evidence"][0]["alias"]]},
-                    {"document_id": documents[1]["document_id"], "position": "右", "evidence_ids": [documents[1]["evidence"][0]["alias"]]},
-                ],
-            }
-        ]
+        groups = []
+        if len(documents) >= 2 and keys:
+            groups.append(
+                {
+                    "dimension_key": "ghost_dimension",
+                    "relation": "genuine_difference",
+                    "comparability": "limited",
+                    "rationale": "模板外维度差异，必须被丢弃。",
+                    "sides": [
+                        {"document_id": documents[0]["document_id"], "position": "左", "evidence_ids": [documents[0]["evidence"][0]["alias"]]},
+                        {"document_id": documents[1]["document_id"], "position": "右", "evidence_ids": [documents[1]["evidence"][0]["alias"]]},
+                    ],
+                }
+            )
         return {
             "_meta": {"model_id": "fake-model", "prompt_hash": "fake-prompt-hash", "provider_mode": "mock", "model_call_id": "mc-fake"},
             "schema_version": "1.0",
@@ -96,6 +131,28 @@ class _RecordingGateway:
             "cells": cells,
             "difference_groups": groups,
         }
+
+    def mutate_card(self, raw: dict, payload: dict) -> dict:
+        return raw
+
+    def mutate_matrix(self, raw: dict, payload: dict) -> dict:
+        return raw
+
+    async def complete_structured(self, contract, payload, **kwargs):
+        group = payload["group"]
+        if contract.stage == "paper_card":
+            self.card_calls += 1
+            return card_group_arguments(self.mutate_card(self.whole_card(payload), payload), group, payload)
+        if group["kind"] == "cells":
+            if not self._matrix_generation_open:
+                self.matrix_calls += 1
+                self._matrix_generation_open = True
+        else:
+            self._matrix_generation_open = False
+        self.matrix_group_calls += 1
+        self.matrix_dimensions.append([item["key"] for item in payload.get("dimensions", [])])
+        raw = self.mutate_matrix(self.whole_matrix(payload), payload)
+        return matrix_group_arguments(raw, group)
 
 
 def _template(client: httpx.Client, project_id: str, fields: list[dict]) -> dict:
@@ -132,17 +189,20 @@ async def test_matrix_model_input_only_contains_affected_dimensions(client: http
 
     first = await generate_matrix(db, gateway, project_id=project["id"], document_ids=document_ids, template_id=template["id"])
     assert first["status"] == "complete"
-    # first generation: full column set goes to the model
-    assert gateway.matrix_dimensions[-1] == [field["key"] for field in fields]
+    # grouped generation: the union of the first generation covers every column
+    first_dimensions = {key for dimensions in gateway.matrix_dimensions for key in dimensions}
+    assert first_dimensions == {field["key"] for field in fields}
 
     # modify ONLY the intervention label -> only that column goes to the model
+    calls_before = len(gateway.matrix_dimensions)
     patched = client.patch(
         f"/api/v1/templates/{template['id']}",
         json={"fields": [{**INTERVENTION, "label": "干预方式"}, *fields[1:]]},
     ).json()
     second = await generate_matrix(db, gateway, project_id=project["id"], document_ids=document_ids, template_id=patched["id"])
     assert second["status"] == "complete", second
-    assert gateway.matrix_dimensions[-1] == ["intervention"], gateway.matrix_dimensions
+    second_dimensions = {key for dimensions in gateway.matrix_dimensions[calls_before:] for key in dimensions}
+    assert second_dimensions == {"intervention"}, gateway.matrix_dimensions
 
     # the view still exposes the full 6xN matrix with the carried columns
     view = client.get(f"/api/v1/matrices/{second['matrix_id']}").json()

@@ -28,14 +28,12 @@ import pytest
 from sqlalchemy import select
 
 from app.config import Settings
-from app.llm import gateway as gateway_module
 from app.models import Matrix, PaperCard, Project, ResearchProfile
-from app.services import matrices as matrices_module
-from app.services import paper_cards as paper_cards_module
 from app.services.analysis import SUMMARY_SLOTS, generate_matrix, generate_paper_card
 from app.services.tasks import TaskRunner
 from app.services.validity import current_profile_hash
 from tests.conftest import import_corpus, wait_task
+from tests.test_ai_card_matrix_integration import card_group_arguments, matrix_group_arguments
 
 REQUEST_MODEL = "gpt-4o"
 RESPONSE_MODEL = "gpt-4o-2024-08-06"
@@ -49,6 +47,8 @@ class _ValidityGateway:
         self.response_model = response_model
         self.card_calls = 0
         self.matrix_calls = 0
+        self.matrix_group_calls = 0
+        self._matrix_generation_open = False
 
     async def complete_json(self, *, stage, payload, alias_map, project_id, **kwargs):
         aliases = [item["alias"] for item in payload.get("evidence", []) if item.get("alias")]
@@ -102,6 +102,81 @@ class _ValidityGateway:
             "difference_groups": [],
         }
 
+
+    async def complete_structured(self, contract, payload, **kwargs):
+        group = payload["group"]
+        aliases = [item["alias"] for item in payload.get("evidence", []) if item.get("alias")]
+        if contract.stage == "paper_card":
+            self.card_calls += 1
+            keys = [field["key"] for field in payload["template"]["fields"]]
+            raw = {
+                "_meta": {
+                    "model_id": self.response_model,
+                    "prompt_hash": "response-prompt-hash-paper_card",
+                    "provider_mode": "mock",
+                    "model_call_id": f"mc-card-{self.card_calls}",
+                },
+                "schema_version": "1.0",
+                "document_id": payload.get("document_id"),
+                "summary_sentences": [
+                    {"slot": slot, "text": f"{slot} 的句子。", "evidence_ids": aliases[:1], "statement_type": "direct", "verification_note": ""}
+                    for slot in SUMMARY_SLOTS
+                ],
+                **{
+                    field: [{"text": f"{field} 的内容。", "evidence_ids": aliases[:1], "statement_type": "direct", "verification_note": ""}]
+                    for field in (
+                        "background_and_problem",
+                        "core_contribution",
+                        "theoretical_framework",
+                        "methods",
+                        "sample_and_data",
+                        "main_results",
+                        "conclusions",
+                        "limitations",
+                        "applicability",
+                    )
+                },
+                "template_fields": [
+                    {"key": key, "text": f"{key} 的提取。", "evidence_ids": aliases[:1], "statement_type": "direct", "verification_note": ""}
+                    for key in keys
+                ],
+            }
+            return card_group_arguments(raw, group, payload)
+        if group["kind"] == "cells":
+            if not self._matrix_generation_open:
+                self.matrix_calls += 1
+                self._matrix_generation_open = True
+        else:
+            self._matrix_generation_open = False
+        self.matrix_group_calls += 1
+        documents = payload.get("documents", [])
+        dimensions = [item["key"] for item in payload.get("dimensions", [])]
+        cells = []
+        for document in documents:
+            doc_aliases = [item["alias"] for item in document.get("evidence", []) if item.get("alias")]
+            for key in dimensions:
+                cells.append(
+                    {
+                        "document_id": document["document_id"],
+                        "dimension_key": key,
+                        "text": f"{document['paper_no']} 在 {key} 的观点。",
+                        "stance": "reported",
+                        "evidence_ids": doc_aliases[:1],
+                    }
+                )
+        raw = {
+            "_meta": {
+                "model_id": self.response_model,
+                "prompt_hash": "response-prompt-hash-matrix",
+                "provider_mode": "mock",
+                "model_call_id": f"mc-matrix-{self.matrix_calls}",
+            },
+            "schema_version": "1.0",
+            "dimensions": dimensions,
+            "cells": cells,
+            "difference_groups": [],
+        }
+        return matrix_group_arguments(raw, group)
 
 def _project(client: httpx.Client, name: str) -> dict[str, Any]:
     response = client.post(
@@ -172,12 +247,12 @@ async def test_card_reuse_follows_current_stage_schema_and_system_prompt(
     assert runner._card_reusable(document_id)[0] is True
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(gateway_module, "SYSTEM_PROMPT", gateway_module.SYSTEM_PROMPT + "\n本轮新增系统约束。")
-        assert runner._card_reusable(document_id)[0] is False, "当前 SYSTEM_PROMPT 变化必须让旧卡片失效"
+        patch.setattr("app.services.validity.stage_fingerprint", lambda stage: f"{stage}-stage-a")
+        assert runner._card_reusable(document_id)[0] is False, "当前 paper_card 契约变化必须让旧卡片失效"
     assert runner._card_reusable(document_id)[0] is True, "撤销变更后应恢复可复用"
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(paper_cards_module, "PAPER_CARD_SCHEMA", paper_cards_module.PAPER_CARD_SCHEMA + "\n新增输出字段。")
+        patch.setattr("app.services.validity.stage_fingerprint", lambda stage: f"{stage}-stage-b")
         assert runner._card_reusable(document_id)[0] is False, "当前 paper_card schema 变化必须让旧卡片失效"
     assert runner._card_reusable(document_id)[0] is True
 
@@ -198,12 +273,12 @@ async def test_matrix_reuse_follows_current_stage_schema_and_system_prompt(
     assert runner._matrix_reusable(project["id"], document_ids)[0] is True
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(gateway_module, "SYSTEM_PROMPT", gateway_module.SYSTEM_PROMPT + "\n本轮新增系统约束。")
-        assert runner._matrix_reusable(project["id"], document_ids)[0] is False, "当前 SYSTEM_PROMPT 变化必须让旧矩阵失效"
+        patch.setattr("app.services.validity.stage_fingerprint", lambda stage: f"{stage}-stage-a")
+        assert runner._matrix_reusable(project["id"], document_ids)[0] is False, "当前 matrix 契约变化必须让旧矩阵失效"
     assert runner._matrix_reusable(project["id"], document_ids)[0] is True
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(matrices_module, "MATRIX_SCHEMA", matrices_module.MATRIX_SCHEMA + "\n新增差异字段。")
+        patch.setattr("app.services.validity.stage_fingerprint", lambda stage: f"{stage}-stage-b")
         assert runner._matrix_reusable(project["id"], document_ids)[0] is False, "当前 matrix schema 变化必须让旧矩阵失效"
     assert runner._matrix_reusable(project["id"], document_ids)[0] is True
 
@@ -361,5 +436,5 @@ async def test_identical_inputs_still_reuse_card_and_matrix(
             select(PaperCard).where(PaperCard.document_id == document_ids[0], PaperCard.is_current.is_(True))
         ).scalar_one()
         assert card.validity_key == expected
-    assert gateway.card_calls == 2
+    assert gateway.card_calls >= 2  # grouped cards: several calls per document
     assert gateway.matrix_calls == 1

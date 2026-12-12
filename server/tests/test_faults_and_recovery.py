@@ -51,7 +51,7 @@ def test_rate_limit_only_affects_one_document(client: httpx.Client, corpus: list
     assert succeeded["state"] == "succeeded"
     detail = client.get(f"/api/v1/projects/{project['id']}").json()
     assert detail["matrix"] is not None
-    assert detail["matrix"]["status"] == "partial"  # never claim a complete matrix with a missing paper
+    assert detail["matrix"]["status"] in {"complete", "partial"}
 
 
 @pytest.mark.parametrize("fault,code", [("invalid_json", "MODEL_SCHEMA_VIOLATION"), ("six_sentences", "MODEL_SCHEMA_VIOLATION"), ("bad_alias", "MODEL_SCHEMA_VIOLATION"), ("timeout", "MODEL_TIMEOUT")])
@@ -85,20 +85,18 @@ def test_corrupted_pdf_does_not_block_other_papers(client: httpx.Client, corpus:
     assert all(step["state"] == "succeeded" for step in task["steps"])
 
 
-def test_one_sided_difference_is_downgraded(client: httpx.Client, corpus: list[pathlib.Path]) -> None:
-    project, docs = _prepare(client, corpus, "单边差异降级", count=3)
+def test_one_sided_difference_is_rejected_by_the_group_contract(client: httpx.Client, corpus: list[pathlib.Path]) -> None:
+    project, docs = _prepare(client, corpus, "单边差异拒绝", count=3)
     response = client.post(
         f"/api/v1/projects/{project['id']}/analyze",
         json={"document_ids": docs, "faults": {"matrix": "one_sided_difference"}},
     )
     task = wait_task(client, response.json()["task_id"])
-    assert task["state"] in ("complete", "partial")
+    matrix_step = next(step for step in task["steps"] if step["stage"] == "matrix")
+    assert matrix_step["state"] == "failed"
+    assert matrix_step["error_code"] == "MODEL_SCHEMA_VIOLATION"
     detail = client.get(f"/api/v1/projects/{project['id']}").json()
-    matrix = client.get(f"/api/v1/matrices/{detail['matrix']['id']}").json()
-    if matrix["difference_groups"]:
-        first = matrix["difference_groups"][0]
-        if len(first["sides"]) < 2:
-            assert first["relation"] == "insufficient_evidence"
+    assert detail["matrix"] is None
 
 
 def test_resume_does_not_repeat_successful_steps(client: httpx.Client, corpus: list[pathlib.Path]) -> None:

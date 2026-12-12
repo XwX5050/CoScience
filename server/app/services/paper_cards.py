@@ -1,10 +1,10 @@
 """PaperCard generation: strict 5-sentence summary and structured extraction.
 
-All model output passes deterministic validation before it is stored: aliases
-must exist in the per-call whitelist and evidence must belong to the target
-paper. This module owns the single-paper card pipeline; cross-paper matrices
-live in :mod:`app.services.matrices` and shared session helpers in
-:mod:`app.services.analysis_shared`.
+The card is never requested as one JSON object. The first call and every
+following call is one group from :mod:`app.ai.grouping`: summary, standard
+field block, template block or a dependency wave. Each group has its own
+contract schema, checkpoint and model call; the card is assembled and published
+only after every group succeeded (design §8.5).
 """
 
 from __future__ import annotations
@@ -12,12 +12,22 @@ from __future__ import annotations
 import asyncio
 import copy
 import datetime as dt
-from dataclasses import dataclass
+import hashlib
+from dataclasses import dataclass, replace
 from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from ..ai.checkpoints import CheckpointStore
+from ..ai.contracts import ContractContext, get_contract
+from ..ai.grouping import (
+    GroupPlan,
+    bisect_card_group,
+    group_hash,
+    plan_card_groups,
+)
+from ..ai.schemas import canonical
 from ..db import Database
 from ..errors import CoScienceError
 from ..ids import new_id
@@ -555,110 +565,560 @@ def _card_payload(session: Session, project: Project, document: Document, alias_
         "evidence": evidence_payload,
     }
 
-_CARD_RECOVERY_GROUPS: list[tuple[str, ...]] = [
-    ("summary_sentences",),
-    tuple(CARD_FIELDS[:3]),
-    tuple(CARD_FIELDS[3:6]),
-    tuple(CARD_FIELDS[6:]),
-    ("template_fields",),
-]
+@dataclass(frozen=True)
+class _CardGroupContext:
+    gateway: ModelGateway
+    contract: Any
+    base_payload: dict[str, Any]
+    alias_map: AliasMap
+    document_id: str
+    project_id: str
+    run_id: str | None
+    task_step_id: str | None
+    fault: str | None
+    deadline_at: dt.datetime | None
+    cancel_event: asyncio.Event | None
+    checkpoint: CheckpointStore
+    fields: list[dict[str, Any]]
+    allowed_ids_by_field: dict[str, list[tuple[str, str]]]
+    template_digest: str
+    evidence_digest: str
+    model_id: str
 
-# Ordinary card metadata that a group may legitimately return. Group fields
-# and template_fields are deliberately absent: only the owning group may set
-# them, so one group can never overwrite or pollute another.
-_CARD_RECOVERY_METADATA = ("paper_no", "claims")
 
 
-def _recovery_schema(keys: list[str]) -> str:
-    return (
-        PAPER_CARD_SCHEMA
-        + "\n上述契约仅用于说明字段形状。本轮只能输出 document_id 和 generation_fields 列出的字段，"
-        + "不得输出其他字段；只有本轮明确包含 summary_sentences 时才生成恰好 5 句摘要。\n"
-        + "本轮字段：" + ", ".join(keys)
+def _card_group_violation(
+    *,
+    document_id: str,
+    message: str,
+    errors: list[str],
+) -> CoScienceError:
+    return CoScienceError(
+        "MODEL_SCHEMA_VIOLATION",
+        message=message,
+        detail={"errors": errors[:8]},
+        scope={"stage": "paper_card", "document_id": document_id},
     )
 
 
-async def _complete_card_in_groups(
-    gateway: ModelGateway,
-    *,
-    payload: dict[str, Any],
-    alias_map: AliasMap,
-    document_id: str,
-    project_id: str,
-    run_id: str | None,
-    task_step_id: str | None,
-    fault: str | None,
-    deadline_at: dt.datetime | None,
-    cancel_event: asyncio.Event | None,
-) -> tuple[dict[str, Any], dict[str, Any], int]:
-    """Recover a truncated first card response with bounded field groups.
+def _card_group_payload(ctx: _CardGroupContext, plan: GroupPlan) -> dict[str, Any]:
+    template = copy.deepcopy(ctx.base_payload.get("template") or {})
+    if plan.group_kind in ("template", "deps"):
+        wanted = set(plan.group_keys)
+        template["fields"] = [
+            {
+                **entry,
+                "depends_on_values": copy.deepcopy(plan.depends_on_values.get(entry["key"], {})),
+            }
+            for entry in ctx.base_payload["template"]["fields"]
+            if entry["key"] in wanted
+        ]
+        template["affected_fields"] = list(plan.group_keys)
+    else:
+        # Only the owning group may generate template fields; every other
+        # group receives an empty list so it cannot volunteer extras.
+        template["fields"] = []
+        template["affected_fields"] = []
+    return {**ctx.base_payload, "template": template, "group": plan.descriptor()}
 
-    Each group asks for one bounded slice of the card so no single response can
-    exhaust the output budget again. A group that is truncated anyway is not
-    retried: its MODEL_OUTPUT_TRUNCATED propagates unchanged. The original
-    payload is never mutated; every request gets its own top-level dict.
+
+def _card_group_hash(ctx: _CardGroupContext, plan: GroupPlan, group_payload: dict[str, Any]) -> str:
+    context = ContractContext(
+        stage="paper_card",
+        project_id=ctx.project_id,
+        document_ids=(ctx.document_id,),
+        alias_map=ctx.alias_map.as_dict(),
+        payload=group_payload,
+        group_key=plan.group_key,
+        template=group_payload.get("template"),
+        group_kind=plan.group_kind,
+        group_keys=plan.group_keys,
+    )
+    schema_hash = hashlib.sha256(canonical(ctx.contract.build_schema(context)).encode("utf-8")).hexdigest()
+    prompt_hash = hashlib.sha256(ctx.contract.system_prompt(context).encode("utf-8")).hexdigest()
+    return group_hash(
+        "paper_card",
+        contract_version=ctx.contract.version,
+        group_key=plan.group_key,
+        model_id=ctx.model_id,
+        prompt_hash=prompt_hash,
+        schema_hash=schema_hash,
+        document_id=ctx.document_id,
+        template_hash=ctx.template_digest,
+        evidence_digest=ctx.evidence_digest,
+        group_keys=list(plan.group_keys),
+        depends_on_values=plan.depends_on_values,
+    )
+
+
+def _validate_card_group_result(
+    ctx: _CardGroupContext,
+    plan: GroupPlan,
+    result: dict[str, Any],
+) -> dict[str, list[dict[str, Any]]]:
+    """Validate one group's arguments and return cleaned template values.
+
+    The runtime contract already checks the JSON shape. This layer enforces the
+    group boundary (only its own keys), resolves aliases/evidence IDs and keeps
+    wrong-source citations out of the final card. Template groups return their
+    cleaned key -> items map so a dependency wave can pass concrete values.
     """
-    raw: dict[str, Any] = {
-        "schema_version": "1.0",
-        "document_id": document_id,
-        "paper_no": payload.get("paper_no"),
-        "title": payload.get("title"),
-        "research_question": payload.get("research_question"),
-    }
-    meta: dict[str, Any] = {}
-    template_fields = list((payload.get("template") or {}).get("fields") or [])
-    call_count = 0
-    for keys in _CARD_RECOVERY_GROUPS:
-        if keys == ("template_fields",) and not template_fields:
-            raw["template_fields"] = []
-            continue
-        group_payload = {
-            **payload,
-            "generation_fields": list(keys),
-            "template": {
-                **(payload.get("template") or {}),
-                # Only the template group may generate template fields; every
-                # other group gets an empty list so it cannot volunteer extras.
-                "fields": copy.deepcopy(template_fields) if keys == ("template_fields",) else [],
-            },
-        }
-        group = await gateway.complete_json(
-            stage="paper_card",
-            payload=group_payload,
-            alias_map=alias_map.as_dict(),
-            project_id=project_id,
-            run_id=run_id,
-            task_step_id=task_step_id,
-            fault=fault,
-            deadline_at=deadline_at,
-            cancel_event=cancel_event,
-            extra_system=_recovery_schema(list(keys)),
+    if not isinstance(result, dict):
+        raise _card_group_violation(
+            document_id=ctx.document_id,
+            message="分组结果必须是对象。",
+            errors=[f"实际为 {type(result).__name__}"],
         )
-        call_count += 1
-        meta = group.pop("_meta", {})
-        if "document_id" in group and group["document_id"] != document_id:
-            # A present-but-different id (including an empty string) is a
-            # foreign card; an omitted id simply keeps the target id above.
-            raise CoScienceError(
-                "MODEL_SCHEMA_VIOLATION",
-                message="分组恢复返回了其他论文的 document_id，已拒绝写入。",
-                detail={"errors": [f"document_id 不匹配: {group['document_id']!r}"]},
-                scope={"stage": "paper_card", "document_id": document_id},
+    if result.get("document_id") != ctx.document_id:
+        raise _card_group_violation(
+            document_id=ctx.document_id,
+            message="分组结果返回了其他论文的 document_id，已拒绝写入。",
+            errors=[f"document_id 不匹配: {result.get('document_id')!r}"],
+        )
+    if plan.group_kind == "summary":
+        expected_keys = frozenset({"document_id", "summary_sentences"})
+    elif plan.group_kind == "fields":
+        expected_keys = frozenset({"document_id", "fields"})
+    elif plan.group_kind in ("template", "deps"):
+        expected_keys = frozenset({"document_id", "template_fields"})
+    unexpected = sorted(set(result) - expected_keys)
+    if unexpected:
+        raise _card_group_violation(
+            document_id=ctx.document_id,
+            message="分组结果包含本轮之外的字段。",
+            errors=[f"本轮不允许字段: {key}" for key in unexpected],
+        )
+
+    if plan.group_kind == "summary":
+        sentences = result.get("summary_sentences")
+        if not isinstance(sentences, list) or len(sentences) != 5:
+            raise _card_group_violation(
+                document_id=ctx.document_id,
+                message="摘要分组必须返回恰好 5 句。",
+                errors=[f"summary_sentences 实际为 {type(sentences).__name__}"],
             )
-        missing = [key for key in keys if group.get(key) is None]
-        if missing:
-            raise CoScienceError(
-                "MODEL_SCHEMA_VIOLATION",
-                message="分组恢复输出缺少必需字段，已拒绝写入。",
-                detail={"errors": [f"分组输出缺少字段: {key}" for key in missing]},
-                scope={"stage": "paper_card", "document_id": document_id},
+        slots: list[str] = []
+        for index, sentence in enumerate(sentences, start=1):
+            if not isinstance(sentence, dict):
+                raise _card_group_violation(
+                    document_id=ctx.document_id,
+                    message="摘要句子必须是对象。",
+                    errors=[f"第 {index} 句不是对象"],
+                )
+            slot = sentence.get("slot")
+            slots.append(slot if isinstance(slot, str) else "")
+            if slot not in SUMMARY_SLOTS:
+                raise _card_group_violation(
+                    document_id=ctx.document_id,
+                    message="摘要 slot 不合法。",
+                    errors=[f"第 {index} 句 slot 非法: {slot!r}"],
+                )
+            if not isinstance(sentence.get("text"), str):
+                raise _card_group_violation(
+                    document_id=ctx.document_id,
+                    message="摘要 text 必须是字符串。",
+                    errors=[f"第 {index} 句 text 不是字符串"],
+                )
+            statement_type = sentence.get("statement_type", "direct")
+            if statement_type not in SUMMARY_STATEMENT_TYPES:
+                raise _card_group_violation(
+                    document_id=ctx.document_id,
+                    message="摘要 statement_type 不合法。",
+                    errors=[f"第 {index} 句 statement_type 非法: {statement_type!r}"],
+                )
+            evidence_ids = sentence.get("evidence_ids", [])
+            if not isinstance(evidence_ids, list) or any(not isinstance(item, str) for item in evidence_ids):
+                raise _card_group_violation(
+                    document_id=ctx.document_id,
+                    message="摘要 evidence_ids 必须是字符串数组。",
+                    errors=[f"第 {index} 句 evidence_ids 形状不合法"],
+                )
+        if len(set(slots)) != 5 or set(slots) != set(SUMMARY_SLOTS):
+            raise _card_group_violation(
+                document_id=ctx.document_id,
+                message="摘要 slot 必须唯一覆盖五个槽位。",
+                errors=[f"实际 slots: {slots}"],
             )
-        for key in keys:
-            raw[key] = group[key]
-        for key in _CARD_RECOVERY_METADATA:
-            if key not in raw and group.get(key) is not None:
-                raw[key] = group[key]
-    return raw, meta, call_count
+        return {}
+
+    if plan.group_kind == "fields":
+        fields = result.get("fields")
+        if not isinstance(fields, dict) or set(fields) != set(plan.group_keys):
+            raise _card_group_violation(
+                document_id=ctx.document_id,
+                message="字段分组没有恰好覆盖本组字段。",
+                errors=[
+                    f"期望 {sorted(plan.group_keys)}，实际 {sorted(fields) if isinstance(fields, dict) else type(fields).__name__}"
+                ],
+            )
+        for key in plan.group_keys:
+            _normalize_card_field_items(key, fields[key], document_id=ctx.document_id)
+        return {}
+
+    if plan.group_kind in ("template", "deps"):
+        entries = result.get("template_fields")
+        if not isinstance(entries, list):
+            raise _card_group_violation(
+                document_id=ctx.document_id,
+                message="模板分组必须返回 template_fields 数组。",
+                errors=[f"template_fields 实际为 {type(entries).__name__}"],
+            )
+        keys = [entry.get("key") for entry in entries if isinstance(entry, dict)]
+        if len(keys) != len(entries) or len(set(keys)) != len(keys):
+            raise _card_group_violation(
+                document_id=ctx.document_id,
+                message="模板分组返回了重复或非对象条目。",
+                errors=["template_fields 的 key 必须每项唯一且为对象"],
+            )
+        cleaned, violations = clean_template_phase_entries(
+            entries,
+            fields=ctx.fields,
+            allowed_ids_by_field=ctx.allowed_ids_by_field,
+            alias_map=ctx.alias_map,
+        )
+        if violations:
+            raise _card_group_violation(
+                document_id=ctx.document_id,
+                message="模板字段提取校验失败，已拒绝写入。",
+                errors=violations,
+            )
+        if set(cleaned) != set(plan.group_keys):
+            raise _card_group_violation(
+                document_id=ctx.document_id,
+                message="模板分组没有恰好覆盖本组字段。",
+                errors=[f"期望 {sorted(plan.group_keys)}，实际 {sorted(cleaned)}"],
+            )
+        return cleaned
+
+    raise _card_group_violation(
+        document_id=ctx.document_id,
+        message="未知的卡片分组类型。",
+        errors=[str(plan.group_kind)],
+    )
+
+
+def _checkpoint_record(
+    *,
+    kind: str,
+    document_ids: tuple[str, ...],
+    group_keys: tuple[str, ...],
+    result: dict[str, Any],
+    depends_on_values: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "group_kind": kind,
+        "document_ids": list(document_ids),
+        "group_keys": list(group_keys),
+        "result": result,
+    }
+    if depends_on_values:
+        record["depends_on_values"] = copy.deepcopy(depends_on_values)
+    return record
+
+
+def _dependency_view(items: Any, alias_map: AliasMap) -> list[dict[str, Any]]:
+    """Model-facing dependency value: concrete text + aliases, never empty."""
+    view: list[dict[str, Any]] = []
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        aliases = [alias for alias in (item.get("evidence_aliases") or []) if isinstance(alias, str)]
+        if not aliases:
+            for evidence_id in item.get("evidence_ids") or []:
+                if not isinstance(evidence_id, str):
+                    continue
+                alias = alias_map.alias_for(evidence_id) or alias_map.add(evidence_id)
+                aliases.append(alias)
+        view.append(
+            {
+                "text": str(item.get("text") or ""),
+                "evidence_ids": aliases,
+                "statement_type": str(item.get("statement_type") or "direct"),
+            }
+        )
+    if not view:
+        view.append({"text": "", "evidence_ids": [], "statement_type": "not_reported"})
+    return view
+
+
+def _unwrap_checkpoint_record(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    result = value.get("result")
+    if not isinstance(result, dict):
+        return None
+    return value
+
+
+def _plan_from_checkpoint_record(record: dict[str, Any], group_key: str) -> GroupPlan | None:
+    kind = record.get("group_kind")
+    document_ids = record.get("document_ids")
+    group_keys = record.get("group_keys")
+    if kind not in ("summary", "fields", "template", "deps"):
+        return None
+    if not isinstance(document_ids, list) or not document_ids:
+        return None
+    if not isinstance(group_keys, list) or not group_keys:
+        return None
+    depends = record.get("depends_on_values")
+    return GroupPlan(
+        stage="paper_card",
+        group_key=group_key,
+        group_kind=str(kind),
+        tool_name="submit_card_summary" if kind == "summary" else "submit_card_group",
+        document_ids=tuple(str(item) for item in document_ids),
+        group_keys=tuple(str(item) for item in group_keys),
+        depends_on_values=copy.deepcopy(depends) if isinstance(depends, dict) else {},
+    )
+
+
+def _checkpoint_template_values(ctx: _CardGroupContext) -> dict[str, list[dict[str, Any]]]:
+    """Reuse succeeded template/deps groups when a task resumes.
+
+    The record carries the exact group input identity (keys and dependency
+    values), so the recomputed hash still matches and a changed template or
+    evidence digest invalidates the value. Fields already carried from the
+    previous card are supplied by the caller, not duplicated here.
+    """
+    detail = ctx.checkpoint.stage_detail("paper_card")
+    groups = detail.get("groups")
+    if not isinstance(groups, dict):
+        return {}
+    values: dict[str, list[dict[str, Any]]] = {}
+    for group_key, record in groups.items():
+        if not isinstance(record, dict) or record.get("state") != "succeeded":
+            continue
+        wrapped = _unwrap_checkpoint_record(record.get(record.get("result_key") or "result"))
+        if wrapped is None or wrapped.get("group_kind") not in ("template", "deps"):
+            continue
+        plan = _plan_from_checkpoint_record(wrapped, str(group_key))
+        if plan is None:
+            continue
+        group_payload = _card_group_payload(ctx, plan)
+        if record.get("hash") != _card_group_hash(ctx, plan, group_payload):
+            continue
+        try:
+            cleaned = _validate_card_group_result(ctx, plan, wrapped["result"])
+        except CoScienceError:
+            continue
+        values.update({key: _dependency_view(value, ctx.alias_map) for key, value in cleaned.items()})
+    return values
+
+
+def _checkpoint_card_results(
+    ctx: _CardGroupContext,
+) -> tuple[dict[str, Any] | None, dict[str, list[dict[str, Any]]]]:
+    """Reuse succeeded summary/field groups (including bisected children)."""
+    detail = ctx.checkpoint.stage_detail("paper_card")
+    groups = detail.get("groups")
+    summary: dict[str, Any] | None = None
+    fields: dict[str, list[dict[str, Any]]] = {}
+    if not isinstance(groups, dict):
+        return summary, fields
+    for group_key, record in groups.items():
+        if not isinstance(record, dict) or record.get("state") != "succeeded":
+            continue
+        wrapped = _unwrap_checkpoint_record(record.get(record.get("result_key") or "result"))
+        if wrapped is None or wrapped.get("group_kind") not in ("summary", "fields"):
+            continue
+        plan = _plan_from_checkpoint_record(wrapped, str(group_key))
+        if plan is None:
+            continue
+        group_payload = _card_group_payload(ctx, plan)
+        if record.get("hash") != _card_group_hash(ctx, plan, group_payload):
+            continue
+        try:
+            _validate_card_group_result(ctx, plan, wrapped["result"])
+        except CoScienceError:
+            continue
+        if plan.group_kind == "summary":
+            summary = wrapped["result"]
+        else:
+            for key, items in (wrapped["result"].get("fields") or {}).items():
+                if isinstance(items, list):
+                    fields[key] = items
+    return summary, fields
+
+
+async def _execute_card_group(
+    ctx: _CardGroupContext,
+    plan: GroupPlan,
+) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]], int]:
+    """Run one independent group, splitting a truncated group by field."""
+    group_payload = _card_group_payload(ctx, plan)
+    expected_hash = _card_group_hash(ctx, plan, group_payload)
+    reused = ctx.checkpoint.reusable("paper_card", plan.group_key, expected_hash=expected_hash)
+    if reused is not None:
+        wrapped = _unwrap_checkpoint_record(reused)
+        if wrapped is not None:
+            try:
+                cleaned = _validate_card_group_result(ctx, plan, wrapped["result"])
+                return wrapped["result"], cleaned, 0
+            except CoScienceError:
+                # A corrupt/stale checkpoint is replaced by a real attempt.
+                ctx.checkpoint.record_failure(
+                    "paper_card",
+                    plan.group_key,
+                    group_hash=expected_hash,
+                    error_code="MODEL_SCHEMA_VIOLATION",
+                    contract_version=ctx.contract.version,
+                    model_id=ctx.model_id,
+                )
+
+    attempts = 0
+    while True:
+        if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+            raise CoScienceError("CANCELLED")
+        if ctx.deadline_at is not None:
+            deadline = ctx.deadline_at
+            if deadline.tzinfo is None:
+                deadline = deadline.replace(tzinfo=dt.UTC)
+            if dt.datetime.now(dt.UTC) >= deadline:
+                raise CoScienceError("DEADLINE_EXCEEDED")
+        attempts += 1
+        try:
+            result = await ctx.gateway.complete_structured(
+                ctx.contract,
+                group_payload,
+                alias_map=ctx.alias_map.as_dict(),
+                project_id=ctx.project_id,
+                run_id=ctx.run_id,
+                task_step_id=ctx.task_step_id,
+                group_key=plan.group_key,
+                deadline_at=ctx.deadline_at,
+                **({"fault": ctx.fault} if ctx.fault else {}),
+                cancel_event=ctx.cancel_event,
+                length_recovery=plan.length_recovery,
+            )
+            if not isinstance(result, dict):
+                raise _card_group_violation(
+                    document_id=ctx.document_id,
+                    message="分组结果必须是对象。",
+                    errors=[f"实际为 {type(result).__name__}"],
+                )
+            meta = result.pop("_meta", {})
+            if not isinstance(meta, dict):
+                raise _card_group_violation(
+                    document_id=ctx.document_id,
+                    message="分组 _meta 必须是对象。",
+                    errors=[type(meta).__name__],
+                )
+            cleaned = _validate_card_group_result(ctx, plan, result)
+            ctx.checkpoint.record_success(
+                "paper_card",
+                plan.group_key,
+                group_hash=expected_hash,
+                result=_checkpoint_record(
+                    kind=plan.group_kind,
+                    document_ids=plan.document_ids,
+                    group_keys=plan.group_keys,
+                    result=result,
+                    depends_on_values=dict(plan.depends_on_values),
+                ),
+                contract_version=ctx.contract.version,
+                model_id=str(meta.get("model_id") or ctx.model_id),
+                request_id=str(meta.get("ai_request_id") or ""),
+                model_call_id=str(meta.get("model_call_id") or ""),
+                template_hash=ctx.template_digest,
+                document_id=ctx.document_id,
+                stage_meta={
+                    "provider_mode": str(meta.get("provider_mode") or ""),
+                    "prompt_hash": str(meta.get("prompt_hash") or ""),
+                },
+            )
+            return result, cleaned, 1
+        except CoScienceError as exc:
+            if exc.code == "MODEL_OUTPUT_TRUNCATED":
+                ctx.checkpoint.record_failure(
+                    "paper_card",
+                    plan.group_key,
+                    group_hash=expected_hash,
+                    error_code=exc.code,
+                    contract_version=ctx.contract.version,
+                    model_id=ctx.model_id,
+                )
+                children = bisect_card_group(plan)
+                if not children:
+                    raise
+                merged: dict[str, Any] = {}
+                merged_cleaned: dict[str, list[dict[str, Any]]] = {}
+                calls = 0
+                for child in children:
+                    child_result, child_cleaned, child_calls = await _execute_card_group(ctx, child)
+                    calls += child_calls
+                    if plan.group_kind == "fields":
+                        merged.setdefault("fields", {}).update(child_result.get("fields") or {})
+                    elif plan.group_kind in ("template", "deps"):
+                        merged.setdefault("template_fields", []).extend(child_result.get("template_fields") or [])
+                    elif plan.group_kind == "summary":
+                        merged = child_result
+                    merged_cleaned.update(child_cleaned)
+                merged["document_id"] = ctx.document_id
+                return merged, merged_cleaned, calls
+            if exc.code == "MODEL_SCHEMA_VIOLATION" and attempts == 1:
+                # A malformed group gets exactly one retry with a new runtime
+                # request id, but the same input hash.
+                continue
+            ctx.checkpoint.record_failure(
+                "paper_card",
+                plan.group_key,
+                group_hash=expected_hash,
+                error_code=exc.code,
+                contract_version=ctx.contract.version,
+                model_id=ctx.model_id,
+            )
+            raise
+
+
+def _card_plan_groups(
+    *,
+    document_id: str,
+    template_fields: list[dict[str, Any]],
+    carry_over_keys: set[str],
+    completed_values: dict[str, Any],
+    model_max_output_tokens: int,
+    max_tokens: int,
+) -> list[GroupPlan]:
+    """Planner wrapper that keeps standard fields with a template key collision.
+
+    A template may legitimately use a key such as ``applicability`` that is
+    also a standard card field. ``plan_card_groups`` excludes every carried
+    key from both sets, so a carried template ``applicability`` would silently
+    drop the standard field. Re-add any standard field the planner omitted.
+    """
+    plans = plan_card_groups(
+        document_id=document_id,
+        template_fields=template_fields,
+        carry_over_keys=carry_over_keys,
+        completed_values=completed_values,
+        model_max_output_tokens=model_max_output_tokens,
+        max_tokens=max_tokens,
+    )
+    planned_standard = {
+        key for plan in plans if plan.group_kind == "fields" for key in plan.group_keys
+    }
+    missing = [key for key in CARD_FIELDS if key not in planned_standard]
+    for index in range(0, len(missing), 3):
+        chunk = tuple(missing[index : index + 3])
+        plans.append(
+            GroupPlan(
+                stage="paper_card",
+                group_key=f"fields:collision:{index // 3}",
+                group_kind="fields",
+                tool_name="submit_card_group",
+                document_ids=(document_id,),
+                group_keys=chunk,
+                length_recovery=len(chunk) == 1,
+            )
+        )
+    return plans
+
+
+def _group_meta(meta: dict[str, Any], incoming: dict[str, Any]) -> None:
+    for key in ("model_call_id", "model_id", "provider_mode", "prompt_hash"):
+        value = incoming.get(key)
+        if value:
+            meta[key] = value
 
 
 async def generate_paper_card(
@@ -731,7 +1191,7 @@ async def generate_paper_card(
                 allowed_ids_by_field=phase_allowed_ids,
             )
         }
-        completed_values = {key: copy.deepcopy(previous_values[key]) for key in carry_over_keys}
+        completed_values: dict[str, Any] = {}
         fields_with_constraints: list[dict[str, Any]] = []
         for field in fields:
             source = field.get("source", "body")
@@ -745,146 +1205,149 @@ async def generate_paper_card(
             if field.get("depends_on"):
                 entry["depends_on_values"] = {dep: completed_values.get(dep) for dep in field["depends_on"]}
             fields_with_constraints.append(entry)
+        completed_values = {
+            key: _dependency_view(previous_values[key], alias_map) for key in carry_over_keys
+        }
+        for items in completed_values.values():
+            for item in items:
+                for alias in item.get("evidence_ids") or []:
+                    if alias not in catalog_by_alias:
+                        catalog_entry = evidence_index.catalog_entry(alias)
+                        if catalog_entry is not None:
+                            catalog_by_alias[alias] = catalog_entry
         payload["evidence"] = list(catalog_by_alias.values())
         payload["template"] = {
             "id": template.id,
             "version": template.version,
             "content_hash": template_digest,
-            "fields": [
-                entry
-                for entry in fields_with_constraints
-                if entry["key"] not in carry_over_keys
-                and all(dep in completed_values for dep in entry.get("depends_on", []))
-            ],
+            "fields": fields_with_constraints,
             "affected_fields": affected_fields,
             "extraction_semantics_version": EXTRACTION_SEMANTICS_VERSION,
         }
+        evidence_digest = hashlib.sha256(
+            canonical(sorted(alias_map.mapping.items())).encode("utf-8")
+        ).hexdigest()
         allowed_docs = {document_id}
         profile_hash = project_profile_hash(session, project_id)
         file_hash = document.file_sha256
+        previous_model_id = previous.model_id if previous is not None else ""
 
-    meta: dict[str, Any]
-    try:
-        raw = await gateway.complete_json(
-            stage="paper_card",
-            payload=payload,
-            alias_map=alias_map.as_dict(),
-            project_id=project_id,
-            run_id=run_id,
-            task_step_id=task_step_id,
-            fault=fault,
-            deadline_at=deadline_at,
-            cancel_event=cancel_event,
-            extra_system=PAPER_CARD_SCHEMA,
-        )
-        meta = raw.pop("_meta", {})
-        dependency_call_count = 1
-    except CoScienceError as exc:
-        if exc.code != "MODEL_OUTPUT_TRUNCATED":
-            raise
-        # Only the first card request is recovered; a truncation inside a
-        # recovery group is final and propagates without retrying that group.
-        raw, meta, recovered_calls = await _complete_card_in_groups(
-            gateway,
-            payload=payload,
-            alias_map=alias_map,
-            document_id=document_id,
-            project_id=project_id,
-            run_id=run_id,
-            task_step_id=task_step_id,
-            fault=fault,
-            deadline_at=deadline_at,
-            cancel_event=cancel_event,
-        )
-        dependency_call_count = 1 + recovered_calls
-    request_model = request_model_id(getattr(gateway, "settings", None), fallback=meta.get("model_id", ""))
-    # Carried fields were never part of this request. If the model volunteers
-    # one anyway (with or without a valid alias), it is ignored: it may neither
-    # overwrite the carried value nor fail the whole card.
-    template_field_results = _without_carry_over_entries(
-        _template_entries(raw.get("template_fields"), document_id=document_id),
-        carry_over_keys,
-    )
-    requested_keys = {entry["key"] for entry in payload["template"]["fields"]}
-    phase_cleaned, phase_violations = clean_template_phase_entries(
-        template_field_results,
+    request_model = request_model_id(getattr(gateway, "settings", None), fallback=previous_model_id)
+    contract = get_contract("paper_card")
+    checkpoint = CheckpointStore(db, task_step_id)
+    ctx = _CardGroupContext(
+        gateway=gateway,
+        contract=contract,
+        base_payload=payload,
+        alias_map=alias_map,
+        document_id=document_id,
+        project_id=project_id,
+        run_id=run_id,
+        task_step_id=task_step_id,
+        fault=fault,
+        deadline_at=deadline_at,
+        cancel_event=cancel_event,
+        checkpoint=checkpoint,
         fields=fields,
         allowed_ids_by_field=phase_allowed_ids,
-        alias_map=alias_map,
+        template_digest=template_digest,
+        evidence_digest=evidence_digest,
+        model_id=request_model,
     )
-    completed_values.update(
-        {key: value for key, value in phase_cleaned.items() if key not in carry_over_keys}
+    completed_values.update(_checkpoint_template_values(ctx))
+    summary_result, field_results = _checkpoint_card_results(ctx)
+    plan_options = {
+        "document_id": document_id,
+        "template_fields": fields,
+        "carry_over_keys": carry_over_keys,
+        "completed_values": completed_values,
+        "model_max_output_tokens": int(
+            getattr(getattr(gateway, "settings", None), "llm_max_output_tokens", contract.max_tokens)
+            or contract.max_tokens
+        ),
+        "max_tokens": contract.max_tokens,
+    }
+    plans = _card_plan_groups(**plan_options)
+    queue = list(plans)
+    seen_groups: set[str] = set()
+    template_entries: list[Any] = []
+    call_count = 0
+    while queue:
+        plan = queue.pop(0)
+        if plan.group_kind == "summary":
+            if summary_result is not None:
+                continue
+        elif plan.group_kind == "fields":
+            remaining = [key for key in plan.group_keys if key not in field_results]
+            if not remaining:
+                continue
+            if len(remaining) != len(plan.group_keys):
+                plan = replace(
+                    plan,
+                    group_key=f"{plan.group_key}~resume",
+                    group_keys=tuple(remaining),
+                )
+        elif plan.group_kind in ("template", "deps"):
+            remaining = [key for key in plan.group_keys if key not in completed_values]
+            if not remaining:
+                continue
+            if len(remaining) != len(plan.group_keys):
+                plan = replace(
+                    plan,
+                    group_key=f"{plan.group_key}~resume",
+                    group_keys=tuple(remaining),
+                    length_recovery=len(remaining) == 1,
+                    depends_on_values={
+                        key: value
+                        for key, value in plan.depends_on_values.items()
+                        if key in remaining
+                    },
+                )
+        if plan.group_key in seen_groups:
+            continue
+        seen_groups.add(plan.group_key)
+        result, cleaned, calls = await _execute_card_group(ctx, plan)
+        call_count += calls
+        if plan.group_kind == "summary":
+            summary_result = result
+        elif plan.group_kind == "fields":
+            field_results.update(result.get("fields") or {})
+        else:
+            template_entries.extend(result.get("template_fields") or [])
+            completed_values.update(
+                {key: _dependency_view(value, alias_map) for key, value in cleaned.items()}
+            )
+        # Re-plan after each group: newly completed dependency values release
+        # the next wave; groups whose keys are already complete are skipped.
+        queue.extend(_card_plan_groups(**{**plan_options, "completed_values": completed_values}))
+
+    missing: list[str] = []
+    if summary_result is None:
+        missing.append("summary")
+    missing.extend(field for field in CARD_FIELDS if field not in field_results)
+    missing.extend(
+        field["key"]
+        for field in fields
+        if field["key"] not in carry_over_keys and field["key"] not in completed_values
     )
-    while True:
-        for key in requested_keys - set(completed_values):
-            completed_values[key] = [{"text": "", "evidence_ids": [], "statement_type": "not_reported"}]
-        next_fields = [
-            entry
-            for entry in fields_with_constraints
-            if entry["key"] not in requested_keys
-            and entry["key"] not in carry_over_keys
-            and all(dep in completed_values for dep in entry.get("depends_on", []))
-        ]
-        if not next_fields:
-            break
-        for entry in next_fields:
-            entry["depends_on_values"] = {
-                dep: [
-                    {
-                        "text": item.get("text", ""),
-                        "evidence_ids": item.get("evidence_aliases") or item.get("evidence_ids", []),
-                        "statement_type": item.get("statement_type", "direct"),
-                    }
-                    for item in (completed_values.get(dep) or [])
-                ]
-                for dep in entry.get("depends_on", [])
-            }
-        payload = {
-            **payload,
-            "template": {
-                **payload["template"],
-                "fields": next_fields,
-                "affected_fields": [entry["key"] for entry in next_fields],
-            },
-        }
-        followup = await gateway.complete_json(
-            stage="paper_card",
-            payload=payload,
-            alias_map=alias_map.as_dict(),
-            project_id=project_id,
-            run_id=run_id,
-            task_step_id=task_step_id,
-            fault=fault,
-            deadline_at=deadline_at,
-            cancel_event=cancel_event,
-            extra_system=PAPER_CARD_SCHEMA,
-        )
-        followup.pop("_meta", {})
-        dependency_call_count += 1
-        new_results = _without_carry_over_entries(
-            _template_entries(followup.get("template_fields"), document_id=document_id),
-            carry_over_keys,
-        )
-        requested_keys.update(entry["key"] for entry in next_fields)
-        followup_cleaned, followup_violations = clean_template_phase_entries(
-            new_results,
-            fields=fields,
-            allowed_ids_by_field=phase_allowed_ids,
-            alias_map=alias_map,
-        )
-        template_field_results.extend(new_results)
-        phase_violations.extend(followup_violations)
-        completed_values.update(
-            {key: value for key, value in followup_cleaned.items() if key not in carry_over_keys}
-        )
-    if phase_violations:
+    if missing:
         raise CoScienceError(
             "MODEL_SCHEMA_VIOLATION",
-            message="模板字段提取校验失败，已拒绝写入。",
-            detail={"violations": phase_violations[:8]},
+            message="卡片分组未全部成功，已拒绝发布。",
+            detail={"errors": [f"缺少分组结果: {key}" for key in missing[:8]], "missing": missing[:8]},
             scope={"stage": "paper_card", "document_id": document_id},
         )
-    raw["template_fields"] = template_field_results
+
+    raw: dict[str, Any] = {
+        "schema_version": "1.0",
+        "document_id": document_id,
+        "paper_no": payload.get("paper_no"),
+        "title": payload.get("title"),
+        "research_question": payload.get("research_question"),
+        "summary_sentences": summary_result.get("summary_sentences") if summary_result else [],
+        **{field: field_results[field] for field in CARD_FIELDS},
+        "template_fields": template_entries,
+    }
     raw_summary = raw.get("summary_sentences")
     if isinstance(raw_summary, list):
         # An evidence-less direct sentence is unverified, not a schema failure
@@ -899,6 +1362,19 @@ async def generate_paper_card(
         errors.append("模型返回的 document_id 与目标论文不一致")
     if errors:
         raise CoScienceError("MODEL_SCHEMA_VIOLATION", detail={"errors": errors[:8]}, scope={"stage": "paper_card", "document_id": document_id})
+    dependency_call_count = call_count
+    stage_detail = checkpoint.stage_detail("paper_card")
+    meta: dict[str, Any] = {
+        "model_id": str(stage_detail.get("model_id") or ""),
+        "provider_mode": str(stage_detail.get("provider_mode") or ""),
+        "prompt_hash": str(stage_detail.get("prompt_hash") or ""),
+        "model_call_id": "",
+    }
+    stage_groups = stage_detail.get("groups")
+    if isinstance(stage_groups, dict):
+        for record in stage_groups.values():
+            if isinstance(record, dict) and record.get("state") == "succeeded" and record.get("model_call_id"):
+                meta["model_call_id"] = str(record["model_call_id"])
 
     with db.session() as session:
         document_row = session.get(Document, document_id)

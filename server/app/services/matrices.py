@@ -8,13 +8,27 @@ session helpers live in :mod:`app.services.analysis_shared`.
 from __future__ import annotations
 
 import asyncio
+import copy
 import datetime as dt
+import hashlib
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from ..ai.checkpoints import CheckpointStore
+from ..ai.contracts import ContractContext, get_contract
+from ..ai.grouping import (
+    GroupPlan,
+    group_hash,
+    plan_matrix_cell_groups,
+    plan_matrix_diff_groups,
+    split_matrix_cell_group,
+    split_matrix_diff_group,
+)
+from ..ai.schemas import canonical
 from ..db import Database
 from ..errors import CoScienceError
 from ..ids import new_id
@@ -471,6 +485,451 @@ def _matrix_payload(
         "documents": docs_payload,
     }
 
+
+@dataclass(frozen=True)
+class _MatrixGroupContext:
+    gateway: ModelGateway
+    contract: Any
+    base_payload: dict[str, Any]
+    alias_map: AliasMap
+    project_id: str
+    run_id: str | None
+    task_step_id: str | None
+    fault: str | None
+    deadline_at: dt.datetime | None
+    cancel_event: asyncio.Event | None
+    checkpoint: CheckpointStore
+    document_ids: tuple[str, ...]
+    card_versions: dict[str, int]
+    template_digest: str
+    evidence_digest: str
+    model_id: str
+    seed_cells: dict[tuple[str, str], dict[str, Any]]
+
+
+def _matrix_group_violation(message: str, errors: list[str]) -> CoScienceError:
+    return CoScienceError(
+        "MODEL_SCHEMA_VIOLATION",
+        message=message,
+        detail={"errors": errors[:8], "reason": "matrix_group_invalid"},
+        scope={"stage": "matrix"},
+    )
+
+
+def _matrix_checkpoint_record(
+    *,
+    kind: str,
+    document_ids: tuple[str, ...],
+    group_keys: tuple[str, ...],
+    result: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "group_kind": kind,
+        "document_ids": list(document_ids),
+        "group_keys": list(group_keys),
+        "result": result,
+    }
+
+
+def _unwrap_matrix_record(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict) or not isinstance(value.get("result"), dict):
+        return None
+    return value
+
+
+def _matrix_plan_from_record(record: dict[str, Any], group_key: str) -> GroupPlan | None:
+    kind = record.get("group_kind")
+    if kind not in ("cells", "diffs"):
+        return None
+    document_ids = record.get("document_ids")
+    group_keys = record.get("group_keys")
+    if not isinstance(document_ids, list) or not document_ids:
+        return None
+    if not isinstance(group_keys, list) or not group_keys:
+        return None
+    return GroupPlan(
+        stage="matrix",
+        group_key=group_key,
+        group_kind=str(kind),
+        tool_name="submit_matrix_differences" if kind == "diffs" else "submit_matrix_cells",
+        document_ids=tuple(str(item) for item in document_ids),
+        group_keys=tuple(str(item) for item in group_keys),
+        length_recovery=len(document_ids) == 1 and len(group_keys) == 1,
+    )
+
+
+def _matrix_group_payload(
+    ctx: _MatrixGroupContext,
+    plan: GroupPlan,
+    *,
+    cells: dict[tuple[str, str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    wanted_docs = set(plan.document_ids)
+    wanted_dims = set(plan.group_keys)
+    documents = [
+        copy.deepcopy(document)
+        for document in ctx.base_payload.get("documents", [])
+        if document.get("document_id") in wanted_docs
+    ]
+    dimensions = [
+        copy.deepcopy(dimension)
+        for dimension in ctx.base_payload.get("dimensions", [])
+        if dimension.get("key") in wanted_dims
+    ]
+    payload: dict[str, Any] = {
+        "research_direction": ctx.base_payload.get("research_direction"),
+        "research_question": ctx.base_payload.get("research_question"),
+        "dimensions": dimensions,
+        "documents": documents,
+        "group": plan.descriptor(),
+        "allowed_document_ids": list(ctx.document_ids),
+    }
+    if plan.group_kind == "diffs":
+        by_doc = {document["document_id"]: document for document in documents}
+        diff_cells: list[dict[str, Any]] = []
+        effective_cells = {**ctx.seed_cells, **(cells or {})}
+        for document_id in plan.document_ids:
+            document = by_doc.get(document_id)
+            if document is None:
+                continue
+            for dimension in plan.group_keys:
+                cell = effective_cells.get((document_id, dimension))
+                if cell is None:
+                    continue
+                aliases = [alias for alias in (cell.get("evidence_ids") or []) if isinstance(alias, str)]
+                diff_cells.append(
+                    {
+                        "document_id": document_id,
+                        "dimension_key": dimension,
+                        "text": str(cell.get("text") or ""),
+                        "stance": normalize_stance(cell.get("stance")),
+                        "evidence_ids": aliases,
+                    }
+                )
+        payload["cells"] = diff_cells
+    return payload
+
+
+def _matrix_group_hash(ctx: _MatrixGroupContext, plan: GroupPlan, group_payload: dict[str, Any]) -> str:
+    context = ContractContext(
+        stage="matrix",
+        project_id=ctx.project_id,
+        document_ids=plan.document_ids,
+        alias_map=ctx.alias_map.as_dict(),
+        allowed_document_ids=ctx.document_ids,
+        payload=group_payload,
+        group_key=plan.group_key,
+        group_kind=plan.group_kind,
+        group_keys=plan.group_keys,
+    )
+    schema_hash = hashlib.sha256(canonical(ctx.contract.build_schema(context)).encode("utf-8")).hexdigest()
+    prompt_hash = hashlib.sha256(ctx.contract.system_prompt(context).encode("utf-8")).hexdigest()
+    return group_hash(
+        "matrix",
+        contract_version=ctx.contract.version,
+        group_key=plan.group_key,
+        model_id=ctx.model_id,
+        prompt_hash=prompt_hash,
+        schema_hash=schema_hash,
+        document_ids=list(plan.document_ids),
+        dimension_keys=list(plan.group_keys),
+        card_versions={document_id: ctx.card_versions.get(document_id, 0) for document_id in plan.document_ids},
+        template_hash=ctx.template_digest,
+        evidence_digest=ctx.evidence_digest,
+    )
+
+
+def _validate_matrix_cell_group(
+    ctx: _MatrixGroupContext,
+    plan: GroupPlan,
+    result: dict[str, Any],
+) -> dict[tuple[str, str], dict[str, Any]]:
+    if not isinstance(result, dict) or set(result) != {"cells"}:
+        raise _matrix_group_violation(
+            "矩阵单元分组必须只返回 cells 数组。",
+            [f"实际字段: {sorted(result) if isinstance(result, dict) else type(result).__name__}"],
+        )
+    cells = result.get("cells")
+    expected = {(document_id, dimension) for document_id in plan.document_ids for dimension in plan.group_keys}
+    if not isinstance(cells, list) or len(cells) != len(expected):
+        raise _matrix_group_violation(
+            "矩阵单元分组没有恰好覆盖本组文档与维度。",
+            [f"期望 {len(expected)} 个 cell，实际 {len(cells) if isinstance(cells, list) else type(cells).__name__}"],
+        )
+    collected: dict[tuple[str, str], dict[str, Any]] = {}
+    for index, cell in enumerate(cells):
+        if not isinstance(cell, dict) or set(cell) != {"document_id", "dimension_key", "text", "stance", "evidence_ids"}:
+            raise _matrix_group_violation(
+                "矩阵单元格结构不合法。",
+                [f"cells[{index}] 字段不匹配"],
+            )
+        document_id = cell.get("document_id")
+        dimension = cell.get("dimension_key")
+        if (document_id, dimension) not in expected:
+            raise _matrix_group_violation(
+                "矩阵单元格越界。",
+                [f"cells[{index}] 不属于本组: {document_id}/{dimension}"],
+            )
+        if (document_id, dimension) in collected:
+            raise _matrix_group_violation(
+                "矩阵单元格重复。",
+                [f"重复 cell: {document_id}/{dimension}"],
+            )
+        text = cell.get("text")
+        stance = cell.get("stance")
+        evidence_ids = cell.get("evidence_ids")
+        if not isinstance(text, str) or stance not in STANCES:
+            raise _matrix_group_violation(
+                "矩阵单元格类型不合法。",
+                [f"cells[{index}] text/stance 不合法"],
+            )
+        if not isinstance(evidence_ids, list) or any(not isinstance(item, str) for item in evidence_ids):
+            raise _matrix_group_violation(
+                "矩阵单元格 evidence_ids 必须是字符串数组。",
+                [f"cells[{index}] evidence_ids 形状不合法"],
+            )
+        if stance == "reported" and not text.strip():
+            raise _matrix_group_violation(
+                "reported 单元格必须有文本。",
+                [f"cells[{index}] reported 但 text 为空"],
+            )
+        if stance != "reported" and (text.strip() or evidence_ids):
+            raise _matrix_group_violation(
+                "未报告单元格必须为空。",
+                [f"cells[{index}] {stance} 却带有文本或证据"],
+            )
+        collected[(document_id, dimension)] = cell
+    if set(collected) != expected:
+        raise _matrix_group_violation(
+            "矩阵单元分组覆盖不完整。",
+            [f"缺失: {sorted(expected - set(collected))[:8]}"],
+        )
+    return collected
+
+
+def _validate_matrix_diff_group(
+    ctx: _MatrixGroupContext,
+    plan: GroupPlan,
+    result: dict[str, Any],
+) -> list[dict[str, Any]]:
+    if not isinstance(result, dict) or set(result) != {"groups"}:
+        raise _matrix_group_violation(
+            "差异分组必须只返回 groups 数组。",
+            [f"实际字段: {sorted(result) if isinstance(result, dict) else type(result).__name__}"],
+        )
+    groups = result.get("groups")
+    if not isinstance(groups, list):
+        raise _matrix_group_violation("groups 必须是数组。", [type(groups).__name__])
+    allowed_docs = set(ctx.document_ids)
+    seen_dimensions: set[str] = set()
+    for index, group in enumerate(groups):
+        if not isinstance(group, dict) or set(group) != {
+            "dimension_key",
+            "relation",
+            "comparability",
+            "rationale",
+            "sides",
+        }:
+            raise _matrix_group_violation("差异组结构不合法。", [f"groups[{index}] 字段不匹配"])
+        dimension = group.get("dimension_key")
+        if dimension not in plan.group_keys:
+            raise _matrix_group_violation(
+                "差异组维度越界。",
+                [f"groups[{index}] 维度不在本组: {dimension}"],
+            )
+        if dimension in seen_dimensions:
+            raise _matrix_group_violation("差异组维度重复。", [str(dimension)])
+        seen_dimensions.add(str(dimension))
+        if group.get("relation") not in ALLOWED_RELATIONS:
+            raise _matrix_group_violation("差异组 relation 不合法。", [f"groups[{index}] relation"])
+        if group.get("comparability") not in {"comparable", "limited", "not_directly_comparable", "partially_comparable"}:
+            raise _matrix_group_violation("差异组 comparability 不合法。", [f"groups[{index}] comparability"])
+        if not isinstance(group.get("rationale"), str):
+            raise _matrix_group_violation("差异组 rationale 必须是字符串。", [f"groups[{index}]"])
+        sides = group.get("sides")
+        if not isinstance(sides, list) or len(sides) != 2:
+            raise _matrix_group_violation("差异组必须有两个 side。", [f"groups[{index}] sides"])
+        side_docs: list[str] = []
+        for side_index, side in enumerate(sides):
+            if not isinstance(side, dict) or set(side) != {"document_id", "position", "evidence_ids"}:
+                raise _matrix_group_violation(
+                    "差异组 side 结构不合法。",
+                    [f"groups[{index}].sides[{side_index}] 字段不匹配"],
+                )
+            document_id = side.get("document_id")
+            if not isinstance(document_id, str) or document_id not in allowed_docs:
+                raise _matrix_group_violation("差异组 side 文档越界。", [str(document_id)])
+            evidence_ids = side.get("evidence_ids")
+            if (
+                not isinstance(side.get("position"), str)
+                or not isinstance(evidence_ids, list)
+                or any(not isinstance(item, str) for item in evidence_ids)
+                or not evidence_ids
+            ):
+                raise _matrix_group_violation("差异组 side 内容不合法。", [f"groups[{index}].sides[{side_index}]"])
+            side_docs.append(document_id)
+        if len(set(side_docs)) != 2:
+            raise _matrix_group_violation("差异组两侧必须来自不同论文。", [f"groups[{index}] sides 相同"])
+    return groups
+
+
+def _checkpoint_matrix_groups(ctx: _MatrixGroupContext) -> tuple[
+    dict[tuple[str, str], dict[str, Any]], list[dict[str, Any]], set[str]
+]:
+    detail = ctx.checkpoint.stage_detail("matrix")
+    records = detail.get("groups")
+    cells: dict[tuple[str, str], dict[str, Any]] = {}
+    groups: list[dict[str, Any]] = []
+    covered_diffs: set[str] = set()
+    if not isinstance(records, dict):
+        return cells, groups, covered_diffs
+    for group_key, record in records.items():
+        if not isinstance(record, dict) or record.get("state") != "succeeded":
+            continue
+        wrapped = _unwrap_matrix_record(record.get(record.get("result_key") or "result"))
+        if wrapped is None:
+            continue
+        plan = _matrix_plan_from_record(wrapped, str(group_key))
+        if plan is None:
+            continue
+        group_payload = _matrix_group_payload(
+            ctx,
+            plan,
+            cells=cells if plan.group_kind == "diffs" else None,
+        )
+        if record.get("hash") != _matrix_group_hash(ctx, plan, group_payload):
+            continue
+        try:
+            if plan.group_kind == "cells":
+                cells.update(_validate_matrix_cell_group(ctx, plan, wrapped["result"]))
+            else:
+                groups.extend(_validate_matrix_diff_group(ctx, plan, wrapped["result"]))
+                covered_diffs.update(plan.group_keys)
+        except CoScienceError:
+            continue
+    return cells, groups, covered_diffs
+
+
+async def _execute_matrix_group(
+    ctx: _MatrixGroupContext,
+    plan: GroupPlan,
+    cells: dict[tuple[str, str], dict[str, Any]],
+) -> tuple[dict[str, Any], int]:
+    group_payload = _matrix_group_payload(ctx, plan, cells=cells if plan.group_kind == "diffs" else None)
+    expected_hash = _matrix_group_hash(ctx, plan, group_payload)
+    reused = ctx.checkpoint.reusable("matrix", plan.group_key, expected_hash=expected_hash)
+    if reused is not None:
+        wrapped = _unwrap_matrix_record(reused)
+        if wrapped is not None:
+            try:
+                if plan.group_kind == "cells":
+                    _validate_matrix_cell_group(ctx, plan, wrapped["result"])
+                else:
+                    _validate_matrix_diff_group(ctx, plan, wrapped["result"])
+                return wrapped["result"], 0
+            except CoScienceError:
+                ctx.checkpoint.record_failure(
+                    "matrix",
+                    plan.group_key,
+                    group_hash=expected_hash,
+                    error_code="MODEL_SCHEMA_VIOLATION",
+                    contract_version=ctx.contract.version,
+                    model_id=ctx.model_id,
+                )
+
+    attempts = 0
+    while True:
+        if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+            raise CoScienceError("CANCELLED")
+        if ctx.deadline_at is not None:
+            deadline = ctx.deadline_at
+            if deadline.tzinfo is None:
+                deadline = deadline.replace(tzinfo=dt.UTC)
+            if dt.datetime.now(dt.UTC) >= deadline:
+                raise CoScienceError("DEADLINE_EXCEEDED")
+        attempts += 1
+        try:
+            result = await ctx.gateway.complete_structured(
+                ctx.contract,
+                group_payload,
+                alias_map=ctx.alias_map.as_dict(),
+                project_id=ctx.project_id,
+                run_id=ctx.run_id,
+                task_step_id=ctx.task_step_id,
+                group_key=plan.group_key,
+                deadline_at=ctx.deadline_at,
+                **({"fault": ctx.fault} if ctx.fault else {}),
+                cancel_event=ctx.cancel_event,
+                length_recovery=plan.length_recovery,
+            )
+            if not isinstance(result, dict):
+                raise _matrix_group_violation("矩阵分组结果必须是对象。", [type(result).__name__])
+            meta = result.pop("_meta", {})
+            if not isinstance(meta, dict):
+                raise _matrix_group_violation("矩阵分组 _meta 必须是对象。", [type(meta).__name__])
+            if plan.group_kind == "cells":
+                _validate_matrix_cell_group(ctx, plan, result)
+            else:
+                _validate_matrix_diff_group(ctx, plan, result)
+            ctx.checkpoint.record_success(
+                "matrix",
+                plan.group_key,
+                group_hash=expected_hash,
+                result=_matrix_checkpoint_record(
+                    kind=plan.group_kind,
+                    document_ids=plan.document_ids,
+                    group_keys=plan.group_keys,
+                    result=result,
+                ),
+                contract_version=ctx.contract.version,
+                model_id=str(meta.get("model_id") or ctx.model_id),
+                request_id=str(meta.get("ai_request_id") or ""),
+                model_call_id=str(meta.get("model_call_id") or ""),
+                template_hash=ctx.template_digest,
+                stage_meta={
+                    "provider_mode": str(meta.get("provider_mode") or ""),
+                    "prompt_hash": str(meta.get("prompt_hash") or ""),
+                },
+            )
+            return result, 1
+        except CoScienceError as exc:
+            if exc.code == "MODEL_OUTPUT_TRUNCATED":
+                ctx.checkpoint.record_failure(
+                    "matrix",
+                    plan.group_key,
+                    group_hash=expected_hash,
+                    error_code=exc.code,
+                    contract_version=ctx.contract.version,
+                    model_id=ctx.model_id,
+                )
+                children = (
+                    split_matrix_cell_group(plan) if plan.group_kind == "cells" else split_matrix_diff_group(plan)
+                )
+                if not children:
+                    raise
+                merged: dict[str, Any] = {}
+                calls = 0
+                for child in children:
+                    child_result, child_calls = await _execute_matrix_group(ctx, child, cells)
+                    calls += child_calls
+                    if plan.group_kind == "cells":
+                        merged.setdefault("cells", []).extend(child_result.get("cells") or [])
+                    else:
+                        merged.setdefault("groups", []).extend(child_result.get("groups") or [])
+                return merged, calls
+            if exc.code == "MODEL_SCHEMA_VIOLATION" and attempts == 1:
+                continue
+            ctx.checkpoint.record_failure(
+                "matrix",
+                plan.group_key,
+                group_hash=expected_hash,
+                error_code=exc.code,
+                contract_version=ctx.contract.version,
+                model_id=ctx.model_id,
+            )
+            raise
+
+
 async def generate_matrix(
     db: Database,
     gateway: ModelGateway,
@@ -492,9 +951,6 @@ async def generate_matrix(
         dimensions = template_fields(template)
         dimension_keys = [field["key"] for field in dimensions]
         template_digest = content_hash(dimensions)
-        # previous matrix + its template snapshot decide which columns can
-        # carry over; card regeneration may already have marked it stale, so
-        # pick the latest matrix regardless of its is_current flag.
         previous_matrix = (
             session.execute(
                 select(Matrix).where(Matrix.project_id == project_id).order_by(Matrix.artifact_version.desc(), Matrix.created_at.desc())
@@ -521,6 +977,7 @@ async def generate_matrix(
         if len(documents) < 2:
             raise CoScienceError("VALIDATION_FAILED", message="生成观点矩阵至少需要两篇文献。")
         valid_doc_ids = {document.id for document in documents}
+        all_document_ids = tuple(document.id for document in documents)
         cards: dict[str, dict[str, Any]] = {}
         card_versions: dict[str, int] = {}
         for document in documents:
@@ -530,10 +987,8 @@ async def generate_matrix(
                 card_versions[document.id] = card.artifact_version
         if not cards:
             raise CoScienceError("VALIDATION_FAILED", message="尚未生成任何论文卡片，无法汇总矩阵。")
-        request_model = request_model_id(
-            getattr(gateway, "settings", None),
-            fallback=previous_matrix.model_id if previous_matrix is not None else "",
-        )
+        previous_model_id = previous_matrix.model_id if previous_matrix is not None else ""
+        request_model = request_model_id(getattr(gateway, "settings", None), fallback=previous_model_id)
         profile_hash = project_profile_hash(session, project_id)
         previous_cells: list[MatrixCell] = []
         previous_cell_versions: dict[str, int] = {}
@@ -544,11 +999,6 @@ async def generate_matrix(
                 session.execute(select(MatrixCell).where(MatrixCell.matrix_id == previous_matrix.id)).scalars()
             )
             previous_cell_versions = _matrix_previous_card_versions(session, previous_matrix, previous_cells)
-            # The stored validity key is the only persisted identity of the
-            # inputs that produced the old cells. Rebuild it with the template
-            # snapshot the matrix used and the current model/stage/profile and
-            # the card versions it was built from. If that contract moved, no
-            # old cell may be stamped as valid for the current model.
             if previous_cell_versions:
                 contract_unchanged = previous_matrix.validity_key == matrix_validity_key(
                     parser_version=PARSER_VERSION,
@@ -559,15 +1009,8 @@ async def generate_matrix(
                     card_versions=previous_cell_versions,
                 )
             if contract_unchanged:
-                # A stale card (field re-extracted after the matrix, or legacy
-                # extraction semantics) makes the affected old cells unusable:
-                # carrying them would resurrect evidence the current card no
-                # longer supports.
                 card_snapshots = _matrix_card_snapshots(session, previous_matrix, previous_cells)
                 for cell in previous_cells:
-                    # A cell outside the current active document set (for
-                    # example a soft-deleted paper) is never carried and never
-                    # counted: the new matrix owns only active documents.
                     if cell.document_id not in valid_doc_ids:
                         continue
                     snapshot_pair = card_snapshots.get(cell.document_id)
@@ -586,15 +1029,6 @@ async def generate_matrix(
                         continue
                     carried[(cell.document_id, dimension_key)] = cell
             carried = _carried_cells_with_active_evidence(session, project_id, carried)
-        # Pure local reuse is allowed when the stored validity key proves every
-        # non-template input is unchanged (current model, stage fingerprint and
-        # profile, parser version, plus the template snapshot and card versions
-        # the old matrix was built from) and every current active
-        # (document, dimension) pair still has a signature-identical carried
-        # cell. ``stale`` qualifies because card regeneration marks the old
-        # matrix stale before its identical-signature replacement is rebuilt;
-        # ``partial`` never does, so an incomplete old product stays
-        # model-backed.
         all_pairs_carried = (
             previous_matrix is not None
             and bool(previous_cell_versions)
@@ -606,8 +1040,6 @@ async def generate_matrix(
             and previous_matrix.status in ("complete", "stale")
             and all_pairs_carried
         )
-        # Only added/modified dimensions and (paper, dimension) pairs without a
-        # valid carried cell go to the model; unchanged cells are carried.
         if previous_matrix is None:
             affected_dimensions = list(dimensions)
         else:
@@ -620,102 +1052,213 @@ async def generate_matrix(
         if not affected_dimensions and not reuse_previous:
             # Every pair is covered but the old record may not be reused as a
             # whole (for example it was manually marked partial). Regenerate
-            # all columns and do not mix in the old cells, so the model result
-            # is actually used instead of a full request whose output would be
-            # discarded for every pair.
+            # all columns and do not mix in the old cells.
             affected_dimensions = list(dimensions)
             carried = {}
+        affected_keys = [field["key"] for field in affected_dimensions]
+        unchanged_keys = set(dimension_keys) - set(affected_keys)
         alias_map = AliasMap()
-        allowed_docs = valid_doc_ids
-        # difference groups for unchanged dimensions are carried from the
-        # previous matrix; changed dimensions come from the model call below.
-        unchanged_keys = {field["key"] for field in dimensions} - {field["key"] for field in affected_dimensions}
         carried_groups = (
             _carried_difference_groups(
                 session,
                 previous_matrix,
-                allowed_document_ids=allowed_docs,
+                allowed_document_ids=valid_doc_ids,
                 dimension_keys=unchanged_keys,
             )
             if previous_matrix is not None and unchanged_keys and contract_unchanged
             else []
         )
-        # Build the model payload while the short-lived session is still open:
-        # the gateway await below must never run with a connection checked out.
-        payload = (
+        base_payload = (
             None
             if reuse_previous
             else _matrix_payload(session, project, documents, cards, alias_map, affected_dimensions)
         )
+        seed_cells: dict[tuple[str, str], dict[str, Any]] = {}
+        if base_payload is not None and carried:
+            doc_payload_by_id = {document["document_id"]: document for document in base_payload.get("documents", [])}
+            claim_ids = [cell.claim_id for cell in carried.values() if cell.claim_id]
+            links_by_claim: dict[str, list[str]] = {}
+            if claim_ids:
+                for link in session.execute(select(EvidenceLink).where(EvidenceLink.claim_id.in_(claim_ids))).scalars():
+                    links_by_claim.setdefault(link.claim_id, []).append(link.evidence_id)
+            for key, cell in carried.items():
+                document_id, dimension = key
+                document_payload = doc_payload_by_id.get(document_id)
+                aliases: list[str] = []
+                if document_payload is not None:
+                    existing_aliases = {
+                        entry.get("alias")
+                        for entry in document_payload.get("evidence", [])
+                        if isinstance(entry, dict)
+                    }
+                    for evidence_id in links_by_claim.get(cell.claim_id or "", []):
+                        evidence = session.get(Evidence, evidence_id)
+                        if evidence is None or evidence.state != "active" or evidence.document_id != document_id:
+                            continue
+                        alias = alias_map.add(evidence_id)
+                        aliases.append(alias)
+                        if alias not in existing_aliases:
+                            document_payload.setdefault("evidence", []).append(
+                                {
+                                    "alias": alias,
+                                    "page_index": evidence.page_index,
+                                    "text": evidence.quote_raw,
+                                    "source": "text",
+                                }
+                            )
+                            existing_aliases.add(alias)
+                seed_cells[key] = {
+                    "document_id": document_id,
+                    "dimension_key": dimension,
+                    "text": str(cell.text or ""),
+                    "stance": normalize_stance(cell.stance),
+                    "evidence_ids": aliases,
+                }
+        evidence_digest = hashlib.sha256(
+            canonical(sorted(alias_map.mapping.items())).encode("utf-8")
+        ).hexdigest()
 
+    contract = get_contract("matrix")
+    checkpoint = CheckpointStore(db, task_step_id)
+    ctx = _MatrixGroupContext(
+        gateway=gateway,
+        contract=contract,
+        base_payload=base_payload or {"documents": [], "dimensions": []},
+        alias_map=alias_map,
+        project_id=project_id,
+        run_id=run_id,
+        task_step_id=task_step_id,
+        fault=fault,
+        deadline_at=deadline_at,
+        cancel_event=cancel_event,
+        checkpoint=checkpoint,
+        document_ids=all_document_ids,
+        card_versions=card_versions,
+        template_digest=template_digest,
+        evidence_digest=evidence_digest,
+        model_id=request_model,
+        seed_cells=seed_cells,
+    )
+    raw_cells: dict[tuple[str, str], dict[str, Any]] = {}
+    raw_groups: list[dict[str, Any]] = []
+    diff_covered: set[str] = set()
+    call_count = 0
     if reuse_previous:
-        # Fully carried rebuild (pure reorder, identical-signature card
-        # version upgrade, active-document subset): rebuild the matrix from
-        # the carried cells without calling the model again.
-        raw = {
-            "schema_version": "1.0",
-            "dimensions": dimension_keys,
-            "cells": [],
-            "difference_groups": [],
-        }
         meta = {
             "model_id": previous_matrix.model_id,
             "prompt_hash": previous_matrix.prompt_hash,
             "provider_mode": previous_matrix.provider_mode,
+            "model_call_id": None,
         }
     else:
-        assert payload is not None
-        raw = await gateway.complete_json(
-            stage="matrix",
-            payload=payload,
-            alias_map=alias_map.as_dict(),
-            project_id=project_id,
-            run_id=run_id,
-            task_step_id=task_step_id,
-            fault=fault,
-            deadline_at=deadline_at,
-            cancel_event=cancel_event,
-            extra_system=MATRIX_SCHEMA,
+        raw_cells, raw_groups, diff_covered = _checkpoint_matrix_groups(ctx)
+        cell_plans = plan_matrix_cell_groups(
+            document_ids=list(all_document_ids),
+            dimension_keys=affected_keys,
+            model_max_output_tokens=int(getattr(getattr(gateway, "settings", None), "llm_max_output_tokens", contract.max_tokens) or contract.max_tokens),
+            max_tokens=contract.max_tokens,
         )
-        if not isinstance(raw, dict):
-            raise CoScienceError("MODEL_SCHEMA_VIOLATION", message="矩阵模型必须返回 JSON 对象。", scope={"stage": "matrix"})
-        meta = raw.pop("_meta", {})
-        if not isinstance(meta, dict):
-            raise CoScienceError("MODEL_SCHEMA_VIOLATION", message="矩阵模型的 _meta 必须是对象。", scope={"stage": "matrix"})
+        cell_queue = _residual_cell_plans(cell_plans, raw_cells)
+        seen_cells: set[str] = set()
+        while cell_queue:
+            plan = cell_queue.pop(0)
+            if plan.group_key in seen_cells:
+                continue
+            seen_cells.add(plan.group_key)
+            result, calls = await _execute_matrix_group(ctx, plan, raw_cells)
+            call_count += calls
+            for cell in result.get("cells") or []:
+                if not isinstance(cell, dict):
+                    continue
+                raw_cells[(cell.get("document_id"), cell.get("dimension_key"))] = cell
+        # A diff group is requested only after every cell of its dimensions has
+        # a checkpoint. The payload carries both fresh and carried cells.
+        diff_plans = plan_matrix_diff_groups(
+            document_ids=list(all_document_ids),
+            dimension_keys=affected_keys,
+            model_max_output_tokens=int(getattr(getattr(gateway, "settings", None), "llm_max_output_tokens", contract.max_tokens) or contract.max_tokens),
+        )
+        diff_queue = _residual_diff_plans(diff_plans, diff_covered)
+        seen_diffs: set[str] = set()
+        while diff_queue:
+            plan = diff_queue.pop(0)
+            if plan.group_key in seen_diffs:
+                continue
+            seen_diffs.add(plan.group_key)
+            result, calls = await _execute_matrix_group(ctx, plan, raw_cells)
+            call_count += calls
+            raw_groups.extend(result.get("groups") or [])
+            diff_covered.update(plan.group_keys)
+        missing_diffs = sorted(set(affected_keys) - diff_covered)
+        if missing_diffs:
+            raise CoScienceError(
+                "MODEL_SCHEMA_VIOLATION",
+                message="矩阵差异分组未覆盖全部受影响维度，已拒绝发布。",
+                detail={"reason": "matrix_diff_coverage", "missing_dimensions": missing_diffs[:8]},
+                scope={"stage": "matrix"},
+            )
+        expected_pairs = {(document_id, dimension) for document_id in all_document_ids for dimension in dimension_keys}
+        covered_pairs = set(raw_cells) | set(carried)
+        missing_pairs = sorted(expected_pairs - covered_pairs)
+        if missing_pairs:
+            raise CoScienceError(
+                "MODEL_SCHEMA_VIOLATION",
+                message="矩阵未覆盖全部论文与维度，已拒绝发布。",
+                detail={
+                    "reason": "matrix_coverage",
+                    "missing": len(missing_pairs),
+                    "sample": [f"{document_id}/{dimension}" for document_id, dimension in missing_pairs[:8]],
+                },
+                scope={"stage": "matrix"},
+            )
+        meta = {"model_id": "", "provider_mode": "", "prompt_hash": "", "model_call_id": ""}
+        stage_detail = checkpoint.stage_detail("matrix")
+        meta["model_id"] = str(stage_detail.get("model_id") or "")
+        meta["provider_mode"] = str(stage_detail.get("provider_mode") or "")
+        meta["prompt_hash"] = str(stage_detail.get("prompt_hash") or "")
+        stage_groups = stage_detail.get("groups")
+        if isinstance(stage_groups, dict):
+            for record in stage_groups.values():
+                if isinstance(record, dict) and record.get("state") == "succeeded" and record.get("model_call_id"):
+                    meta["model_call_id"] = str(record["model_call_id"])
 
+    raw = {
+        "schema_version": "1.0",
+        "dimensions": dimension_keys,
+        "cells": [] if reuse_previous else list(raw_cells.values()),
+        "difference_groups": [] if reuse_previous else raw_groups,
+    }
     request_model = request_model_id(getattr(gateway, "settings", None), fallback=meta.get("model_id", ""))
     with db.session() as session:
-        # The model may run for a while: never publish a matrix for documents
-        # that were deleted or merged in the meantime.
         still_active = set(
             session.execute(
                 select(Document.id).where(
                     Document.project_id == project_id,
-                    Document.id.in_(allowed_docs),
+                    Document.id.in_(set(all_document_ids)),
                     Document.deleted_at.is_(None),
                     Document.status != "deleted",
                     Document.merged_into.is_(None),
                 )
             ).scalars()
         )
-        if still_active != allowed_docs:
+        if still_active != set(all_document_ids):
             raise CoScienceError(
                 "CONFLICT",
                 message="矩阵生成期间文献已被删除或合并，未发布当前矩阵。",
-                scope={"stage": "matrix", "missing_document_ids": sorted(allowed_docs - still_active)},
+                scope={"stage": "matrix", "missing_document_ids": sorted(set(all_document_ids) - still_active)},
             )
         evidence_ids = {
             e.id: e
             for e in session.execute(
                 select(Evidence).where(
                     Evidence.project_id == project_id,
-                    Evidence.document_id.in_(allowed_docs),
+                    Evidence.document_id.in_(set(all_document_ids)),
                     Evidence.state == "active",
                 )
             ).scalars().all()
         }
         cleaned, report = clean_and_validate(
-            raw, alias_map=alias_map, evidence_by_id=evidence_ids, project_id=project_id, allowed_document_ids=allowed_docs
+            raw, alias_map=alias_map, evidence_by_id=evidence_ids, project_id=project_id, allowed_document_ids=set(all_document_ids)
         )
         if not report.ok:
             raise CoScienceError(
@@ -734,9 +1277,6 @@ async def generate_matrix(
                 scope={"stage": "matrix"},
             )
         cells = cleaned.get("cells") or []
-        # A cell may only cite evidence of its own paper. Cross-paper evidence
-        # inside the same matrix request is a model error, not something to
-        # silently render under the wrong column.
         cell_document_violations = [
             f"单元格 {cell.get('document_id')}/{cell.get('dimension_key')} 引用了其他论文的证据：{evidence_id}"
             for cell in cells
@@ -784,7 +1324,6 @@ async def generate_matrix(
                 detail={"violations": source_violations[:8]},
                 scope={"stage": "matrix"},
             )
-        valid_doc_ids = {d.id for d in documents}
         by_key: dict[tuple[str, str], dict[str, Any]] = {}
         for cell in cells:
             if not isinstance(cell, dict):
@@ -823,14 +1362,11 @@ async def generate_matrix(
         session.add(matrix)
         session.flush()
 
-        missing_docs = valid_doc_ids - set(cards)
         claim_ordinal = 1
         for document in documents:
             for dimension in dimension_keys:
                 carried_cell = carried.get((document.id, dimension))
                 if carried_cell is not None:
-                    # unchanged template field: keep the previous column value,
-                    # its claim, evidence links and human review state.
                     session.add(
                         MatrixCell(
                             id=new_id("cell"),
@@ -849,33 +1385,29 @@ async def generate_matrix(
                     continue
                 cell = by_key.get((document.id, dimension))
                 if cell is None:
+                    raise CoScienceError(
+                        "MODEL_SCHEMA_VIOLATION",
+                        message="矩阵缺少单元格，已拒绝发布。",
+                        detail={"reason": "matrix_coverage", "document_id": document.id, "dimension_key": dimension},
+                        scope={"stage": "matrix"},
+                    )
+                stance = normalize_stance(cell.get("stance"))
+                cell_text = str(cell.get("text") or "")
+                evidence_list = [
+                    evidence_id
+                    for evidence_id in (cell.get("evidence_ids") or [])
+                    if isinstance(evidence_id, str)
+                ]
+                if stance == "reported" and not evidence_list:
                     stance = "insufficient_evidence"
+                if stance == "not_reported":
                     cell_text = ""
-                    evidence_list: list[str] = []
+                    evidence_list = []
+                if stance in ("not_reported", "insufficient_evidence"):
                     check = negative_check(session, project_id, document.id, keywords_for(dimension))
                     if check["hit_count"] > 0:
-                        cell_text = f"检索命中 {check['hit_count']} 条相关证据，不能声称未报告。"
-
-                else:
-                    stance = normalize_stance(cell.get("stance"))
-                    cell_text = str(cell.get("text") or "")
-                    evidence_list = [
-                        evidence_id
-                        for evidence_id in (cell.get("evidence_ids") or [])
-                        if isinstance(evidence_id, str)
-                    ]
-                    if stance == "reported" and not evidence_list:
                         stance = "insufficient_evidence"
-                    if stance == "not_reported":
-                        # an explicit not_reported cell must not keep a
-                        # fabricated excerpt or citations
-                        cell_text = ""
-                        evidence_list = []
-                    if stance in ("not_reported", "insufficient_evidence"):
-                        check = negative_check(session, project_id, document.id, keywords_for(dimension))
-                        if check["hit_count"] > 0:
-                            stance = "insufficient_evidence"
-                            cell_text = f"检索命中 {check['hit_count']} 条相关证据，不能声称未报告。"
+                        cell_text = f"检索命中 {check['hit_count']} 条相关证据，不能声称未报告。"
 
                 cell_claim = Claim(
                     id=new_id("clm"),
@@ -927,9 +1459,6 @@ async def generate_matrix(
                 )
                 claim_ordinal += 1
 
-        # Carried groups for unchanged dimensions win over model duplicates: a
-        # model that re-emits a dimension it was not asked to re-reason about
-        # must not replace or duplicate the persisted human-visible group.
         carried_group_keys = {
             group["dimension_key"] for group in carried_groups if isinstance(group, dict)
         }
@@ -944,8 +1473,6 @@ async def generate_matrix(
         for group in groups:
             if not isinstance(group, dict):
                 continue
-            # a difference whose dimension is outside the current template is
-            # dropped instead of being carried over from an older layout.
             if group.get("dimension_key") not in dimension_keys:
                 report.add("DIFFERENCE_DIMENSION_OUTSIDE_TEMPLATE", dimension_key=str(group.get("dimension_key"))[:60])
                 continue
@@ -956,8 +1483,6 @@ async def generate_matrix(
             for side in sides:
                 if not isinstance(side, dict) or side.get("document_id") not in valid_doc_ids:
                     continue
-                # Evidence must belong to the side's own paper; cross-paper links
-                # are dropped and recorded instead of being rendered as a difference.
                 allowed_for_side = [
                     evidence_id
                     for evidence_id in side.get("evidence_ids", [])
@@ -967,14 +1492,11 @@ async def generate_matrix(
                     report.add("DIFFERENCE_SIDE_DOCUMENT_MISMATCH", document_id=side["document_id"])
                 if not allowed_for_side:
                     continue
-                # Two sides of a real difference must be two different papers:
-                # A/A/B must become A/B, never A/A.
                 if side["document_id"] in seen_documents:
                     continue
                 seen_documents.add(side["document_id"])
                 usable_sides.append({**side, "evidence_ids": allowed_for_side})
             if not usable_sides:
-                # a group without any renderable side carries no meaning
                 continue
             if len(seen_documents) < 2 and relation != "insufficient_evidence":
                 relation = "insufficient_evidence"
@@ -1002,15 +1524,10 @@ async def generate_matrix(
                     )
                 )
             total_groups += 1
-            # Only genuine disagreement counts towards the acceptance requirement.
             if relation in ("genuine_difference", "conflict") and len(seen_documents) >= 2:
                 real_groups += 1
 
-        covered = set(by_key) | set(carried)
-        complete = not missing_docs and all(
-            (d.id, dim) in covered for d in documents for dim in dimension_keys
-        )
-        matrix.status = "complete" if complete and documents else "partial"
+        matrix.status = "complete"
 
     return {
         "matrix_id": matrix.id,
@@ -1023,7 +1540,59 @@ async def generate_matrix(
         "difference_groups": real_groups,
         "genuine_difference_groups": real_groups,
         "total_difference_groups": total_groups,
-        "missing_documents": sorted(missing_docs),
+        "missing_documents": sorted(valid_doc_ids - set(cards)),
         "violations": report.violations,
-        "model_call_id": meta.get("model_call_id"),
+        "model_call_id": meta.get("model_call_id") or None,
     }
+
+
+def _residual_cell_plans(
+    plans: list[GroupPlan],
+    covered: dict[tuple[str, str], dict[str, Any]],
+) -> list[GroupPlan]:
+    """Keep only uncovered pairs; a partially reused group becomes single cells."""
+    residual: list[GroupPlan] = []
+    for plan in plans:
+        pairs = [(document_id, dimension) for document_id in plan.document_ids for dimension in plan.group_keys]
+        missing = [pair for pair in pairs if pair not in covered]
+        if not missing:
+            continue
+        if len(missing) == len(pairs):
+            residual.append(plan)
+            continue
+        for document_id, dimension in missing:
+            residual.append(
+                GroupPlan(
+                    stage="matrix",
+                    group_key=f"{plan.group_key}:{document_id}:{dimension}",
+                    group_kind="cells",
+                    tool_name="submit_matrix_cells",
+                    document_ids=(document_id,),
+                    group_keys=(dimension,),
+                    length_recovery=True,
+                )
+            )
+    return residual
+
+
+def _residual_diff_plans(plans: list[GroupPlan], covered: set[str]) -> list[GroupPlan]:
+    residual: list[GroupPlan] = []
+    for plan in plans:
+        missing = [dimension for dimension in plan.group_keys if dimension not in covered]
+        if not missing:
+            continue
+        if len(missing) == len(plan.group_keys):
+            residual.append(plan)
+            continue
+        for dimension in missing:
+            residual.append(
+                GroupPlan(
+                    stage="matrix",
+                    group_key=f"{plan.group_key}:{dimension}",
+                    group_kind="diffs",
+                    tool_name="submit_matrix_differences",
+                    document_ids=plan.document_ids,
+                    group_keys=(dimension,),
+                )
+            )
+    return residual

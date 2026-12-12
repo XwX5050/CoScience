@@ -14,10 +14,7 @@ class _PerDimensionDifferenceGateway(_RecordingGateway):
     """Emits one genuine difference group per requested dimension (like a model
     that only reasons about the dimensions it was asked for)."""
 
-    async def complete_json(self, *, stage, payload, alias_map, project_id, **kwargs):
-        raw = await super().complete_json(stage=stage, payload=payload, alias_map=alias_map, project_id=project_id, **kwargs)
-        if stage != "matrix":
-            return raw
+    def mutate_matrix(self, raw: dict, payload: dict) -> dict:
         groups = []
         for dimension in payload.get("dimensions", []):
             sides = [
