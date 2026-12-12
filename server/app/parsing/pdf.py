@@ -66,7 +66,7 @@ from .pdf_sources import (
 
 PARSER_NAME = "mineru"
 PARSER_MAJOR = 2
-PARSER_VERSION = "4.2.3-adapter-3"
+PARSER_VERSION = "4.2.3-adapter-4"
 LEGACY_PARSER_NAME = "pdfplumber"
 LEGACY_PARSER_VERSION = "1.2"
 
