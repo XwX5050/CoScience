@@ -342,6 +342,7 @@ const DETAIL_LABELS = {
   protocol_version: "协议版本",
   has_reasoning_content: "仅返回思考内容",
   violations: "违规项",
+  errors: "错误项",
   status: "状态",
   verified: "完整验收通过",
   structure_ok: "结构校验通过",
@@ -398,11 +399,21 @@ const SAFE_RECONCILIATION = new Set([
 ]);
 
 const MAX_DETAIL_CHARS = 120;
+const MAX_LIST_SUMMARIES = 3;
+const MAX_LIST_SCAN = 16;
+const MAX_LIST_COUNT = 99;
+
+// Structural keys that make a schema violation readable. Values are only
+// accepted when they are scalars, so nested provider payloads are never
+// expanded in the UI.
+const LIST_ITEM_KEYS = ["field", "path", "code", "reason", "alias", "expected", "actual", "type"] as const;
 
 export interface SafeDetailEntry {
   key: string;
   label: string;
   value: string;
+  items?: string[];
+  remaining?: number;
 }
 
 function boundedText(value: string): string {
@@ -433,16 +444,52 @@ function detailScalar(key: DetailKey, raw: unknown): string | null {
   return redactSensitive(text);
 }
 
+function boundedListItem(text: string): string | null {
+  const cleaned = boundedText(text);
+  if (!cleaned || cleaned === "[redacted]") return null;
+  return cleaned;
+}
+
+function listItemSummary(raw: unknown): string | null {
+  if (typeof raw === "string") return boundedListItem(raw);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const parts: string[] = [];
+  for (const key of LIST_ITEM_KEYS) {
+    const value = record[key];
+    if (typeof value === "string") {
+      if (value.trim()) parts.push(value);
+    } else if (typeof value === "number" || typeof value === "boolean") {
+      parts.push(String(value));
+    }
+    if (parts.length >= 4) break;
+  }
+  return parts.length ? boundedListItem(parts.join(" · ")) : null;
+}
+
+function safeListEntry(key: "violations" | "errors", label: string, raw: unknown): SafeDetailEntry | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const total = Math.min(raw.length, MAX_LIST_COUNT);
+  const items: string[] = [];
+  for (const item of raw.slice(0, MAX_LIST_SCAN)) {
+    const summary = listItemSummary(item);
+    if (!summary || items.includes(summary)) continue;
+    items.push(summary);
+    if (items.length >= MAX_LIST_SUMMARIES) break;
+  }
+  const entry: SafeDetailEntry = { key, label, value: `${total} 项`, items };
+  if (total > items.length) entry.remaining = total - items.length;
+  return entry;
+}
+
 export function safeErrorDetail(detail: unknown): SafeDetailEntry[] {
   if (!detail || typeof detail !== "object" || Array.isArray(detail)) return [];
   const source = detail as Record<string, unknown>;
   const entries: SafeDetailEntry[] = [];
   for (const [key, label] of Object.entries(DETAIL_LABELS) as Array<[DetailKey, string]>) {
-    if (key === "violations") {
-      const raw = source[key];
-      if (Array.isArray(raw) && raw.length) {
-        entries.push({ key, label, value: `${Math.min(raw.length, 99)} 项（明细已省略）` });
-      }
+    if (key === "violations" || key === "errors") {
+      const entry = safeListEntry(key, label, source[key]);
+      if (entry) entries.push(entry);
       continue;
     }
     const value = detailScalar(key, source[key]);

@@ -169,7 +169,11 @@ describe("bounded error detail", () => {
     expect(entries.find((entry) => entry.key === "attempts")?.value).toBe("2");
     expect(entries.find((entry) => entry.key === "recovery_attempted")?.value).toBe("是");
     expect(entries.find((entry) => entry.key === "verified")?.value).toBe("否");
-    expect(entries.find((entry) => entry.key === "violations")?.value).toBe("2 项（明细已省略）");
+    expect(entries.find((entry) => entry.key === "violations")?.value).toBe("2 项");
+    expect(entries.find((entry) => entry.key === "violations")?.items).toEqual([
+      "summary[0] · missing",
+      "summary[1] · missing",
+    ]);
 
     const rendered = JSON.stringify(entries);
     expect(rendered).not.toContain("sk-live-secret");
@@ -203,5 +207,80 @@ describe("bounded error detail", () => {
     expect(stepLabel({ stage_label: "校验", paper_no: null })).toBe("校验");
     expect(safeErrorDetail(null)).toEqual([]);
     expect(safeErrorDetail([{ stage: "card" }])).toEqual([]);
+  });
+});
+
+describe("bounded violation and error lists", () => {
+  it("summarizes schema violations and string errors without expanding nested objects", () => {
+    const entries = safeErrorDetail({
+      violations: [
+        { field: "methods", reason: "unknown_evidence_alias", alias: "E9" },
+        { code: "MODEL_SCHEMA_MISSING_FIELD", field: "summary.text" },
+        { nested: { provider: "raw payload sk-live-secret" } },
+        "template_fields 引用了模板外字段: 'outside'",
+      ],
+      errors: ["字段 methods 引用了未提供的证据别名: E9", "cells[0] 必须是对象。"],
+    });
+
+    const violations = entries.find((entry) => entry.key === "violations");
+    expect(violations?.value).toBe("4 项");
+    expect(violations?.items).toEqual([
+      "methods · unknown_evidence_alias · E9",
+      "summary.text · MODEL_SCHEMA_MISSING_FIELD",
+      "template_fields 引用了模板外字段: 'outside'",
+    ]);
+    expect(violations?.remaining).toBe(1);
+
+    const errors = entries.find((entry) => entry.key === "errors");
+    expect(errors?.value).toBe("2 项");
+    expect(errors?.items).toEqual(["字段 methods 引用了未提供的证据别名: E9", "cells[0] 必须是对象。"]);
+    expect(errors?.remaining).toBeUndefined();
+
+    const rendered = JSON.stringify(entries);
+    expect(rendered).not.toContain("raw payload");
+    expect(rendered).not.toContain("nested");
+  });
+
+  it("shows at most three summaries and bounds each summary", () => {
+    const long = "x".repeat(400);
+    const entries = safeErrorDetail({
+      violations: Array.from({ length: 20 }, (_, index) => ({ field: `field_${index}`, reason: long })),
+      errors: ["e1", "e2", "e3", "e4"],
+    });
+
+    const violations = entries.find((entry) => entry.key === "violations");
+    expect(violations?.value).toBe("20 项");
+    expect(violations?.items).toHaveLength(3);
+    expect(violations?.remaining).toBe(17);
+    for (const item of violations?.items ?? []) {
+      expect(item.length).toBeLessThanOrEqual(120);
+      expect(item.endsWith("…")).toBe(true);
+    }
+
+    const errors = entries.find((entry) => entry.key === "errors");
+    expect(errors?.value).toBe("4 项");
+    expect(errors?.items).toEqual(["e1", "e2", "e3"]);
+    expect(errors?.remaining).toBe(1);
+  });
+
+  it("omits empty and malformed lists", () => {
+    expect(safeErrorDetail({ violations: [], errors: [], stage: "card" }).map((entry) => entry.key)).toEqual(["stage"]);
+    expect(safeErrorDetail({ violations: "two", errors: { message: "raw" } })).toEqual([]);
+  });
+
+  it("redacts secret-like text inside list summaries", () => {
+    const entries = safeErrorDetail({
+      violations: [
+        { field: "methods", reason: "api_key=sk-live-secret" },
+        "Authorization: Bearer sk-live-secret",
+        "plain sk-live-secret",
+      ],
+      errors: ["模型返回 sk-live-secret"],
+    });
+
+    const rendered = JSON.stringify(entries);
+    expect(rendered).not.toContain("sk-live-secret");
+    expect(rendered).not.toContain("Bearer sk-live");
+    expect(rendered).toContain("[已隐藏]");
   });
 });

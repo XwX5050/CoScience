@@ -156,14 +156,35 @@ function FailureStepCard({ step }: { step: TaskStep }) {
           </div>
           {detail.length ? (
             <dl className="row" style={{ flexWrap: "wrap", gap: "4px 12px", margin: 0 }}>
-              {detail.map((entry) => (
-                <div key={entry.key} className="row" style={{ gap: 4 }}>
-                  <dt className="muted">{entry.label}</dt>
-                  <dd className="mono" style={{ margin: 0 }}>
-                    {entry.value}
-                  </dd>
-                </div>
-              ))}
+              {detail.map((entry) =>
+                entry.items ? (
+                  <div key={entry.key} className="stack" style={{ flexBasis: "100%", gap: 2 }}>
+                    <dt className="muted">{entry.label}</dt>
+                    <dd className="stack" style={{ margin: 0, gap: 2 }}>
+                      <span className="mono">{entry.value}</span>
+                      {entry.items.length ? (
+                        <ul aria-label={`${entry.label}摘要`} style={{ margin: 0, paddingLeft: 16 }}>
+                          {entry.items.map((item, index) => (
+                            <li key={index} className="mono">
+                              {item}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <span className="muted">明细无法安全展示。</span>
+                      )}
+                      {entry.remaining ? <span className="muted">另有 {entry.remaining} 项未展示。</span> : null}
+                    </dd>
+                  </div>
+                ) : (
+                  <div key={entry.key} className="row" style={{ gap: 4 }}>
+                    <dt className="muted">{entry.label}</dt>
+                    <dd className="mono" style={{ margin: 0 }}>
+                      {entry.value}
+                    </dd>
+                  </div>
+                ),
+              )}
             </dl>
           ) : (
             <span className="muted">没有额外细节；未在白名单内的字段不会显示。</span>

@@ -82,6 +82,18 @@ function taskDetail(overrides: Partial<TaskDetail> = {}): TaskDetail {
           attempts: 2,
           reason: "tool_not_called",
           provider_status: 504,
+          violations: [
+            { field: "summary[0]", reason: "missing" },
+            { field: "summary[1]", reason: "missing" },
+            { field: "summary[2]", reason: "missing" },
+            { field: "summary[3]", reason: "missing" },
+            { nested: { provider: "raw nested payload" } },
+          ],
+          errors: [
+            "字段 methods 引用了未提供的证据别名: E9",
+            "cells[0] 必须是对象。",
+            "模型返回 sk-live-secret",
+          ],
           provider_message: "raw provider payload sk-live-secret",
           api_key: "sk-live-secret",
           headers: { authorization: "Bearer sk-live-secret" },
@@ -194,13 +206,84 @@ describe("TasksPage actionable failures", () => {
     expect(within(card).getByText("尝试次数")).toBeVisible();
     expect(within(card).getByText("2")).toBeVisible();
 
+    expect(within(card).getByText("违规项")).toBeVisible();
+    expect(within(card).getByText("5 项")).toBeVisible();
+    const violationList = within(card).getByRole("list", { name: "违规项摘要" });
+    expect(within(violationList).getAllByRole("listitem")).toHaveLength(3);
+    expect(within(violationList).getByText("summary[0] · missing")).toBeVisible();
+    expect(within(card).getByText("另有 2 项未展示。")).toBeVisible();
+    expect(within(card).getByText("错误项")).toBeVisible();
+    expect(within(card).getByText("3 项")).toBeVisible();
+    const errorList = within(card).getByRole("list", { name: "错误项摘要" });
+    expect(within(errorList).getAllByRole("listitem")).toHaveLength(3);
+    expect(within(errorList).getByText("字段 methods 引用了未提供的证据别名: E9")).toBeVisible();
+    expect(within(errorList).getByText("模型返回 [已隐藏]")).toBeVisible();
+
     expect(document.body.textContent).not.toContain("sk-live-secret");
+    expect(document.body.textContent).not.toContain("raw nested payload");
     expect(document.body.textContent).not.toContain("provider_message");
     expect(document.body.textContent).not.toContain("authorization");
     expect(within(card).queryByText("本地解析")).not.toBeInTheDocument();
 
     await userEvent.click(within(outcome).getByRole("button", { name: /从检查点恢复（复用仍有效的检查点）/ }));
     await waitFor(() => expect(apiMock.post).toHaveBeenCalledWith(`/api/v1/tasks/${TASK_ID}/resume`, {}));
+  });
+
+  it("bounds violation summaries and hides empty violation and error lists", async () => {
+    const long = "y".repeat(400);
+    const failed = taskDetail({
+      state: "failed",
+      units_completed: 0,
+      error_code: "MODEL_SCHEMA_VIOLATION",
+      error_message: "模型返回结构不符合契约，已拒绝写入结果。",
+      steps: [
+        {
+          id: "step_card_schema",
+          stage: "card",
+          stage_label: "单篇精读",
+          document_id: "doc_1",
+          paper_no: "P1",
+          state: "failed",
+          attempt: 1,
+          error_code: "MODEL_SCHEMA_VIOLATION",
+          error_message: "模型返回结构不符合契约，已拒绝写入结果。",
+          started_at: "2026-12-12T08:00:00Z",
+          finished_at: "2026-12-12T08:00:10Z",
+          detail: {
+            violations: Array.from({ length: 6 }, (_, index) => ({ field: `summary[${index}]`, reason: long })),
+            errors: [],
+          },
+        },
+      ],
+    });
+    apiMock.get.mockImplementation((path: string) => {
+      if (path === "/api/v1/tasks?project_id=prj_test") {
+        return Promise.resolve({
+          items: [listItem({ state: "failed", units_completed: 0, error_code: "MODEL_SCHEMA_VIOLATION" })],
+        });
+      }
+      if (path === `/api/v1/tasks/${TASK_ID}`) return Promise.resolve(failed);
+      return Promise.reject(new Error(`未 mock 的 GET：${path}`));
+    });
+
+    renderPage();
+    await userEvent.click(await screen.findByRole("button", { name: "查看原因" }));
+
+    const card = await screen.findByRole("article", { name: "单篇精读 · 论文 P1 失败" });
+    await userEvent.click(within(card).getByText("技术错误码与详情"));
+
+    expect(within(card).getByText("违规项")).toBeVisible();
+    expect(within(card).getByText("6 项")).toBeVisible();
+    expect(within(card).queryByText("错误项")).not.toBeInTheDocument();
+    const summaries = within(card).getByRole("list", { name: "违规项摘要" });
+    const items = within(summaries).getAllByRole("listitem");
+    expect(items).toHaveLength(3);
+    for (const item of items) {
+      expect(item.textContent?.length ?? 0).toBeLessThanOrEqual(120);
+      expect(item.textContent?.endsWith("…")).toBe(true);
+    }
+    expect(within(card).getByText("另有 3 项未展示。")).toBeVisible();
+    expect(document.body.textContent).not.toContain(long);
   });
 
   it("keeps completed stages visible and explains failed states without successful results", async () => {
