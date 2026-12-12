@@ -12,7 +12,9 @@ from ...models import Document
 from ...services import documents as documents_service
 from ...services import materials as materials_service
 from ...services import userdata as userdata_service
+from ...services.materials_reports.request_scope import generation_scope
 from .common import (
+    MAX_DEADLINE_SECONDS,
     MAX_PAGE_INDEX,
     db_for,
     gateway_for,
@@ -21,6 +23,7 @@ from .common import (
     page_index_value,
     settings_for,
     task_payload,
+    trace_id_for,
 )
 
 router = APIRouter()
@@ -183,9 +186,23 @@ async def create_report(request: Request, document_id: str, payload: dict[str, A
         if document is None:
             raise CoScienceError("NOT_FOUND", scope={"document_id": document_id})
         project_id = document.project_id
-    return await materials_service.generate_report(
-        db_for(request), gateway_for(request), settings_for(request), project_id=project_id, document_id=document_id, focus=focus
-    )
+    settings = settings_for(request)
+    deadline_seconds = min(max(1, settings.task_deadline_seconds), MAX_DEADLINE_SECONDS)
+    async with generation_scope(
+        deadline_seconds=deadline_seconds,
+        is_disconnected=request.is_disconnected,
+    ) as scope:
+        return await materials_service.generate_report(
+            db_for(request),
+            gateway_for(request),
+            settings,
+            project_id=project_id,
+            document_id=document_id,
+            focus=focus,
+            run_id=trace_id_for(request),
+            deadline_at=scope.deadline_at,
+            cancel_event=scope.cancel_event,
+        )
 
 
 @router.get("/documents/{document_id}/reports/current")
