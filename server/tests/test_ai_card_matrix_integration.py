@@ -237,7 +237,17 @@ class ScriptedStructuredClient(FakeAiRuntimeClient):
         self.handler = handler
         self.requests_seen = 0
 
-    async def generate(self, request, *, deadline_at, cancel_event, on_text_delta=None, on_tool_delta=None, on_reset=None):
+    async def generate(
+        self,
+        request,
+        *,
+        deadline_at,
+        cancel_event,
+        on_text_delta=None,
+        on_tool_delta=None,
+        on_reset=None,
+        on_start=None,
+    ):
         self.requests_seen += 1
         payload = __import__("json").loads(request.messages[-1]["content"]).get("payload", {})
         if cancel_event is not None and cancel_event.is_set():
