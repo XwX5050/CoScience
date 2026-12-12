@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -149,6 +150,123 @@ _CREDENTIAL_ASSIGNMENT = re.compile(
     r"(?i)(api[_-]?key|x[_-]?api[_-]?key|authorization|x[_-]?coscience[a-z_-]*token|"
     r"access[_-]?token|refresh[_-]?token|token|secret|password)\s*[:=]\s*\S+"
 )
+# Content that must never be copied out of an error detail, even under a
+# whitelisted key. Keys are compared after removing separators and lowercasing.
+_CONTENT_KEYS: frozenset[str] = frozenset(
+    {
+        "text",
+        "quote",
+        "quoteraw",
+        "content",
+        "prompt",
+        "prompttext",
+        "systemprompt",
+        "providermessage",
+        "rawbody",
+        "body",
+        "response",
+        "messages",
+    }
+)
+_SAFE_REASON_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_SAFE_STAGE_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+# Keys with a shape/enum rule. Any other allowed key is sanitized generically
+# (recursive redaction plus bounds) by :func:`sanitize_error_detail`.
+_FIELD_RULE_KEYS: frozenset[str] = frozenset(
+    {
+        "provider_status",
+        "retry_after_ms",
+        "cancel_reason",
+        "finish_reason",
+        "reason",
+        "violations",
+        "has_reasoning_content",
+        "outcome",
+        "reconciliation",
+        "tool_name",
+        "tool_calls",
+        "group_key",
+        "protocol_version",
+        "stage",
+        "attempts",
+        "errors",
+        "status",
+        "recovery_attempted",
+        "truncated",
+        "deadline_limited",
+        "verified",
+        "structure_ok",
+        "summaries_ok",
+        "matrix_complete",
+        "acceptance_requirement_met",
+        "requires_matrix",
+        "documents",
+        "dimensions",
+        "matrix_cells",
+        "genuine_difference_groups",
+        "required_genuine_differences",
+        "matrix_id",
+        "matrix_status",
+        "required_genuine_differences_source",
+        "summaries",
+    }
+)
+# Bounding priority: lower index survives longer. Unknown keys are dropped first.
+_DETAIL_KEY_PRIORITY: tuple[str, ...] = (
+    "runtime_code",
+    "request_attempted",
+    "attempts",
+    "latency_ms",
+    "stage",
+    "group_key",
+    "reason",
+    "verified",
+    "structure_ok",
+    "provider_status",
+    "finish_reason",
+    "outcome",
+    "reconciliation",
+    "cancel_reason",
+    "deadline_limited",
+    "status",
+    "matrix_status",
+    "matrix_complete",
+    "summaries_ok",
+    "acceptance_requirement_met",
+    "requires_matrix",
+    "documents",
+    "dimensions",
+    "matrix_cells",
+    "genuine_difference_groups",
+    "required_genuine_differences",
+    "required_genuine_differences_source",
+    "matrix_id",
+    "retry_after_ms",
+    "tool_name",
+    "tool_calls",
+    "protocol_version",
+    "has_reasoning_content",
+    "recovery_attempted",
+    "truncated",
+    "violations",
+    "errors",
+    "summaries",
+    "usage",
+)
+_DETAIL_CORE_KEYS: frozenset[str] = frozenset(
+    {
+        "runtime_code",
+        "request_attempted",
+        "attempts",
+        "latency_ms",
+        "stage",
+        "group_key",
+        "reason",
+        "verified",
+        "structure_ok",
+    }
+)
+_LIST_DETAIL_KEYS: tuple[str, ...] = ("violations", "errors", "summaries")
 
 
 def sqlite_safe_int(value: Any, *, maximum: int = SQLITE_MAX_INT) -> int:
@@ -351,7 +469,12 @@ def _sanitize_detail_field(key: str, value: Any) -> Any:
     """Shape/enum check plus recursive redaction for one whitelisted field."""
     if key == "reason":
         text = _text_field(value)
-        return text if text in _SAFE_REASONS else "runtime_error"
+        if not text:
+            return "runtime_error"
+        # Runtime reasons keep their fixed enum; service-level diagnostics use
+        # a snake_case code (matrix_coverage, template_validation, ...). Free
+        # prose, including a provider message, is replaced.
+        return text if text in _SAFE_REASONS or _SAFE_REASON_PATTERN.fullmatch(text) else "runtime_error"
     if key == "cancel_reason":
         text = _text_field(value)
         return text if text in _SAFE_CANCEL_REASONS else "user"
@@ -361,7 +484,7 @@ def _sanitize_detail_field(key: str, value: Any) -> Any:
     if key == "reconciliation":
         text = _text_field(value)
         return text if text in _SAFE_RECONCILIATION else None
-    if key == "violations":
+    if key in {"violations", "errors"}:
         return _sanitize_violations(value)
     if key == "provider_status":
         return _safe_provider_status(value)
@@ -369,16 +492,47 @@ def _sanitize_detail_field(key: str, value: Any) -> Any:
         if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 600000:
             return None
         return value
-    if key == "has_reasoning_content":
+    if key in {"has_reasoning_content", "recovery_attempted", "truncated", "deadline_limited"}:
         return value if isinstance(value, bool) else None
-    if key == "tool_name":
-        text = _text_field(value)
-        return text[:120] if text else None
-    if key == "group_key":
+    if key in {"tool_name", "group_key"}:
         text = _text_field(value)
         return text[:120] if text else None
     if key == "finish_reason":
         return _text_field(value)
+    if key == "stage":
+        text = _text_field(value)
+        return text if text and _SAFE_STAGE_PATTERN.fullmatch(text) else None
+    if key == "attempts":
+        return _bounded_detail_int(value)
+    if key == "status":
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return _safe_provider_status(value)
+        text = _text_field(value)
+        return text[:120] if text else None
+    if key in {
+        "verified",
+        "structure_ok",
+        "summaries_ok",
+        "matrix_complete",
+        "acceptance_requirement_met",
+        "requires_matrix",
+    }:
+        return value if isinstance(value, bool) else None
+    if key in {
+        "documents",
+        "dimensions",
+        "matrix_cells",
+        "genuine_difference_groups",
+        "required_genuine_differences",
+    }:
+        return _bounded_detail_int(value)
+    if key in {"matrix_id", "matrix_status", "required_genuine_differences_source"}:
+        text = _text_field(value)
+        return text[:120] if text else None
+    if key == "summaries":
+        return _sanitize_value(value)
     return None
 
 
@@ -398,25 +552,28 @@ def _is_sensitive_key(key: Any) -> bool:
 
 
 def _sanitize_keyed_value(key: Any, value: Any, depth: int = 0) -> Any:
-    if _is_sensitive_key(key):
+    if _is_sensitive_key(key) or _normalized_key(key) in _CONTENT_KEYS:
         return "[redacted]"
     return _sanitize_value(value, depth)
 
 
-def _sanitize_violations(value: Any) -> list[dict[str, Any]] | None:
+def _sanitize_violations(value: Any) -> list[Any] | None:
     if not isinstance(value, list):
         return None
-    cleaned: list[dict[str, Any]] = []
+    cleaned: list[Any] = []
     for item in value[:_MAX_VIOLATIONS]:
-        if not isinstance(item, dict):
-            continue
-        entry: dict[str, Any] = {}
-        for index, (key, raw) in enumerate(item.items()):
-            if index >= 16:
-                break
-            safe_key = _redact_text(key) or "field"
-            entry[safe_key] = _sanitize_keyed_value(key, raw)
-        cleaned.append(entry)
+        if isinstance(item, dict):
+            entry: dict[str, Any] = {}
+            for index, (key, raw) in enumerate(item.items()):
+                if index >= 16:
+                    break
+                safe_key = _redact_text(key) or "field"
+                entry[safe_key] = _sanitize_keyed_value(key, raw)
+            cleaned.append(entry)
+        elif isinstance(item, str):
+            # Service-level schema violations are frequently plain strings
+            # (paper_cards/matrices), not runtime violation objects.
+            cleaned.append(_redact_text(item))
     return cleaned
 
 
@@ -459,6 +616,17 @@ def _bounded_int(value: Any, *, maximum: int = _MAX_COUNTER) -> int:
     return min(parsed, maximum)
 
 
+def _bounded_detail_int(value: Any, *, maximum: int = _MAX_COUNTER) -> int | None:
+    """A whitelisted counter from raw detail: invalid values are dropped."""
+    if isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if 0 <= parsed <= maximum else None
+
+
 def _safe_provider_status(value: Any) -> int | None:
     return sqlite_safe_status(value)
 
@@ -483,45 +651,74 @@ def _serialize_detail(detail: dict[str, Any]) -> bytes:
     return json.dumps(detail, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
 
 
-def _bounded_detail(detail: dict[str, Any]) -> dict[str, Any]:
-    if len(_serialize_detail(detail)) <= _MAX_DETAIL_BYTES:
+def _bounded_detail(detail: dict[str, Any], *, max_bytes: int = _MAX_DETAIL_BYTES) -> dict[str, Any]:
+    if len(_serialize_detail(detail)) <= max_bytes:
         return detail
-    keep = {
-        key: detail[key]
-        for key in (
-            "runtime_code",
-            "request_attempted",
-            "attempts",
-            "latency_ms",
-            "provider_status",
-            "reason",
-            "outcome",
-            "reconciliation",
-            "cancel_reason",
-            "deadline_limited",
-        )
-        if key in detail
+    bounded = dict(detail)
+    bounded["truncated"] = True
+    for limit in (4, 2, 1, 0):
+        for key in _LIST_DETAIL_KEYS:
+            value = bounded.get(key)
+            if isinstance(value, list) and len(value) > limit:
+                bounded[key] = value[:limit]
+        if len(_serialize_detail(bounded)) <= max_bytes:
+            return bounded
+    priority = {key: index for index, key in enumerate(_DETAIL_KEY_PRIORITY)}
+    droppable = sorted(
+        (key for key in bounded if key not in _DETAIL_CORE_KEYS and key != "truncated"),
+        key=lambda key: priority.get(key, len(_DETAIL_KEY_PRIORITY)),
+        reverse=True,
+    )
+    for key in droppable:
+        bounded.pop(key, None)
+        if len(_serialize_detail(bounded)) <= max_bytes:
+            return bounded
+    # Last-resort minimal shape; every value is small and bounded.
+    return {
+        "runtime_code": str(bounded.get("runtime_code") or "INTERNAL")[:20],
+        "request_attempted": bool(bounded.get("request_attempted")),
+        "truncated": True,
     }
-    keep["truncated"] = True
-    for optional in (
-        "provider_status",
-        "reason",
-        "outcome",
-        "reconciliation",
-        "cancel_reason",
-        "deadline_limited",
-    ):
-        if len(_serialize_detail(keep)) <= _MAX_DETAIL_BYTES:
-            return keep
-        keep.pop(optional, None)
-    if len(_serialize_detail(keep)) > _MAX_DETAIL_BYTES:
-        # Last-resort minimal shape; every value is small and bounded.
-        keep = {
-            "runtime_code": str(keep.get("runtime_code") or "INTERNAL")[:20],
-            "request_attempted": bool(keep.get("request_attempted")),
-            "truncated": True,
-        }
-    return keep
+
+
+def _sanitize_allowed_field(key: str, value: Any) -> Any:
+    if key in _FIELD_RULE_KEYS:
+        return _sanitize_detail_field(key, value)
+    return _sanitize_value(value)
+
+
+def sanitize_error_detail(
+    detail: Mapping[str, Any] | None,
+    *,
+    allowed_keys: Iterable[str] | None = None,
+    fallbacks: Mapping[str, Any] | None = None,
+    max_bytes: int = _MAX_DETAIL_BYTES,
+) -> dict[str, Any]:
+    """Whitelist, recursively redact and bound one error-detail payload.
+
+    The runtime mapper and the task runner both use this entry, so credentials,
+    prompts, provider bodies and evidence text have exactly one boundary.
+    ``allowed_keys`` defaults to the runtime whitelist; an allowed key without a
+    shape rule is sanitized generically. ``fallbacks`` fills a key that was
+    absent or invalid in the raw detail (for example the task step's stage).
+    """
+    raw = detail if isinstance(detail, Mapping) else {}
+    allowed = frozenset(allowed_keys) if allowed_keys is not None else _SAFE_DETAIL_KEYS
+    cleaned: dict[str, Any] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or key not in allowed:
+            continue
+        sanitized = _sanitize_allowed_field(key, value)
+        if sanitized is not None:
+            cleaned[key] = sanitized
+    if fallbacks:
+        for key, value in fallbacks.items():
+            if not isinstance(key, str) or key in cleaned or key not in allowed:
+                continue
+            sanitized = _sanitize_allowed_field(key, value)
+            if sanitized is not None:
+                cleaned[key] = sanitized
+    return _bounded_detail(cleaned, max_bytes=max_bytes)
 
 
 def map_runtime_error(exc: AiRuntimeError, *, deadline_limited: bool = False) -> CoScienceError:

@@ -15,6 +15,7 @@ from app.ai.errors import (
     is_unknown_outcome,
     ledger_state_for,
     map_runtime_error,
+    sanitize_error_detail,
     transport_error,
 )
 from app.errors import ERROR_CATALOG
@@ -430,3 +431,81 @@ def test_oversized_integer_digits_do_not_break_sanitization() -> None:
     serialized = json.dumps(mapped.detail, ensure_ascii=False, sort_keys=True, default=str).encode()
     assert len(serialized) <= 4096
     assert "9" * 100 not in serialized.decode()
+
+
+def test_public_sanitize_entry_matches_runtime_detail_mapping() -> None:
+    raw = {
+        "retry_after_ms": 5000,
+        "cancel_reason": "user",
+        "violations": [
+            {"field": "statements[0].text", "actual": "prefix sk-coscience-canary"},
+            "plain service violation",
+        ],
+        "prompt": "SECRET-PROMPT",
+        "provider_message": "SECRET-PROVIDER-BODY",
+    }
+    public = sanitize_error_detail(raw)
+    mapped = map_runtime_error(AiRuntimeError("TOOL_ARGUMENTS_INVALID", detail=raw))
+    assert public["retry_after_ms"] == mapped.detail["retry_after_ms"]
+    assert public["cancel_reason"] == mapped.detail["cancel_reason"]
+    assert public["violations"] == mapped.detail["violations"]
+    assert "prompt" not in public
+    assert "provider_message" not in public
+    assert "SECRET-PROMPT" not in repr(public)
+    assert "SECRET-PROVIDER-BODY" not in repr(public)
+
+
+def test_public_sanitize_entry_shares_the_runtime_content_boundary() -> None:
+    raw = {
+        "violations": [
+            {
+                "field": "statements[0]",
+                "text": "SECRET-EVIDENCE",
+                "quote_raw": "SECRET-QUOTE",
+                "nested": {"prompt": "SECRET-PROMPT", "provider_message": "SECRET-BODY"},
+            }
+        ]
+    }
+    public = sanitize_error_detail(raw)
+    mapped = map_runtime_error(AiRuntimeError("TOOL_ARGUMENTS_INVALID", detail=raw))
+    for secret in ("SECRET-EVIDENCE", "SECRET-QUOTE", "SECRET-PROMPT", "SECRET-BODY"):
+        assert secret not in repr(public)
+        assert secret not in repr(mapped.to_problem())
+
+
+def test_public_sanitize_entry_accepts_task_keys_and_fallbacks() -> None:
+    detail = {
+        "stage": "paper_card",
+        "group_key": "template:0",
+        "finish_reason": "stop",
+        "reason": "template_validation",
+        "errors": ["字段 methods 引用了未提供的证据别名: E9"],
+        "violations": ["plain service violation"],
+        "prompt": "SECRET-PROMPT",
+        "provider_message": "SECRET-PROVIDER-BODY",
+        "api_key": "sk-coscience-canary",
+    }
+    allowed = {"stage", "group_key", "finish_reason", "attempts", "reason", "errors", "violations"}
+    public = sanitize_error_detail(detail, allowed_keys=allowed, fallbacks={"attempts": 2})
+    assert public["stage"] == "paper_card"
+    assert public["group_key"] == "template:0"
+    assert public["finish_reason"] == "stop"
+    assert public["attempts"] == 2
+    assert public["reason"] == "template_validation"
+    assert public["errors"] == ["字段 methods 引用了未提供的证据别名: E9"]
+    assert public["violations"] == ["plain service violation"]
+    assert "prompt" not in public
+    assert "provider_message" not in public
+    assert "api_key" not in public
+
+
+def test_public_sanitize_entry_bounds_payload() -> None:
+    huge = "x" * 1200
+    public = sanitize_error_detail(
+        {"violations": [{"field": huge, "actual": {"k": huge}} for _ in range(20)], "reason": "schema_error"},
+        allowed_keys={"violations", "reason"},
+    )
+    serialized = json.dumps(public, ensure_ascii=False).encode()
+    assert len(serialized) <= 4096
+    assert public["truncated"] is True
+    assert "x" * 301 not in serialized.decode()

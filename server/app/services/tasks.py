@@ -14,13 +14,13 @@ import datetime as dt
 import hashlib
 import json
 import os
-import re
 import socket
 from typing import Any
 
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
+from ..ai.errors import sanitize_error_detail
 from ..config import Settings
 from ..db import Database
 from ..errors import CoScienceError
@@ -69,11 +69,10 @@ def _utcnow() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
 
 
-# A failed step may keep a diagnostic copy of ``CoScienceError.detail``. The
-# rules mirror the AI runtime sanitizer (``app.ai.errors``, M17): only
-# whitelisted keys survive, strings and nested values are redacted, and every
-# list/dict/text is bounded before it reaches SQLite. Prompts, provider bodies,
-# evidence text and credentials must never be persisted.
+# A failed step keeps a diagnostic copy of ``CoScienceError.detail``. The
+# whitelist is task-specific; sanitization itself is shared with the AI runtime
+# mapper through :func:`app.ai.errors.sanitize_error_detail`, so credentials,
+# prompts, provider bodies and evidence text have one boundary.
 _FAILURE_DETAIL_KEYS: tuple[str, ...] = (
     "stage",
     "group_key",
@@ -96,62 +95,6 @@ _FAILURE_DETAIL_KEYS: tuple[str, ...] = (
     "status",
     "truncated",
 )
-_MAX_FAILURE_DETAIL_BYTES = 4096
-_MAX_FAILURE_ITEMS = 8
-_MAX_FAILURE_DEPTH = 4
-_MAX_FAILURE_DICT_KEYS = 16
-_MAX_FAILURE_TEXT = 300
-_FAILURE_REASON_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-_FAILURE_CODE_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{2,40}$")
-_FAILURE_STAGE_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
-_FAILURE_SECRET_MARKERS: tuple[str, ...] = (
-    "sk-",
-    "canary",
-    "bearer",
-    "authorization",
-    "api_key",
-    "x-api-key",
-    "secret",
-)
-_FAILURE_CREDENTIAL_ASSIGNMENT = re.compile(
-    r"(?i)(api[_-]?key|x[_-]?api[_-]?key|authorization|x[_-]?coscience[a-z_-]*token|"
-    r"access[_-]?token|refresh[_-]?token|token|secret|password)\s*[:=]\s*\S+"
-)
-_FAILURE_SENSITIVE_KEYS = frozenset(
-    {
-        "apikey",
-        "xapikey",
-        "authorization",
-        "xcosciencetoken",
-        "xcoscienceaitoken",
-        "token",
-        "accesstoken",
-        "refreshtoken",
-        "secret",
-        "clientsecret",
-        "apisecret",
-        "password",
-        "passwd",
-        "privatekey",
-        "credential",
-        "credentials",
-    }
-)
-_FAILURE_CONTENT_KEYS = frozenset(
-    {
-        "text",
-        "quote",
-        "quoteraw",
-        "content",
-        "prompt",
-        "prompttext",
-        "providermessage",
-        "body",
-        "response",
-        "messages",
-    }
-)
-_FAILURE_KEY_SEPARATORS = re.compile(r"[^a-z0-9]+")
 _VERIFICATION_DETAIL_KEYS: tuple[str, ...] = (
     "stage",
     "attempts",
@@ -173,136 +116,6 @@ _VERIFICATION_DETAIL_KEYS: tuple[str, ...] = (
 _FAILURE_DIAGNOSTIC_KEYS = frozenset(_FAILURE_DETAIL_KEYS) | frozenset(_VERIFICATION_DETAIL_KEYS)
 
 
-def _failure_text(value: Any) -> str:
-    try:
-        return str(value)
-    except (ValueError, OverflowError):
-        return "[truncated]"
-
-
-def _failure_key(value: Any) -> str:
-    return _FAILURE_KEY_SEPARATORS.sub("", _failure_text(value).lower())
-
-
-def _redact_failure_text(value: Any) -> str:
-    text = _failure_text(value)
-    if _FAILURE_CREDENTIAL_ASSIGNMENT.search(text):
-        return "[redacted]"
-    lowered = text.lower()
-    if any(marker in lowered for marker in _FAILURE_SECRET_MARKERS):
-        return "[redacted]"
-    return text[:_MAX_FAILURE_TEXT]
-
-
-def _sanitize_failure_value(value: Any, depth: int = 0) -> Any:
-    if depth > _MAX_FAILURE_DEPTH:
-        return "[truncated]"
-    if value is None or isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        return max(-(2**31), min(2**31 - 1, value))
-    if isinstance(value, float):
-        return value if value == value and value not in {float("inf"), float("-inf")} else None
-    if isinstance(value, str):
-        return _redact_failure_text(value)
-    if isinstance(value, list):
-        return [_sanitize_failure_value(item, depth + 1) for item in value[:_MAX_FAILURE_ITEMS]]
-    if isinstance(value, dict):
-        cleaned: dict[str, Any] = {}
-        for index, (key, item) in enumerate(value.items()):
-            if index >= _MAX_FAILURE_DICT_KEYS:
-                break
-            safe_key = _redact_failure_text(key) or "key"
-            normalized = _failure_key(key)
-            if normalized in _FAILURE_SENSITIVE_KEYS or normalized in _FAILURE_CONTENT_KEYS:
-                cleaned[safe_key] = "[redacted]"
-            else:
-                cleaned[safe_key] = _sanitize_failure_value(item, depth + 1)
-        return cleaned
-    return "[truncated]"
-
-
-def _sanitize_failure_entries(value: Any) -> list[Any] | None:
-    if not isinstance(value, list):
-        return None
-    entries: list[Any] = []
-    for item in value[:_MAX_FAILURE_ITEMS]:
-        if isinstance(item, dict):
-            entries.append(_sanitize_failure_value(item))
-        elif isinstance(item, str):
-            entries.append(_redact_failure_text(item))
-    return entries
-
-
-def _bounded_failure_int(value: Any, *, maximum: int) -> int | None:
-    if isinstance(value, bool):
-        return None
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return parsed if 0 <= parsed <= maximum else None
-
-
-def _sanitize_failure_field(key: str, value: Any) -> Any:
-    if key == "reason":
-        text = _redact_failure_text(value) if isinstance(value, str) else None
-        return text if text and _FAILURE_REASON_PATTERN.fullmatch(text) else "runtime_error"
-    if key == "stage":
-        text = _redact_failure_text(value) if isinstance(value, str) else None
-        return text if text and _FAILURE_STAGE_PATTERN.fullmatch(text) else None
-    if key == "runtime_code":
-        text = _redact_failure_text(value) if isinstance(value, str) else None
-        return text if text and _FAILURE_CODE_PATTERN.fullmatch(text) else None
-    if key in {"group_key", "tool_name"}:
-        text = _redact_failure_text(value) if isinstance(value, str) else ""
-        return text[:120] or None
-    if key == "finish_reason":
-        text = _redact_failure_text(value) if isinstance(value, str) else ""
-        return text or None
-    if key in {"violations", "errors"}:
-        return _sanitize_failure_entries(value)
-    if key in {"attempts", "tool_calls", "protocol_version"}:
-        return _bounded_failure_int(value, maximum=1_000_000)
-    if key == "retry_after_ms":
-        return _bounded_failure_int(value, maximum=600_000)
-    if key == "provider_status":
-        parsed = _bounded_failure_int(value, maximum=599)
-        return parsed if parsed is not None and parsed >= 100 else None
-    if key in {"has_reasoning_content", "recovery_attempted", "truncated"}:
-        return value if isinstance(value, bool) else None
-    if key == "outcome":
-        return value if value in {"unknown", "cancelled"} else None
-    if key == "reconciliation":
-        return (
-            value
-            if value
-            in {
-                "running",
-                "unknown",
-                "completed_no_payload",
-                "completed",
-                "failed",
-                "cancelled",
-                "http_error",
-                "state_lost",
-            }
-            else None
-        )
-    if key == "cancel_reason":
-        return value if value in {"user", "deadline", "shutdown"} else None
-    if key == "status":
-        if isinstance(value, bool):
-            return None
-        if isinstance(value, int):
-            return value if 100 <= value <= 599 else None
-        if isinstance(value, str):
-            text = _redact_failure_text(value)
-            return text[:120] or None
-        return None
-    return _sanitize_failure_value(value)
-
-
 def _failure_detail(
     exc: CoScienceError,
     *,
@@ -310,92 +123,27 @@ def _failure_detail(
     attempts: int,
     group_key: str | None = None,
 ) -> dict[str, Any]:
-    raw = exc.detail if isinstance(exc.detail, dict) else {}
-    detail: dict[str, Any] = {}
-    for key in _FAILURE_DETAIL_KEYS:
-        if key not in raw:
-            continue
-        value = _sanitize_failure_field(key, raw[key])
-        if value is not None:
-            detail[key] = value
-    if "stage" not in detail:
-        scope = exc.scope if isinstance(exc.scope, dict) else {}
-        stage_value = _sanitize_failure_field("stage", scope.get("stage") or stage)
-        if stage_value is not None:
-            detail["stage"] = stage_value
-    if "group_key" not in detail and group_key:
-        group_value = _sanitize_failure_field("group_key", group_key)
-        if group_value is not None:
-            detail["group_key"] = group_value
-    if "attempts" not in detail and attempts > 0:
-        detail["attempts"] = min(int(attempts), 1_000_000)
-    return _bound_failure_detail(detail)
-
-
-def _verification_failure_detail(detail: dict[str, Any], *, attempts: int) -> dict[str, Any]:
-    payload = {"stage": "verify", "attempts": attempts, **detail}
-    cleaned: dict[str, Any] = {}
-    for key in _VERIFICATION_DETAIL_KEYS:
-        if key not in payload:
-            continue
-        value = _sanitize_failure_field(key, payload[key])
-        if value is not None:
-            cleaned[key] = value
-    return _bound_failure_detail(cleaned)
-
-
-def _failure_detail_size(detail: dict[str, Any]) -> int:
-    return len(
-        json.dumps(detail, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    scope = exc.scope if isinstance(exc.scope, dict) else {}
+    fallbacks: dict[str, Any] = {"stage": scope.get("stage") or stage, "attempts": attempts}
+    if group_key:
+        fallbacks["group_key"] = group_key
+    return sanitize_error_detail(
+        exc.detail if isinstance(exc.detail, dict) else {},
+        allowed_keys=_FAILURE_DETAIL_KEYS,
+        fallbacks=fallbacks,
     )
 
 
-def _bound_failure_detail(detail: dict[str, Any]) -> dict[str, Any]:
-    if _failure_detail_size(detail) <= _MAX_FAILURE_DETAIL_BYTES:
-        return detail
-    bounded = dict(detail)
-    bounded["truncated"] = True
-    for limit in (4, 2, 1, 0):
-        for key in ("violations", "errors", "summaries"):
-            value = bounded.get(key)
-            if isinstance(value, list) and len(value) > limit:
-                bounded[key] = value[:limit]
-        if _failure_detail_size(bounded) <= _MAX_FAILURE_DETAIL_BYTES:
-            return bounded
-    for key in (
-        "tool_calls",
-        "protocol_version",
-        "tool_name",
-        "has_reasoning_content",
-        "recovery_attempted",
-        "retry_after_ms",
-        "cancel_reason",
-        "outcome",
-        "reconciliation",
-        "runtime_code",
-        "provider_status",
-        "finish_reason",
-        "matrix_id",
-        "matrix_status",
-        "matrix_cells",
-        "matrix_complete",
-        "summaries",
-        "summaries_ok",
-        "documents",
-        "requires_matrix",
-        "required_genuine_differences_source",
-        "status",
-    ):
-        bounded.pop(key, None)
-        if _failure_detail_size(bounded) <= _MAX_FAILURE_DETAIL_BYTES:
-            return bounded
-    minimal: dict[str, Any] = {"truncated": True}
-    for key in ("stage", "group_key", "reason", "attempts", "violations", "errors", "verified", "structure_ok"):
-        if key in bounded:
-            minimal[key] = bounded[key]
-    if _failure_detail_size(minimal) <= _MAX_FAILURE_DETAIL_BYTES:
-        return minimal
-    return {"stage": "unknown", "reason": "runtime_error", "truncated": True}
+def _verification_failure_detail(detail: dict[str, Any], *, attempts: int) -> dict[str, Any]:
+    return sanitize_error_detail(
+        {"stage": "verify", "attempts": attempts, **detail},
+        allowed_keys=_VERIFICATION_DETAIL_KEYS,
+    )
+
+
+def _redacted_error_text(value: Any) -> str:
+    cleaned = sanitize_error_detail({"message": str(value)}, allowed_keys={"message"})
+    return str(cleaned.get("message", ""))
 
 
 def _parse_validity_key(file_sha256: str, parser_version: str) -> str:
@@ -1385,7 +1133,7 @@ class TaskRunner:
                 state="failed",
                 finished_at=_utcnow(),
                 error_code=error.code,
-                error_message=_redact_failure_text(exc)[:200],
+                error_message=_redacted_error_text(exc)[:200],
                 failure_detail=diagnostics,
             )
             log(
