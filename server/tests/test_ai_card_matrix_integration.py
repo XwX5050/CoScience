@@ -27,6 +27,7 @@ from app.models import (
     Document,
     Evidence,
     Matrix,
+    MatrixCell,
     Page,
     PaperCard,
     ParseRun,
@@ -364,7 +365,9 @@ def _seed_documents(db: Database, count: int = 1, template_fields: list[dict[str
     }
 
 
-def _task_step(db: Database, project_id: str, stage: str) -> tuple[str, str]:
+def _task_step(
+    db: Database, project_id: str, stage: str, document_id: str | None = None
+) -> tuple[str, str]:
     task_id = new_id("task")
     step_id = new_id("stp")
     with db.session() as session:
@@ -384,6 +387,7 @@ def _task_step(db: Database, project_id: str, stage: str) -> tuple[str, str]:
                 id=step_id,
                 task_id=task_id,
                 project_id=project_id,
+                document_id=document_id,
                 stage=stage,
                 state="running",
             )
@@ -446,7 +450,9 @@ async def test_dependency_group_receives_concrete_values_and_unique_key(runtime)
 
 async def test_card_groups_are_checkpointed_and_successful_groups_are_not_rebilled(runtime) -> None:
     seeded = _seed_documents(runtime)
-    task_id, step_id = _task_step(runtime, seeded["project_id"], "card")
+    task_id, step_id = _task_step(
+        runtime, seeded["project_id"], "card", seeded["document_ids"][0]
+    )
 
     def fail_fields_one(raw, payload, group):
         if group["group_key"] == "fields:1":
@@ -875,3 +881,322 @@ async def test_matrix_checkpoint_reuses_successful_cell_groups(runtime) -> None:
     with runtime.session() as session:
         detail = session.get(TaskStep, step_id).detail_json["ai"]["matrix"]["groups"]
         assert any(record["state"] == "succeeded" for record in detail.values())
+
+
+class TaggedCardGroupGateway(CardGroupGateway):
+    def __init__(self, tag: str) -> None:
+        super().__init__()
+        self.tag = tag
+
+    def whole_card(self, payload: dict[str, Any], aliases: list[str]) -> dict[str, Any]:
+        raw = super().whole_card(payload, aliases)
+        for entry in raw["template_fields"]:
+            entry["text"] = f"{entry['key']} {self.tag}"
+        return raw
+
+
+class TaggedMatrixGroupGateway(MatrixGroupGateway):
+    def __init__(self, tag: str) -> None:
+        super().__init__()
+        self.tag = tag
+
+    def whole_matrix(self, payload: dict[str, Any]) -> dict[str, Any]:
+        raw = super().whole_matrix(payload)
+        for cell in raw["cells"]:
+            cell["text"] = f"{self.tag}-{cell['text']}"
+        for group in raw["difference_groups"]:
+            group["rationale"] = f"{self.tag}-{group['rationale']}"
+        return raw
+
+
+# ---------------------------------------------------------------------------
+# review regressions
+# ---------------------------------------------------------------------------
+
+
+async def test_runner_resume_keeps_ai_checkpoints_and_reuses_successful_groups(runtime) -> None:
+    from app.services.tasks import TaskRunner
+
+    seeded = _seed_documents(runtime)
+    task_id, step_id = _task_step(
+        runtime, seeded["project_id"], "card", seeded["document_ids"][0]
+    )
+
+    def fail_fields_one(raw, payload, group):
+        if group["group_key"] == "fields:1":
+            raise CoScienceError("MODEL_RATE_LIMITED", detail={"stage": "paper_card"})
+        return None
+
+    first = CardGroupGateway(fail_fields_one)
+    with pytest.raises(CoScienceError):
+        await generate_paper_card(
+            runtime,
+            first,
+            project_id=seeded["project_id"],
+            document_id=seeded["document_ids"][0],
+            template_id=seeded["template_id"],
+            task_step_id=step_id,
+        )
+    with runtime.session() as session:
+        task = session.get(Task, task_id)
+        step = session.get(TaskStep, step_id)
+        assert task is not None and step is not None
+        task.state = "failed"
+        step.state = "failed"
+
+    runner = TaskRunner(runtime, runtime.settings, first)
+    runner.resume(task_id)
+    with runtime.session() as session:
+        step = session.get(TaskStep, step_id)
+        assert step.state == "pending"
+        assert step.detail_json["ai"]["paper_card"]["groups"]["summary"]["state"] == "succeeded"
+
+    second = CardGroupGateway()
+    runner = TaskRunner(runtime, runtime.settings, second)
+    step_view = next(item for item in runner._steps(task_id) if item["stage"] == "card")
+    await runner._run_card(task_id, step_view, None, {}, None, seeded["template_id"])
+    assert not any(
+        call["group"]["group_key"] in {"summary", "fields:0"} for call in second.calls
+    )
+    with runtime.session() as session:
+        step = session.get(TaskStep, step_id)
+        task = session.get(Task, task_id)
+        assert step.state == "succeeded", (task.state, step.error_code, step.error_message)
+        assert step.detail_json["ai"]["paper_card"]["groups"]["summary"]["state"] == "succeeded"
+
+
+async def test_template_checkpoint_entries_are_published_after_dependency_failure(runtime) -> None:
+    fields = [
+        {"key": "base", "label": "基础", "source": "body", "depends_on": []},
+        {"key": "dependent", "label": "依赖", "source": "body", "depends_on": ["base"]},
+    ]
+    seeded = _seed_documents(runtime, template_fields=fields)
+    task_id, step_id = _task_step(runtime, seeded["project_id"], "card")
+
+    def fail_dependency(raw, payload, group):
+        if group["kind"] == "deps":
+            raise CoScienceError("MODEL_RATE_LIMITED", detail={"stage": "paper_card"})
+        return None
+
+    with pytest.raises(CoScienceError):
+        await generate_paper_card(
+            runtime,
+            CardGroupGateway(fail_dependency),
+            project_id=seeded["project_id"],
+            document_id=seeded["document_ids"][0],
+            template_id=seeded["template_id"],
+            task_step_id=step_id,
+        )
+
+    second = CardGroupGateway()
+    result = await generate_paper_card(
+        runtime,
+        second,
+        project_id=seeded["project_id"],
+        document_id=seeded["document_ids"][0],
+        template_id=seeded["template_id"],
+        task_step_id=step_id,
+    )
+    assert [call["group"]["group_key"] for call in second.calls] == ["deps:1:0"]
+    base = result["card"]["template_fields"]["base"][0]
+    assert base["text"] == "base 的提取。"
+    assert base["statement_type"] == "direct"
+    assert base["evidence_ids"]
+    assert result["card"]["template_fields"]["dependent"][0]["text"] == "dependent 的提取。"
+
+
+async def test_partial_matrix_carry_requests_only_missing_cells_and_diffs_effective_values(runtime) -> None:
+    seeded = _seed_documents(runtime, count=2)
+    for document_id in seeded["document_ids"]:
+        await generate_paper_card(
+            runtime,
+            TaggedCardGroupGateway("OLD"),
+            project_id=seeded["project_id"],
+            document_id=document_id,
+            template_id=seeded["template_id"],
+        )
+    first_gateway = TaggedMatrixGroupGateway("OLD")
+    first = await generate_matrix(
+        runtime,
+        first_gateway,
+        project_id=seeded["project_id"],
+        document_ids=seeded["document_ids"],
+        template_id=seeded["template_id"],
+    )
+    assert first["status"] == "complete"
+
+    # Advance only document 1's card; document 2 keeps its carried cell.
+    with runtime.session() as session:
+        current = session.execute(
+            select(PaperCard)
+            .where(
+                PaperCard.document_id == seeded["document_ids"][0],
+                PaperCard.is_current.is_(True),
+            )
+            .order_by(PaperCard.artifact_version.desc())
+        ).scalars().first()
+        assert current is not None
+        fields_json = copy.deepcopy(current.fields_json)
+        fields_json["template_fields"]["core_claim"][0]["text"] = "core_claim NEW"
+        session.execute(
+            PaperCard.__table__.update()
+            .where(PaperCard.document_id == seeded["document_ids"][0])
+            .values(is_current=False)
+        )
+        session.add(
+            PaperCard(
+                id=new_id("card"),
+                project_id=seeded["project_id"],
+                document_id=seeded["document_ids"][0],
+                artifact_version=current.artifact_version + 1,
+                fields_json=fields_json,
+                research_profile_hash=current.research_profile_hash,
+                model_id=current.model_id,
+                prompt_hash=current.prompt_hash,
+                provider_mode=current.provider_mode,
+                validity_key=current.validity_key,
+                run_id=None,
+                is_current=True,
+            )
+        )
+    second_gateway = TaggedMatrixGroupGateway("NEW")
+    second = await generate_matrix(
+        runtime,
+        second_gateway,
+        project_id=seeded["project_id"],
+        document_ids=seeded["document_ids"],
+        template_id=seeded["template_id"],
+    )
+    assert second["status"] == "complete"
+    assert second["carried_cells"] == 1
+
+    cell_calls = [call for call in second_gateway.calls if call["group"]["kind"] == "cells"]
+    requested_documents = {
+        document_id for call in cell_calls for document_id in call["group"]["document_ids"]
+    }
+    assert requested_documents == {seeded["document_ids"][0]}
+
+    diff_calls = [call for call in second_gateway.calls if call["group"]["kind"] == "diffs"]
+    assert diff_calls
+    diff_cells = {
+        cell["document_id"]: cell["text"]
+        for call in diff_calls
+        for cell in call["payload"].get("cells", [])
+    }
+    assert diff_cells[seeded["document_ids"][0]].startswith("NEW-")
+    assert diff_cells[seeded["document_ids"][1]].startswith("OLD-")
+
+    with runtime.session() as session:
+        stored = {
+            cell.document_id: cell.text
+            for cell in session.execute(select(MatrixCell).where(MatrixCell.matrix_id == second["matrix_id"])).scalars()
+        }
+    assert stored[seeded["document_ids"][0]].startswith("NEW-")
+    assert stored[seeded["document_ids"][1]].startswith("OLD-")
+
+
+async def test_cross_paper_cell_alias_is_rejected_before_checkpoint_and_retry_calls_model(runtime) -> None:
+    seeded = _seed_documents(runtime, count=2)
+    for document_id in seeded["document_ids"]:
+        await generate_paper_card(
+            runtime,
+            CardGroupGateway(),
+            project_id=seeded["project_id"],
+            document_id=document_id,
+            template_id=seeded["template_id"],
+        )
+    task_id, step_id = _task_step(runtime, seeded["project_id"], "matrix")
+
+    def poison(raw, payload, group):
+        if group["kind"] != "cells":
+            return None
+        data = matrix_group_arguments(raw, group)
+        if len(payload["documents"]) >= 2 and data["cells"]:
+            target = data["cells"][0]
+            other = next(
+                document for document in payload["documents"] if document["document_id"] != target["document_id"]
+            )
+            target["evidence_ids"] = [other["evidence"][0]["alias"]]
+        return data
+
+    with pytest.raises(CoScienceError) as excinfo:
+        await generate_matrix(
+            runtime,
+            MatrixGroupGateway(poison),
+            project_id=seeded["project_id"],
+            document_ids=seeded["document_ids"],
+            template_id=seeded["template_id"],
+            task_step_id=step_id,
+        )
+    assert excinfo.value.code == "MODEL_SCHEMA_VIOLATION"
+    with runtime.session() as session:
+        groups = session.get(TaskStep, step_id).detail_json["ai"]["matrix"]["groups"]
+        assert all(record.get("state") != "succeeded" for record in groups.values())
+
+    second = MatrixGroupGateway()
+    result = await generate_matrix(
+        runtime,
+        second,
+        project_id=seeded["project_id"],
+        document_ids=seeded["document_ids"],
+        template_id=seeded["template_id"],
+        task_step_id=step_id,
+    )
+    assert result["status"] == "complete"
+    assert [call for call in second.calls if call["group"]["kind"] == "cells"]
+
+
+async def test_final_evidence_failure_invalidates_matrix_checkpoints_and_retry_calls_model(runtime) -> None:
+    seeded = _seed_documents(runtime, count=2)
+    for document_id in seeded["document_ids"]:
+        await generate_paper_card(
+            runtime,
+            CardGroupGateway(),
+            project_id=seeded["project_id"],
+            document_id=document_id,
+            template_id=seeded["template_id"],
+        )
+    task_id, step_id = _task_step(runtime, seeded["project_id"], "matrix")
+
+    def stale_after_cells(raw, payload, group):
+        if group["kind"] == "cells":
+            with runtime.session() as session:
+                evidence = session.execute(
+                    select(Evidence).where(
+                        Evidence.document_id == payload["documents"][0]["document_id"],
+                        Evidence.state == "active",
+                    )
+                ).scalars().first()
+                assert evidence is not None
+                evidence.state = "superseded"
+        return None
+
+    with pytest.raises(CoScienceError) as excinfo:
+        await generate_matrix(
+            runtime,
+            MatrixGroupGateway(stale_after_cells),
+            project_id=seeded["project_id"],
+            document_ids=seeded["document_ids"],
+            template_id=seeded["template_id"],
+            task_step_id=step_id,
+        )
+    assert excinfo.value.code == "MODEL_SCHEMA_VIOLATION"
+    with runtime.session() as session:
+        groups = session.get(TaskStep, step_id).detail_json["ai"]["matrix"]["groups"]
+        assert groups and all(record.get("state") != "succeeded" for record in groups.values())
+        for evidence in session.execute(
+            select(Evidence).where(Evidence.document_id == seeded["document_ids"][0])
+        ).scalars():
+            evidence.state = "active"
+
+    second = MatrixGroupGateway()
+    result = await generate_matrix(
+        runtime,
+        second,
+        project_id=seeded["project_id"],
+        document_ids=seeded["document_ids"],
+        template_id=seeded["template_id"],
+        task_step_id=step_id,
+    )
+    assert result["status"] == "complete"
+    assert [call for call in second.calls if call["group"]["kind"] == "cells"]

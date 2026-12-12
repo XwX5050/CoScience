@@ -503,6 +503,7 @@ class _MatrixGroupContext:
     card_versions: dict[str, int]
     template_digest: str
     evidence_digest: str
+    evidence_documents: dict[str, str]
     model_id: str
     seed_cells: dict[tuple[str, str], dict[str, Any]]
 
@@ -511,9 +512,50 @@ def _matrix_group_violation(message: str, errors: list[str]) -> CoScienceError:
     return CoScienceError(
         "MODEL_SCHEMA_VIOLATION",
         message=message,
-        detail={"errors": errors[:8], "reason": "matrix_group_invalid"},
+        detail={"errors": errors[:8], "violations": errors[:8], "reason": "matrix_group_invalid"},
         scope={"stage": "matrix"},
     )
+
+
+def _require_alias_owner(
+    ctx: _MatrixGroupContext,
+    alias: str,
+    document_id: str,
+    *,
+    path: str,
+) -> None:
+    evidence_id = ctx.alias_map.mapping.get(alias)
+    owner = ctx.evidence_documents.get(evidence_id) if evidence_id else None
+    if evidence_id is None or owner is None:
+        raise _matrix_group_violation(
+            "矩阵引用了未知证据别名。",
+            [f"{path} alias={alias}"],
+        )
+    if owner != document_id:
+        raise _matrix_group_violation(
+            "矩阵单元格/差异侧引用了其他论文的证据。",
+            [f"EVIDENCE_DOCUMENT_MISMATCH {path} alias={alias} owner={owner} expected={document_id}"],
+        )
+
+
+def _invalidate_matrix_checkpoints(ctx: _MatrixGroupContext) -> None:
+    """A final evidence failure must not leave reusable success checkpoints."""
+    detail = ctx.checkpoint.stage_detail("matrix")
+    groups = detail.get("groups")
+    if not isinstance(groups, dict):
+        return
+    for group_key, record in groups.items():
+        if not isinstance(record, dict) or record.get("state") != "succeeded":
+            continue
+        ctx.checkpoint.record_failure(
+            "matrix",
+            str(group_key),
+            group_hash=str(record.get("hash") or ""),
+            error_code="MODEL_SCHEMA_VIOLATION",
+            contract_version=str(record.get("contract_version") or ctx.contract.version),
+            model_id=str(record.get("model_id") or ctx.model_id),
+            request_id=str(record.get("request_id") or ""),
+        )
 
 
 def _matrix_checkpoint_record(
@@ -587,7 +629,10 @@ def _matrix_group_payload(
     if plan.group_kind == "diffs":
         by_doc = {document["document_id"]: document for document in documents}
         diff_cells: list[dict[str, Any]] = []
-        effective_cells = {**ctx.seed_cells, **(cells or {})}
+        # Persistence prefers the carried cell for a pair, so the diff model
+        # must see that same effective value, never a fresh cell that will be
+        # discarded during publication.
+        effective_cells = {**(cells or {}), **ctx.seed_cells}
         for document_id in plan.document_ids:
             document = by_doc.get(document_id)
             if document is None:
@@ -688,6 +733,8 @@ def _validate_matrix_cell_group(
                 "矩阵单元格 evidence_ids 必须是字符串数组。",
                 [f"cells[{index}] evidence_ids 形状不合法"],
             )
+        for alias in evidence_ids:
+            _require_alias_owner(ctx, alias, str(document_id), path=f"cells[{index}]")
         if stance == "reported" and not text.strip():
             raise _matrix_group_violation(
                 "reported 单元格必须有文本。",
@@ -767,6 +814,13 @@ def _validate_matrix_diff_group(
                 or not evidence_ids
             ):
                 raise _matrix_group_violation("差异组 side 内容不合法。", [f"groups[{index}].sides[{side_index}]"])
+            for alias in evidence_ids:
+                _require_alias_owner(
+                    ctx,
+                    alias,
+                    str(document_id),
+                    path=f"groups[{index}].sides[{side_index}]",
+                )
             side_docs.append(document_id)
         if len(set(side_docs)) != 2:
             raise _matrix_group_violation("差异组两侧必须来自不同论文。", [f"groups[{index}] sides 相同"])
@@ -1133,6 +1187,16 @@ async def generate_matrix(
                     "stance": normalize_stance(cell.stance),
                     "evidence_ids": aliases,
                 }
+        evidence_documents = {
+            evidence.id: evidence.document_id
+            for evidence in session.execute(
+                select(Evidence).where(
+                    Evidence.project_id == project_id,
+                    Evidence.document_id.in_(set(all_document_ids)),
+                    Evidence.state == "active",
+                )
+            ).scalars()
+        }
         evidence_digest = hashlib.sha256(
             canonical(sorted(alias_map.mapping.items())).encode("utf-8")
         ).hexdigest()
@@ -1155,6 +1219,7 @@ async def generate_matrix(
         card_versions=card_versions,
         template_digest=template_digest,
         evidence_digest=evidence_digest,
+        evidence_documents=evidence_documents,
         model_id=request_model,
         seed_cells=seed_cells,
     )
@@ -1177,7 +1242,7 @@ async def generate_matrix(
             model_max_output_tokens=int(getattr(getattr(gateway, "settings", None), "llm_max_output_tokens", contract.max_tokens) or contract.max_tokens),
             max_tokens=contract.max_tokens,
         )
-        cell_queue = _residual_cell_plans(cell_plans, raw_cells)
+        cell_queue = _residual_cell_plans(cell_plans, set(raw_cells) | set(carried))
         seen_cells: set[str] = set()
         while cell_queue:
             plan = cell_queue.pop(0)
@@ -1280,6 +1345,7 @@ async def generate_matrix(
             raw, alias_map=alias_map, evidence_by_id=evidence_ids, project_id=project_id, allowed_document_ids=set(all_document_ids)
         )
         if not report.ok:
+            _invalidate_matrix_checkpoints(ctx)
             raise CoScienceError(
                 "MODEL_SCHEMA_VIOLATION",
                 message="矩阵引用校验失败，已拒绝写入。",
@@ -1289,6 +1355,7 @@ async def generate_matrix(
 
         shape_violations = _matrix_shape_violations(cleaned)
         if shape_violations:
+            _invalidate_matrix_checkpoints(ctx)
             raise CoScienceError(
                 "MODEL_SCHEMA_VIOLATION",
                 message="矩阵模型返回的结构不合法，已拒绝写入。",
@@ -1304,6 +1371,7 @@ async def generate_matrix(
             if evidence_id in evidence_ids and evidence_ids[evidence_id].document_id != cell.get("document_id")
         ]
         if cell_document_violations:
+            _invalidate_matrix_checkpoints(ctx)
             raise CoScienceError(
                 "MODEL_SCHEMA_VIOLATION",
                 message="矩阵单元格引用了其他论文的证据，已拒绝写入。",
@@ -1337,6 +1405,7 @@ async def generate_matrix(
                 for evidence_id in side.get("evidence_ids") or []:
                     check_source(str(group.get("dimension_key", "")), evidence_id, str(side.get("document_id", "")))
         if source_violations:
+            _invalidate_matrix_checkpoints(ctx)
             raise CoScienceError(
                 "MODEL_SCHEMA_VIOLATION",
                 message="矩阵引用的来源类型与模板字段不匹配，已拒绝写入。",
@@ -1567,9 +1636,9 @@ async def generate_matrix(
 
 def _residual_cell_plans(
     plans: list[GroupPlan],
-    covered: dict[tuple[str, str], dict[str, Any]],
+    covered: set[tuple[str, str]],
 ) -> list[GroupPlan]:
-    """Keep only uncovered pairs; a partially reused group becomes single cells."""
+    """Keep only uncovered pairs; carried pairs are already effective cells."""
     residual: list[GroupPlan] = []
     for plan in plans:
         pairs = [(document_id, dimension) for document_id in plan.document_ids for dimension in plan.group_keys]

@@ -343,19 +343,26 @@ class TaskRunner:
             if clear_faults:
                 scope.pop("faults", None)
                 task.scope_json = scope
-            session.execute(
-                update(TaskStep)
-                .where(TaskStep.task_id == task.id, TaskStep.state.in_(["failed", "interrupted", "cancelled"]))
-                .values(
-                    state="pending",
-                    error_code=None,
-                    error_message=None,
-                    started_at=None,
-                    finished_at=None,
-                    artifact_id=None,
-                    detail_json={},
-                )
+            retry_steps = list(
+                session.execute(
+                    select(TaskStep).where(
+                        TaskStep.task_id == task.id,
+                        TaskStep.state.in_(["failed", "interrupted", "cancelled"]),
+                    )
+                ).scalars()
             )
+            for step in retry_steps:
+                # Keep the per-group AI checkpoint so a resumed task can reuse
+                # already-paid groups; only the step outcome metadata resets.
+                detail = dict(step.detail_json or {})
+                ai = detail.get("ai")
+                step.detail_json = {"ai": ai} if isinstance(ai, dict) else {}
+                step.state = "pending"
+                step.error_code = None
+                step.error_message = None
+                step.started_at = None
+                step.finished_at = None
+                step.artifact_id = None
             succeeded = int(
                 session.execute(
                     select(func.count()).select_from(TaskStep).where(TaskStep.task_id == task.id, TaskStep.state == "succeeded")

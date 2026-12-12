@@ -872,19 +872,22 @@ def _plan_from_checkpoint_record(record: dict[str, Any], group_key: str) -> Grou
     )
 
 
-def _checkpoint_template_values(ctx: _CardGroupContext) -> dict[str, list[dict[str, Any]]]:
+def _checkpoint_template_values(
+    ctx: _CardGroupContext,
+) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
     """Reuse succeeded template/deps groups when a task resumes.
 
-    The record carries the exact group input identity (keys and dependency
-    values), so the recomputed hash still matches and a changed template or
-    evidence digest invalidates the value. Fields already carried from the
-    previous card are supplied by the caller, not duplicated here.
+    Returns both the dependency-ready values and the validated raw entries.
+    The raw entries are what final assembly must publish: loading only the
+    values would make the checkpointed fields disappear from the card and be
+    silently replaced by empty ``not_reported`` rows.
     """
     detail = ctx.checkpoint.stage_detail("paper_card")
     groups = detail.get("groups")
     if not isinstance(groups, dict):
-        return {}
+        return {}, []
     values: dict[str, list[dict[str, Any]]] = {}
+    entries_by_key: dict[str, dict[str, Any]] = {}
     for group_key, record in groups.items():
         if not isinstance(record, dict) or record.get("state") != "succeeded":
             continue
@@ -902,7 +905,10 @@ def _checkpoint_template_values(ctx: _CardGroupContext) -> dict[str, list[dict[s
         except CoScienceError:
             continue
         values.update({key: _dependency_view(value, ctx.alias_map) for key, value in cleaned.items()})
-    return values
+        for entry in wrapped["result"].get("template_fields") or []:
+            if isinstance(entry, dict) and entry.get("key") in cleaned:
+                entries_by_key[str(entry["key"])] = copy.deepcopy(entry)
+    return values, list(entries_by_key.values())
 
 
 def _checkpoint_card_results(
@@ -1273,7 +1279,14 @@ async def generate_paper_card(
         evidence_digest=evidence_digest,
         model_id=request_model,
     )
-    completed_values.update(_checkpoint_template_values(ctx))
+    checkpoint_values, checkpoint_entries = _checkpoint_template_values(ctx)
+    checkpoint_values = {
+        key: value for key, value in checkpoint_values.items() if key not in carry_over_keys
+    }
+    checkpoint_entries = [
+        entry for entry in checkpoint_entries if entry.get("key") not in carry_over_keys
+    ]
+    completed_values.update(checkpoint_values)
     summary_result, field_results = _checkpoint_card_results(ctx)
     plan_options = {
         "document_id": document_id,
@@ -1289,7 +1302,7 @@ async def generate_paper_card(
     plans = _card_plan_groups(**plan_options)
     queue = list(plans)
     seen_groups: set[str] = set()
-    template_entries: list[Any] = []
+    template_entries: list[Any] = list(checkpoint_entries)
     call_count = 0
     while queue:
         plan = queue.pop(0)
