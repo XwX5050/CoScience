@@ -733,6 +733,13 @@ def _validate_card_group_result(
                     message="摘要 evidence_ids 必须是字符串数组。",
                     errors=[f"第 {index} 句 evidence_ids 形状不合法"],
                 )
+            for alias in evidence_ids:
+                if alias not in ctx.alias_map.mapping:
+                    raise _card_group_violation(
+                        document_id=ctx.document_id,
+                        message="摘要引用了未提供的证据别名。",
+                        errors=[f"第 {index} 句未知证据别名: {alias}"],
+                    )
         if len(set(slots)) != 5 or set(slots) != set(SUMMARY_SLOTS):
             raise _card_group_violation(
                 document_id=ctx.document_id,
@@ -752,7 +759,15 @@ def _validate_card_group_result(
                 ],
             )
         for key in plan.group_keys:
-            _normalize_card_field_items(key, fields[key], document_id=ctx.document_id)
+            items = _normalize_card_field_items(key, fields[key], document_id=ctx.document_id)
+            for item in items:
+                for alias in item.get("evidence_ids") or []:
+                    if alias not in ctx.alias_map.mapping:
+                        raise _card_group_violation(
+                            document_id=ctx.document_id,
+                            message="标准字段引用了未提供的证据别名。",
+                            errors=[f"字段 {key} 未知证据别名: {alias}"],
+                        )
         return {}
 
     if plan.group_kind in ("template", "deps"):
@@ -960,6 +975,26 @@ async def _await_with_deadline(awaitable: Any, deadline_at: dt.datetime | None) 
         return await asyncio.wait_for(awaitable, timeout=remaining)
     except TimeoutError:
         raise CoScienceError("DEADLINE_EXCEEDED") from None
+
+
+def _invalidate_card_checkpoints(ctx: _CardGroupContext) -> None:
+    """A final evidence failure must not leave reusable success checkpoints."""
+    detail = ctx.checkpoint.stage_detail("paper_card")
+    groups = detail.get("groups")
+    if not isinstance(groups, dict):
+        return
+    for group_key, record in groups.items():
+        if not isinstance(record, dict) or record.get("state") != "succeeded":
+            continue
+        ctx.checkpoint.record_failure(
+            "paper_card",
+            str(group_key),
+            group_hash=str(record.get("hash") or ""),
+            error_code="MODEL_SCHEMA_VIOLATION",
+            contract_version=str(record.get("contract_version") or ctx.contract.version),
+            model_id=str(record.get("model_id") or ctx.model_id),
+            request_id=str(record.get("request_id") or ""),
+        )
 
 
 async def _execute_card_group(
@@ -1393,6 +1428,7 @@ async def generate_paper_card(
     if raw.get("document_id") and raw["document_id"] != document_id:
         errors.append("模型返回的 document_id 与目标论文不一致")
     if errors:
+        _invalidate_card_checkpoints(ctx)
         raise CoScienceError("MODEL_SCHEMA_VIOLATION", detail={"errors": errors[:8]}, scope={"stage": "paper_card", "document_id": document_id})
     dependency_call_count = call_count
     stage_detail = checkpoint.stage_detail("paper_card")
@@ -1429,6 +1465,7 @@ async def generate_paper_card(
             raw, alias_map=alias_map, evidence_by_id=evidence_ids, project_id=project_id, allowed_document_ids=allowed_docs
         )
         if not report.ok:
+            _invalidate_card_checkpoints(ctx)
             raise CoScienceError(
                 "MODEL_SCHEMA_VIOLATION",
                 message="模型引用校验失败，已拒绝写入。",
@@ -1464,6 +1501,7 @@ async def generate_paper_card(
             kind_by_evidence_id=kind_by_evidence_id,
         )
         if template_violations:
+            _invalidate_card_checkpoints(ctx)
             raise CoScienceError(
                 "MODEL_SCHEMA_VIOLATION",
                 message="模板字段提取校验失败，已拒绝写入。",
@@ -1480,6 +1518,7 @@ async def generate_paper_card(
             }
         )
         if stale_carried:
+            _invalidate_card_checkpoints(ctx)
             raise CoScienceError(
                 "MODEL_SCHEMA_VIOLATION",
                 message="模板字段引用的证据已失效，已拒绝写入。",

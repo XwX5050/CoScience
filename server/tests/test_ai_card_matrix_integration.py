@@ -130,11 +130,24 @@ class CardGroupGateway:
             "_meta": _meta(),
             "document_id": payload.get("document_id"),
             "summary_sentences": [
-                {"slot": slot, "text": f"{slot} 的摘要。", "evidence_ids": aliases[:1], "statement_type": "direct"}
+                {
+                    "slot": slot,
+                    "text": f"{slot} 的摘要。",
+                    "evidence_ids": aliases[:1],
+                    "statement_type": "direct",
+                    "verification_note": "",
+                }
                 for slot in SUMMARY_SLOTS
             ],
             **{
-                field: [{"text": f"{field} 的内容。", "evidence_ids": aliases[:1], "statement_type": "direct"}]
+                field: [
+                    {
+                        "text": f"{field} 的内容。",
+                        "evidence_ids": aliases[:1],
+                        "statement_type": "direct",
+                        "verification_note": "",
+                    }
+                ]
                 for field in CARD_FIELDS
             },
             "template_fields": [
@@ -143,6 +156,7 @@ class CardGroupGateway:
                     "text": f"{entry['key']} 的提取。",
                     "evidence_ids": aliases[:1],
                     "statement_type": "direct",
+                    "verification_note": "",
                 }
                 for entry in (payload.get("template") or {}).get("fields", [])
             ],
@@ -1200,3 +1214,166 @@ async def test_final_evidence_failure_invalidates_matrix_checkpoints_and_retry_c
     )
     assert result["status"] == "complete"
     assert [call for call in second.calls if call["group"]["kind"] == "cells"]
+
+
+def _real_card_arguments(
+    payload: dict[str, Any],
+    *,
+    bad_group: str | None = None,
+    bad_alias: str = "E999",
+) -> dict[str, Any]:
+    aliases = [item["alias"] for item in payload.get("evidence", []) if item.get("alias")]
+    raw = CardGroupGateway().whole_card(payload, aliases)
+    data = card_group_arguments(raw, payload["group"], payload)
+    data.pop("_meta", None)
+    group = payload["group"]
+    if bad_group == "summary" and group["kind"] == "summary":
+        data["summary_sentences"][0]["evidence_ids"] = [bad_alias]
+    if bad_group == "fields" and group["kind"] == "fields" and "main_results" in group["keys"]:
+        data["fields"]["main_results"][0]["evidence_ids"] = [bad_alias]
+    return data
+
+
+async def test_real_gateway_rejects_unknown_field_alias_before_checkpoint_and_retry_reuses_groups(runtime) -> None:
+    seeded = _seed_documents(runtime)
+    task_id, step_id = _task_step(
+        runtime, seeded["project_id"], "card", seeded["document_ids"][0]
+    )
+    settings = Settings(mode="mock", data_dir=runtime.settings.data_dir, log_dir=runtime.settings.log_dir)
+    first_calls: list[str] = []
+
+    def bad_handler(request, payload):
+        first_calls.append(payload["group"]["group_key"])
+        return _real_card_arguments(payload, bad_group="fields")
+
+    first = ModelGateway(settings, runtime, "token", ai_client=ScriptedStructuredClient(bad_handler))
+    with pytest.raises(CoScienceError) as excinfo:
+        await generate_paper_card(
+            runtime,
+            first,
+            project_id=seeded["project_id"],
+            document_id=seeded["document_ids"][0],
+            template_id=seeded["template_id"],
+            task_step_id=step_id,
+        )
+    assert excinfo.value.code == "MODEL_SCHEMA_VIOLATION"
+    assert first_calls.count("fields:1") == 2
+    with runtime.session() as session:
+        groups = session.get(TaskStep, step_id).detail_json["ai"]["paper_card"]["groups"]
+        assert groups["summary"]["state"] == "succeeded"
+        assert groups["fields:0"]["state"] == "succeeded"
+        assert groups["fields:1"]["state"] == "failed"
+
+    second_calls: list[str] = []
+
+    def good_handler(request, payload):
+        second_calls.append(payload["group"]["group_key"])
+        return _real_card_arguments(payload)
+
+    second = ModelGateway(settings, runtime, "token", ai_client=ScriptedStructuredClient(good_handler))
+    result = await generate_paper_card(
+        runtime,
+        second,
+        project_id=seeded["project_id"],
+        document_id=seeded["document_ids"][0],
+        template_id=seeded["template_id"],
+        task_step_id=step_id,
+    )
+    assert result["card"]["document_id"] == seeded["document_ids"][0]
+    assert "summary" not in second_calls
+    assert "fields:0" not in second_calls
+    assert second_calls[0] == "fields:1"
+
+
+async def test_real_gateway_rejects_unknown_summary_alias_before_checkpoint(runtime) -> None:
+    seeded = _seed_documents(runtime)
+    task_id, step_id = _task_step(
+        runtime, seeded["project_id"], "card", seeded["document_ids"][0]
+    )
+    settings = Settings(mode="mock", data_dir=runtime.settings.data_dir, log_dir=runtime.settings.log_dir)
+    first_calls: list[str] = []
+
+    def bad_handler(request, payload):
+        first_calls.append(payload["group"]["group_key"])
+        return _real_card_arguments(payload, bad_group="summary")
+
+    first = ModelGateway(settings, runtime, "token", ai_client=ScriptedStructuredClient(bad_handler))
+    with pytest.raises(CoScienceError) as excinfo:
+        await generate_paper_card(
+            runtime,
+            first,
+            project_id=seeded["project_id"],
+            document_id=seeded["document_ids"][0],
+            template_id=seeded["template_id"],
+            task_step_id=step_id,
+        )
+    assert excinfo.value.code == "MODEL_SCHEMA_VIOLATION"
+    assert first_calls == ["summary", "summary"]
+    with runtime.session() as session:
+        groups = session.get(TaskStep, step_id).detail_json["ai"]["paper_card"]["groups"]
+        assert groups["summary"]["state"] == "failed"
+
+    second_calls: list[str] = []
+
+    def good_handler(request, payload):
+        second_calls.append(payload["group"]["group_key"])
+        return _real_card_arguments(payload)
+
+    second = ModelGateway(settings, runtime, "token", ai_client=ScriptedStructuredClient(good_handler))
+    await generate_paper_card(
+        runtime,
+        second,
+        project_id=seeded["project_id"],
+        document_id=seeded["document_ids"][0],
+        template_id=seeded["template_id"],
+        task_step_id=step_id,
+    )
+    assert second_calls[0] == "summary"
+
+
+async def test_final_card_evidence_failure_invalidates_checkpoints_and_retry_calls_model(runtime) -> None:
+    seeded = _seed_documents(runtime)
+    task_id, step_id = _task_step(
+        runtime, seeded["project_id"], "card", seeded["document_ids"][0]
+    )
+    stale = {"done": False}
+
+    def stale_after_summary(raw, payload, group):
+        if group["kind"] == "summary" and not stale["done"]:
+            stale["done"] = True
+            with runtime.session() as session:
+                for evidence in session.execute(
+                    select(Evidence).where(Evidence.document_id == seeded["document_ids"][0])
+                ).scalars():
+                    evidence.state = "superseded"
+        return None
+
+    with pytest.raises(CoScienceError) as excinfo:
+        await generate_paper_card(
+            runtime,
+            CardGroupGateway(stale_after_summary),
+            project_id=seeded["project_id"],
+            document_id=seeded["document_ids"][0],
+            template_id=seeded["template_id"],
+            task_step_id=step_id,
+        )
+    assert excinfo.value.code == "MODEL_SCHEMA_VIOLATION"
+    with runtime.session() as session:
+        groups = session.get(TaskStep, step_id).detail_json["ai"]["paper_card"]["groups"]
+        assert groups and all(record.get("state") != "succeeded" for record in groups.values())
+        for evidence in session.execute(
+            select(Evidence).where(Evidence.document_id == seeded["document_ids"][0])
+        ).scalars():
+            evidence.state = "active"
+
+    second = CardGroupGateway()
+    result = await generate_paper_card(
+        runtime,
+        second,
+        project_id=seeded["project_id"],
+        document_id=seeded["document_ids"][0],
+        template_id=seeded["template_id"],
+        task_step_id=step_id,
+    )
+    assert result["card"]["document_id"] == seeded["document_ids"][0]
+    assert [call["group"]["group_key"] for call in second.calls][0] == "summary"
