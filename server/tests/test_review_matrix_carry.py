@@ -32,6 +32,7 @@ from app.services.analysis import SUMMARY_SLOTS, generate_matrix, generate_paper
 from app.services.templates import content_hash, template_fields
 from app.services.validity import current_profile_hash, matrix_validity_key
 from tests.conftest import import_corpus, wait_task
+from tests.test_ai_card_matrix_integration import card_group_arguments, matrix_group_arguments
 
 MODEL_A = "matrix-carry-a"
 MODEL_B = "matrix-carry-b"
@@ -51,6 +52,8 @@ class _CarryGateway:
         self.tag = tag
         self.card_calls = 0
         self.matrix_calls = 0
+        self.matrix_group_calls = 0
+        self._matrix_generation_open = False
         self.matrix_dimensions: list[list[str]] = []
         self.matrix_document_ids: list[set[str]] = []
         self.extra_group_dimensions: list[str] = []
@@ -147,6 +150,117 @@ class _CarryGateway:
             "cells": cells,
             "difference_groups": groups,
         }
+
+
+    async def complete_structured(self, contract, payload, **kwargs):
+        group = payload["group"]
+        if contract.stage == "paper_card":
+            self.card_calls += 1
+            aliases = [item["alias"] for item in payload.get("evidence", []) if item.get("alias")]
+            keys = [field["key"] for field in payload["template"]["fields"]]
+            raw = {
+                "_meta": {
+                    "model_id": self.settings.llm_model if self.settings else "card-fake",
+                    "prompt_hash": "response-prompt-hash-paper_card",
+                    "provider_mode": "mock",
+                    "model_call_id": f"mc-card-{self.card_calls}",
+                },
+                "schema_version": "1.0",
+                "document_id": payload.get("document_id"),
+                "summary_sentences": [
+                    {"slot": slot, "text": f"{slot} 的句子。", "evidence_ids": aliases[:1], "statement_type": "direct", "verification_note": ""}
+                    for slot in SUMMARY_SLOTS
+                ],
+                **{
+                    field: [{"text": f"{field} 的内容。", "evidence_ids": aliases[:1], "statement_type": "direct", "verification_note": ""}]
+                    for field in (
+                        "background_and_problem",
+                        "core_contribution",
+                        "theoretical_framework",
+                        "methods",
+                        "sample_and_data",
+                        "main_results",
+                        "conclusions",
+                        "limitations",
+                        "applicability",
+                    )
+                },
+                "template_fields": [
+                    {"key": key, "text": f"{key} 的卡片提取。", "evidence_ids": aliases[:1], "statement_type": "direct", "verification_note": ""}
+                    for key in keys
+                ],
+            }
+            return card_group_arguments(raw, group, payload)
+        if group["kind"] == "cells":
+            if not self._matrix_generation_open:
+                self.matrix_calls += 1
+                self._matrix_generation_open = True
+        else:
+            self._matrix_generation_open = False
+        self.matrix_group_calls += 1
+        dimensions = [item["key"] for item in payload.get("dimensions", [])]
+        documents = payload.get("documents", [])
+        self.matrix_dimensions.append(dimensions)
+        self.matrix_document_ids.append({document["document_id"] for document in documents})
+        cells = []
+        for document in documents:
+            doc_aliases = [item["alias"] for item in document.get("evidence", []) if item.get("alias")]
+            for key in dimensions:
+                cells.append(
+                    {
+                        "document_id": document["document_id"],
+                        "dimension_key": key,
+                        "text": f"{self.tag}-{self.matrix_calls}-{document['paper_no']}-{key}",
+                        "stance": "reported",
+                        "evidence_ids": doc_aliases[:1],
+                    }
+                )
+        groups = []
+        group_dimensions = list(dimensions)
+        for key in self.extra_group_dimensions:
+            if key not in group_dimensions:
+                group_dimensions.append(key)
+        for key in group_dimensions:
+            chosen = documents[-2:] if self.group_side_mode == "last" else documents[:2]
+            sides = []
+            for document in chosen:
+                doc_aliases = [item["alias"] for item in document.get("evidence", []) if item.get("alias")]
+                if not doc_aliases:
+                    continue
+                sides.append(
+                    {
+                        "document_id": document["document_id"],
+                        "position": f"{document['paper_no']} 在 {key} 的立场",
+                        "evidence_ids": doc_aliases[:1],
+                    }
+                )
+            if len(sides) < 2:
+                continue
+            duplicate = key in self.extra_group_dimensions and key not in dimensions
+            groups.append(
+                {
+                    "dimension_key": key,
+                    "relation": "genuine_difference",
+                    "comparability": "comparable",
+                    "rationale": (
+                        f"{self.tag}-模型重复组-{key}" if duplicate else f"{self.tag}-差异-{key}-{self.matrix_calls}"
+                    ),
+                    "sides": sides,
+                }
+            )
+        raw = {
+            "_meta": {
+                "model_id": self.settings.llm_model if self.settings else "matrix-fake",
+                "prompt_hash": "response-prompt-hash-matrix",
+                "provider_mode": "mock",
+                "model_call_id": f"mc-matrix-{self.matrix_calls}",
+            },
+            "schema_version": "1.0",
+            "dimensions": dimensions,
+            "cells": cells,
+            "difference_groups": groups,
+        }
+        return matrix_group_arguments(raw, group)
 
 
 def _settings(tmp_path, model: str = MODEL_A) -> Settings:

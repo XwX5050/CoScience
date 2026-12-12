@@ -11,6 +11,10 @@ from __future__ import annotations
 import httpx
 
 from tests.conftest import import_corpus, wait_task
+from tests.test_ai_card_matrix_integration import (
+    card_group_arguments,
+    matrix_group_arguments,
+)
 
 DEFAULT_KEYS = [
     "research_question",
@@ -115,25 +119,51 @@ class _FakeGateway:
     def __init__(self) -> None:
         self.captured: list[dict] = []
 
-    async def complete_json(self, *, stage, payload, alias_map, project_id, **kwargs):
-        self.captured.append({"stage": stage, "payload": payload, "alias_map": alias_map})
-        aliases = [item["alias"] for item in payload.get("evidence", []) if item.get("alias")]
-        if stage == "paper_card":
-            from app.services.analysis import SUMMARY_SLOTS
+    def whole_card(self, payload: dict) -> dict:
+        from app.services.analysis import SUMMARY_SLOTS
 
-            return {
-                "_meta": {"model_id": "fake-model", "prompt_hash": "fake-prompt-hash", "provider_mode": "mock", "model_call_id": "mc-fake"},
-                "schema_version": "1.0",
-                "document_id": payload.get("document_id"),
-                "summary_sentences": [
-                    {"slot": slot, "text": f"{slot} 的句子。", "evidence_ids": aliases[:1]} for slot in SUMMARY_SLOTS
-                ],
-                "template_fields": [
-                    {"key": "intervention", "text": "采用了即时反馈作为干预。", "evidence_ids": aliases[:1], "statement_type": "direct"},
-                    {"key": "no_evidence_field", "text": "论文未报告该字段。", "evidence_ids": [], "statement_type": "not_reported"},
-                ],
-            }
-        # stage == "matrix"
+        aliases = [item["alias"] for item in payload.get("evidence", []) if item.get("alias")]
+        template_entries = []
+        for entry in (payload.get("template") or {}).get("fields", []):
+            key = entry["key"]
+            if key == "intervention":
+                template_entries.append(
+                    {"key": key, "text": "采用了即时反馈作为干预。", "evidence_ids": aliases[:1], "statement_type": "direct"}
+                )
+            elif key == "no_evidence_field":
+                template_entries.append(
+                    {"key": key, "text": "论文未报告该字段。", "evidence_ids": [], "statement_type": "not_reported"}
+                )
+            else:
+                template_entries.append(
+                    {"key": key, "text": f"{key} 的提取。", "evidence_ids": aliases[:1], "statement_type": "direct"}
+                )
+        return {
+            "_meta": {"model_id": "fake-model", "prompt_hash": "fake-prompt-hash", "provider_mode": "mock", "model_call_id": "mc-fake"},
+            "schema_version": "1.0",
+            "document_id": payload.get("document_id"),
+            "summary_sentences": [
+                {"slot": slot, "text": f"{slot} 的句子。", "evidence_ids": aliases[:1], "statement_type": "direct"}
+                for slot in SUMMARY_SLOTS
+            ],
+            **{
+                field: [{"text": f"{field} 的内容。", "evidence_ids": aliases[:1], "statement_type": "direct"}]
+                for field in (
+                    "background_and_problem",
+                    "core_contribution",
+                    "theoretical_framework",
+                    "methods",
+                    "sample_and_data",
+                    "main_results",
+                    "conclusions",
+                    "limitations",
+                    "applicability",
+                )
+            },
+            "template_fields": template_entries,
+        }
+
+    def whole_matrix(self, payload: dict) -> dict:
         documents = payload.get("documents", [])
         dimension_keys = [item["key"] for item in payload.get("dimensions", [])]
         cells = []
@@ -170,7 +200,7 @@ class _FakeGateway:
                     {
                         "dimension_key": dimension_keys[0],
                         "relation": "genuine_difference",
-                        "comparability": "partially_comparable",
+                        "comparability": "limited",
                         "rationale": "两篇观点不同。",
                         "sides": [
                             {"document_id": left["document_id"], "position": "左", "evidence_ids": left_aliases[:1]},
@@ -185,6 +215,13 @@ class _FakeGateway:
             "cells": cells,
             "difference_groups": groups,
         }
+
+    async def complete_structured(self, contract, payload, **kwargs):
+        group = payload["group"]
+        self.captured.append({"stage": contract.stage, "payload": payload, "group": group, "alias_map": dict(kwargs.get("alias_map") or {})})
+        if contract.stage == "paper_card":
+            return card_group_arguments(self.whole_card(payload), group, payload)
+        return matrix_group_arguments(self.whole_matrix(payload), group)
 
 
 async def test_model_input_and_card_fields_carry_custom_template(client: httpx.Client, live_server, corpus) -> None:
@@ -432,8 +469,9 @@ def test_single_field_change_only_invalidates_affected_column(client: httpx.Clie
     assert _count(db, ParseRun) == parse_runs_before
     parse_steps = [step for step in finished["steps"] if step["stage"] == "parse"]
     assert parse_steps and all(step["detail"].get("reused") is True for step in parse_steps)
-    # cards and matrix were regenerated for the changed template
-    assert _count(db, ModelCall) == model_calls_before + 7
+    # cards and matrix were regenerated for the changed template; the grouped
+    # pipeline uses several calls per card, so only the direction is exact.
+    assert _count(db, ModelCall) > model_calls_before
 
     current = client.get(f"/api/v1/projects/{project_id}").json()["matrix"]
     after = client.get(f"/api/v1/matrices/{current['id']}").json()

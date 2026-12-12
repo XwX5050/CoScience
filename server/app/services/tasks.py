@@ -9,6 +9,7 @@ semaphore (default 4) and parsing by a separate bounded pool.
 from __future__ import annotations
 
 import asyncio
+import copy
 import datetime as dt
 import hashlib
 import json
@@ -342,19 +343,26 @@ class TaskRunner:
             if clear_faults:
                 scope.pop("faults", None)
                 task.scope_json = scope
-            session.execute(
-                update(TaskStep)
-                .where(TaskStep.task_id == task.id, TaskStep.state.in_(["failed", "interrupted", "cancelled"]))
-                .values(
-                    state="pending",
-                    error_code=None,
-                    error_message=None,
-                    started_at=None,
-                    finished_at=None,
-                    artifact_id=None,
-                    detail_json={},
-                )
+            retry_steps = list(
+                session.execute(
+                    select(TaskStep).where(
+                        TaskStep.task_id == task.id,
+                        TaskStep.state.in_(["failed", "interrupted", "cancelled"]),
+                    )
+                ).scalars()
             )
+            for step in retry_steps:
+                # Keep the per-group AI checkpoint so a resumed task can reuse
+                # already-paid groups; only the step outcome metadata resets.
+                detail = dict(step.detail_json or {})
+                ai = detail.get("ai")
+                step.detail_json = {"ai": ai} if isinstance(ai, dict) else {}
+                step.state = "pending"
+                step.error_code = None
+                step.error_message = None
+                step.started_at = None
+                step.finished_at = None
+                step.artifact_id = None
             succeeded = int(
                 session.execute(
                     select(func.count()).select_from(TaskStep).where(TaskStep.task_id == task.id, TaskStep.state == "succeeded")
@@ -584,7 +592,7 @@ class TaskRunner:
                 for r in rows
             ]
 
-    def _set_step(self, step_id: str, **fields: Any) -> bool:
+    def _set_step(self, step_id: str, *, detail_updates: dict[str, Any] | None = None, **fields: Any) -> bool:
         with self.db.session() as session:
             step = session.get(TaskStep, step_id)
             if step is None:
@@ -597,6 +605,12 @@ class TaskRunner:
             if task.state == "cancelled" and fields.get("state") == "running":
                 # A late coroutine must not resurrect a running step after cancel.
                 return False
+            if detail_updates:
+                # Read-merge-write: the per-group AI checkpoints and any other
+                # producer's keys must survive a terminal step update.
+                detail = copy.deepcopy(step.detail_json or {})
+                detail.update(detail_updates)
+                step.detail_json = detail
             for key, value in fields.items():
                 setattr(step, key, value)
             return True
@@ -1025,7 +1039,7 @@ class TaskRunner:
                 finished_at=_utcnow(),
                 validity_key=expected_key,
                 artifact_id=self._current_card_id(document_id),
-                detail_json={"reused": True, "reason": "card validity key unchanged"},
+                detail_updates={"reused": True, "reason": "card validity key unchanged"},
             )
             self._bump(task_id)
             return
@@ -1077,7 +1091,10 @@ class TaskRunner:
                 finished_at=_utcnow(),
                 validity_key=validity,
                 artifact_id=card_id,
-                detail_json={"artifact_version": result.get("artifact_version"), "model_call_id": result.get("model_call_id")},
+                detail_updates={
+                    "artifact_version": result.get("artifact_version"),
+                    "model_call_id": result.get("model_call_id"),
+                },
             ):
                 return
             self._notify(
@@ -1125,7 +1142,7 @@ class TaskRunner:
                 state="succeeded",
                 finished_at=_utcnow(),
                 validity_key=expected_key,
-                detail_json={"reused": True, "reason": "matrix covers current cards"},
+                detail_updates={"reused": True, "reason": "matrix covers current cards"},
             )
             self._bump(task_id)
             return
@@ -1163,15 +1180,25 @@ class TaskRunner:
             with self.db.session() as session:
                 matrix = session.get(Matrix, result["matrix_id"])
                 validity = matrix.validity_key if matrix else ""
+            if result["status"] != "complete":
+                # Grouped generation only returns after full document×dimension
+                # coverage; an incomplete product is a contract failure with
+                # the concrete reason, never a generic incomplete-matrix failure code.
+                raise CoScienceError(
+                    "MODEL_SCHEMA_VIOLATION",
+                    message="矩阵未覆盖全部论文与维度，未发布当前矩阵。",
+                    detail={"reason": "matrix_coverage", "status": result["status"]},
+                    scope={"stage": "matrix"},
+                )
             if not self._set_step(
                 step["id"],
-                state="succeeded" if result["status"] == "complete" else "failed",
+                state="succeeded",
                 finished_at=_utcnow(),
                 validity_key=validity,
                 artifact_id=result["matrix_id"],
-                error_code=None if result["status"] == "complete" else "MATRIX_INCOMPLETE",
-                error_message=None if result["status"] == "complete" else "矩阵未覆盖全部论文与维度，不计为完整结果。",
-                detail_json={
+                error_code=None,
+                error_message=None,
+                detail_updates={
                     "status": result["status"],
                     "difference_groups": result["difference_groups"],
                     "genuine_difference_groups": result.get("genuine_difference_groups", result["difference_groups"]),

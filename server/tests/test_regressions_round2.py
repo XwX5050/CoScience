@@ -147,14 +147,12 @@ def test_difference_side_evidence_must_belong_to_that_side(client: httpx.Client,
         json={"document_ids": docs, "faults": {"matrix": "cross_side_evidence"}},
     )
     task = wait_task(client, response.json()["task_id"])
-    assert task["state"] in ("complete", "partial", "failed"), task
-    matrix = _current_matrix(client, project_id)
-    assert matrix is not None
-    for group in matrix["difference_groups"]:
-        for side in group["sides"]:
-            for evidence_id in side["evidence_ids"]:
-                detail = client.get(f"/api/v1/evidence/{evidence_id}").json()
-                assert detail["document_id"] == side["document_id"], group
+    matrix_step = next(step for step in task["steps"] if step["stage"] == "matrix")
+    assert matrix_step["state"] == "failed", task
+    assert matrix_step["error_code"] == "MODEL_SCHEMA_VIOLATION", matrix_step
+    # The bad group is rejected before its checkpoint succeeds, so no matrix
+    # (and therefore no cross-paper side) is published.
+    assert _current_matrix(client, project_id) is None
 
 
 def test_consistent_groups_do_not_count_as_real_differences(client: httpx.Client, corpus: list[pathlib.Path]) -> None:

@@ -41,6 +41,7 @@ from app.models import (
 )
 from app.services.paper_cards import CARD_FIELDS, SUMMARY_SLOTS, generate_paper_card
 from app.services.templates import create_template, patch_template
+from tests.test_ai_card_matrix_integration import card_group_arguments
 
 META = {
     "model_id": "quality-fake",
@@ -175,12 +176,23 @@ def _card_raw(
     field_items: dict[str, Any] | None = None,
     template_entries: list[Any] | None = None,
 ) -> dict[str, Any]:
+    if template_entries is None:
+        aliases = _aliases(payload)
+        template_entries = [
+            {
+                "key": entry["key"],
+                "text": f"{entry['key']} 的提取。",
+                "evidence_ids": aliases[:1],
+                "statement_type": "direct" if aliases else "not_reported",
+            }
+            for entry in (payload.get("template") or {}).get("fields", [])
+        ]
     return {
         "_meta": dict(META),
         "document_id": payload.get("document_id"),
         "summary_sentences": copy.deepcopy(summary if summary is not None else _summary()),
         **{field: copy.deepcopy((field_items or {}).get(field, [])) for field in CARD_FIELDS},
-        "template_fields": copy.deepcopy(template_entries or []),
+        "template_fields": copy.deepcopy(template_entries),
     }
 
 
@@ -188,15 +200,26 @@ def _aliases(payload: dict[str, Any]) -> list[str]:
     return [item["alias"] for item in payload.get("evidence", []) if item.get("alias")]
 
 
+def _template_group(payload: dict[str, Any]) -> bool:
+    return (payload.get("group") or {}).get("kind") in ("template", "deps")
+
+
 class _Gateway:
     def __init__(self, respond) -> None:
         self.respond = respond
         self.calls: list[dict[str, Any]] = []
 
-    async def complete_json(self, *, stage, payload, alias_map, project_id, **kwargs):
-        alias_map = dict(alias_map)
-        self.calls.append({"stage": stage, "payload": copy.deepcopy(payload), "alias_map": alias_map})
-        return self.respond(len(self.calls) - 1, payload, alias_map)
+    async def complete_structured(self, contract, payload, **kwargs):
+        alias_map = dict(kwargs.get("alias_map") or {})
+        self.calls.append(
+            {
+                "group": copy.deepcopy(payload.get("group") or {}),
+                "payload": copy.deepcopy(payload),
+                "alias_map": alias_map,
+            }
+        )
+        raw = self.respond(len(self.calls) - 1, payload, alias_map)
+        return card_group_arguments(raw, payload["group"], payload)
 
 
 def _current_card(db: Database, document_id: str) -> PaperCard:
@@ -328,6 +351,8 @@ async def test_unchanged_template_value_with_superseded_evidence_is_re_extracted
     )
 
     def first_respond(_index: int, payload: dict[str, Any], _alias_map: dict[str, str]) -> dict[str, Any]:
+        if not _template_group(payload):
+            return _card_raw(payload)
         field = next(entry for entry in payload["template"]["fields"] if entry["key"] == "core_claim")
         allowed = field["allowed_evidence_aliases"]
         return _card_raw(
@@ -354,6 +379,8 @@ async def test_unchanged_template_value_with_superseded_evidence_is_re_extracted
         evidence.state = "superseded"
 
     def second_respond(_index: int, payload: dict[str, Any], _alias_map: dict[str, str]) -> dict[str, Any]:
+        if not _template_group(payload):
+            return _card_raw(payload)
         field = next(entry for entry in payload["template"]["fields"] if entry["key"] == "core_claim")
         allowed = field["allowed_evidence_aliases"]
         assert allowed, "the other body evidence must remain available"
@@ -393,6 +420,8 @@ async def test_unchanged_template_value_with_wrong_source_evidence_is_re_extract
     )
 
     def first_respond(_index: int, payload: dict[str, Any], _alias_map: dict[str, str]) -> dict[str, Any]:
+        if not _template_group(payload):
+            return _card_raw(payload)
         field = next(entry for entry in payload["template"]["fields"] if entry["key"] == "sample_table")
         allowed = field["allowed_evidence_aliases"]
         assert set(allowed)
@@ -424,6 +453,8 @@ async def test_unchanged_template_value_with_wrong_source_evidence_is_re_extract
         card.fields_json = fields_json
 
     def second_respond(_index: int, payload: dict[str, Any], _alias_map: dict[str, str]) -> dict[str, Any]:
+        if not _template_group(payload):
+            return _card_raw(payload)
         field = next(entry for entry in payload["template"]["fields"] if entry["key"] == "sample_table")
         allowed = field["allowed_evidence_aliases"]
         assert allowed
@@ -470,6 +501,8 @@ def _two_field_template(db: Database, project_id: str) -> str:
 
 def _all_fields_responder(text_suffix: str):
     def respond(_index: int, payload: dict[str, Any], _alias_map: dict[str, str]) -> dict[str, Any]:
+        if not _template_group(payload):
+            return _card_raw(payload)
         entries = []
         for field in payload["template"]["fields"]:
             allowed = field.get("allowed_evidence_aliases") or []
@@ -501,6 +534,8 @@ async def test_unchanged_template_fields_are_not_sent_or_counted_as_used(runtime
     assert first_values["beta"][0]["text"] == "beta v1"
 
     def second_respond(_index: int, payload: dict[str, Any], _alias_map: dict[str, str]) -> dict[str, Any]:
+        if not _template_group(payload):
+            return _card_raw(payload)
         return _card_raw(
             payload,
             template_entries=[
@@ -521,7 +556,7 @@ async def test_unchanged_template_fields_are_not_sent_or_counted_as_used(runtime
         document_id=seeded["document_id"],
         template_id=template_id,
     )
-    assert gateway.calls[0]["payload"]["template"]["fields"] == []
+    assert not [call for call in gateway.calls if call["group"]["kind"] in ("template", "deps")]
     assert second["card"]["template_fields"] == first_values
     assert second["used_evidence"] == []
 
@@ -539,6 +574,8 @@ async def test_unchanged_template_field_wrong_alias_cannot_fail_the_card(runtime
     first_values = copy.deepcopy(first["card"]["template_fields"])
 
     def second_respond(_index: int, payload: dict[str, Any], _alias_map: dict[str, str]) -> dict[str, Any]:
+        if not _template_group(payload):
+            return _card_raw(payload)
         return _card_raw(
             payload,
             template_entries=[
@@ -590,6 +627,8 @@ async def test_dependency_context_uses_carried_value_not_model_override(runtime)
         )
 
     def second_respond(_index: int, payload: dict[str, Any], _alias_map: dict[str, str]) -> dict[str, Any]:
+        if not _template_group(payload):
+            return _card_raw(payload)
         entries = []
         for field in payload["template"]["fields"]:
             allowed = field.get("allowed_evidence_aliases") or []
@@ -621,9 +660,11 @@ async def test_dependency_context_uses_carried_value_not_model_override(runtime)
         document_id=seeded["document_id"],
         template_id=patched["id"],
     )
-    second_calls = gateway.calls
-    assert [entry["key"] for entry in second_calls[0]["payload"]["template"]["fields"]] == ["beta"]
-    gamma_field = next(entry for entry in second_calls[1]["payload"]["template"]["fields"] if entry["key"] == "gamma")
+    deps_calls = [call for call in gateway.calls if call["group"]["kind"] == "deps"]
+    assert [call["group"]["keys"] for call in deps_calls] == [["beta"], ["gamma"]]
+    beta_field = next(entry for entry in deps_calls[0]["payload"]["template"]["fields"] if entry["key"] == "beta")
+    assert beta_field["depends_on_values"]["alpha"][0]["text"] == "alpha v1"
+    gamma_field = next(entry for entry in deps_calls[1]["payload"]["template"]["fields"] if entry["key"] == "gamma")
     context = gamma_field["depends_on_values"]["alpha"][0]
     assert context["text"] == "alpha v1"
     assert context["statement_type"] == "direct"
@@ -678,6 +719,8 @@ async def test_blank_template_field_with_evidence_needs_review(runtime) -> None:
     )
 
     def respond(_index: int, payload: dict[str, Any], _alias_map: dict[str, str]) -> dict[str, Any]:
+        if not _template_group(payload):
+            return _card_raw(payload)
         field = next(entry for entry in payload["template"]["fields"] if entry["key"] == "core_claim")
         return _card_raw(
             payload,

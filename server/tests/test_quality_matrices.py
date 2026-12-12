@@ -49,6 +49,7 @@ from app.services.export_checks import evidence_check
 from app.services.templates import EXTRACTION_SEMANTICS_VERSION, template_fields
 from app.services.views import evidence_view, matrix_view
 from tests.conftest import import_corpus, wait_task
+from tests.test_ai_card_matrix_integration import card_group_arguments, matrix_group_arguments
 
 MODEL_A = "quality-matrix-a"
 MODEL_B = "quality-matrix-b"
@@ -68,6 +69,8 @@ class _QualityGateway:
         self.db = db
         self.card_calls = 0
         self.matrix_calls = 0
+        self.matrix_group_calls = 0
+        self._matrix_generation_open = False
         self.matrix_payloads: list[dict[str, Any]] = []
         self.matrix_checkouts: list[int] = []
         self.matrix_builder = None
@@ -106,6 +109,62 @@ class _QualityGateway:
         if self.before_return is not None:
             self.before_return(payload, raw)
         return raw
+
+    async def complete_structured(self, contract, payload, **kwargs):
+        group = payload["group"]
+        if contract.stage == "paper_card":
+            self.card_calls += 1
+            aliases = [item["alias"] for item in payload.get("evidence", []) if item.get("alias")]
+            keys = [field["key"] for field in payload["template"]["fields"]]
+            raw = {
+                "_meta": {
+                    "model_id": self.settings.llm_model if self.settings else "card-fake",
+                    "prompt_hash": "response-prompt-hash-paper_card",
+                    "provider_mode": "mock",
+                    "model_call_id": f"mc-card-{self.card_calls}",
+                },
+                "schema_version": "1.0",
+                "document_id": payload.get("document_id"),
+                "summary_sentences": [
+                    {"slot": slot, "text": f"{slot} 的句子。", "evidence_ids": aliases[:1], "statement_type": "direct", "verification_note": ""}
+                    for slot in SUMMARY_SLOTS
+                ],
+                **{
+                    field: [{"text": f"{field} 的内容。", "evidence_ids": aliases[:1], "statement_type": "direct", "verification_note": ""}]
+                    for field in (
+                        "background_and_problem",
+                        "core_contribution",
+                        "theoretical_framework",
+                        "methods",
+                        "sample_and_data",
+                        "main_results",
+                        "conclusions",
+                        "limitations",
+                        "applicability",
+                    )
+                },
+                "template_fields": [
+                    {"key": key, "text": f"{key} 的卡片提取。", "evidence_ids": aliases[:1], "statement_type": "direct", "verification_note": ""}
+                    for key in keys
+                ],
+            }
+            return card_group_arguments(raw, group, payload)
+        if group["kind"] == "cells":
+            if not self._matrix_generation_open:
+                self.matrix_calls += 1
+                self._matrix_generation_open = True
+        else:
+            self._matrix_generation_open = False
+        self.matrix_group_calls += 1
+        self.matrix_payloads.append(copy.deepcopy(payload))
+        if self.db is not None:
+            self.matrix_checkouts.append(int(self.db.engine.pool.checkedout()))
+        raw = _default_matrix(payload, tag=self.tag, call=self.matrix_calls)
+        if self.matrix_builder is not None:
+            raw = self.matrix_builder(payload, raw)
+        if self.before_return is not None:
+            self.before_return(payload, raw)
+        return matrix_group_arguments(raw, group)
 
 
 def _default_matrix(payload: dict[str, Any], *, tag: str, call: int) -> dict[str, Any]:
@@ -472,7 +531,7 @@ async def test_matrix_payload_is_committed_before_gateway_await(
     await _matrix(env)
 
     assert env["gateway"].matrix_payloads
-    assert env["gateway"].matrix_checkouts == [0], "gateway 调用期间不得持有数据库连接"
+    assert all(value == 0 for value in env["gateway"].matrix_checkouts), "gateway 调用期间不得持有数据库连接"
 
 
 # ---------------------------------------------------------------------------

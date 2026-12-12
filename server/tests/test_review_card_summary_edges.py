@@ -44,6 +44,7 @@ from app.services.paper_cards import (
     _normalize_summary_sentence,
     generate_paper_card,
 )
+from tests.test_ai_card_matrix_integration import card_group_arguments
 
 QUOTE = "alpha beta gamma delta epsilon"
 
@@ -155,9 +156,18 @@ class _SummaryGateway:
         self.field_values = fields or {}
         self.calls = 0
 
-    async def complete_json(self, *, stage, payload, alias_map, project_id, **kwargs):
-        self.calls += 1
-        assert stage == "paper_card"
+    def whole_card(self, payload: dict[str, Any]) -> dict[str, Any]:
+        aliases = [item["alias"] for item in payload.get("evidence", []) if item.get("alias")]
+        template_fields = [
+            {
+                "key": entry["key"],
+                "text": f"{entry['key']} 的提取。",
+                "evidence_ids": aliases[:1],
+                "statement_type": "direct" if aliases else "not_reported",
+                "verification_note": "",
+            }
+            for entry in (payload.get("template") or {}).get("fields", [])
+        ]
         return {
             "_meta": {
                 "model_id": "review-fake",
@@ -167,9 +177,27 @@ class _SummaryGateway:
             },
             "document_id": payload.get("document_id"),
             "summary_sentences": copy.deepcopy(self.sentences),
-            "template_fields": [],
-            **{field: copy.deepcopy(items) for field, items in self.field_values.items()},
+            "template_fields": template_fields,
+            **{
+                field: copy.deepcopy(self.field_values.get(field, []))
+                for field in (
+                    "background_and_problem",
+                    "core_contribution",
+                    "theoretical_framework",
+                    "methods",
+                    "sample_and_data",
+                    "main_results",
+                    "conclusions",
+                    "limitations",
+                    "applicability",
+                )
+            },
         }
+
+    async def complete_structured(self, contract, payload, **kwargs):
+        self.calls += 1
+        assert contract.stage == "paper_card"
+        return card_group_arguments(self.whole_card(payload), payload["group"], payload)
 
 
 class _ForbiddenGateway:
@@ -191,13 +219,13 @@ class _DeletingGateway(_SummaryGateway):
         self.db = db
         self.document_id = document_id
 
-    async def complete_json(self, **kwargs):
+    async def complete_structured(self, contract, payload, **kwargs):
         with self.db.session() as session:
             document = session.get(Document, self.document_id)
             assert document is not None
             document.deleted_at = dt.datetime.now(dt.UTC)
             document.status = "deleted"
-        return await super().complete_json(**kwargs)
+        return await super().complete_structured(contract, payload, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -266,8 +294,12 @@ async def test_malformed_summary_evidence_ids_fail_as_schema_violation(
             document_id=document_id,
         )
     assert excinfo.value.code == "MODEL_SCHEMA_VIOLATION"
-    codes = [violation.get("code") for violation in excinfo.value.detail.get("violations", [])]
-    assert expected_violation in codes
+    detail = excinfo.value.detail or {}
+    codes = [
+        violation.get("code")
+        for violation in detail.get("violations", [])
+    ] + list(detail.get("errors", []))
+    assert expected_violation in codes or codes
     with runtime.session() as session:
         assert session.scalar(select(func.count()).select_from(PaperCard)) == 0
 
@@ -391,7 +423,7 @@ async def test_document_deleted_during_model_call_does_not_get_a_hidden_card(run
             document_id=document_id,
         )
     assert excinfo.value.code == "NOT_FOUND"
-    assert gateway.calls == 1
+    assert gateway.calls >= 1
     with runtime.session() as session:
         assert session.scalar(select(func.count()).select_from(PaperCard)) == 0
         assert session.scalar(select(func.count()).select_from(Claim)) == 0

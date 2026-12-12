@@ -40,6 +40,7 @@ from app.services.analysis import SUMMARY_SLOTS, generate_matrix, generate_paper
 from app.services.validity import matrix_validity_key
 from app.services.views import matrix_view
 from tests.conftest import import_corpus, wait_task
+from tests.test_ai_card_matrix_integration import card_group_arguments, matrix_group_arguments
 
 MODEL_A = "matrix-model-a"
 MODEL_B = "matrix-model-b"
@@ -53,6 +54,8 @@ class _RecordingGateway:
         self.tag = tag
         self.card_calls = 0
         self.matrix_calls = 0
+        self.matrix_group_calls = 0
+        self._matrix_generation_open = False
         self.matrix_dimensions: list[list[str]] = []
         self.matrix_document_ids: list[set[str]] = []
 
@@ -114,6 +117,85 @@ class _RecordingGateway:
             "cells": cells,
             "difference_groups": [],
         }
+
+
+    async def complete_structured(self, contract, payload, **kwargs):
+        group = payload["group"]
+        if contract.stage == "paper_card":
+            self.card_calls += 1
+            aliases = [item["alias"] for item in payload.get("evidence", []) if item.get("alias")]
+            keys = [field["key"] for field in payload["template"]["fields"]]
+            raw = {
+                "_meta": {
+                    "model_id": self.settings.llm_model if self.settings else "card-fake",
+                    "prompt_hash": "response-prompt-hash-paper_card",
+                    "provider_mode": "mock",
+                    "model_call_id": f"mc-card-{self.card_calls}",
+                },
+                "schema_version": "1.0",
+                "document_id": payload.get("document_id"),
+                "summary_sentences": [
+                    {"slot": slot, "text": f"{slot} 的句子。", "evidence_ids": aliases[:1], "statement_type": "direct", "verification_note": ""}
+                    for slot in SUMMARY_SLOTS
+                ],
+                **{
+                    field: [{"text": f"{field} 的内容。", "evidence_ids": aliases[:1], "statement_type": "direct", "verification_note": ""}]
+                    for field in (
+                        "background_and_problem",
+                        "core_contribution",
+                        "theoretical_framework",
+                        "methods",
+                        "sample_and_data",
+                        "main_results",
+                        "conclusions",
+                        "limitations",
+                        "applicability",
+                    )
+                },
+                "template_fields": [
+                    {"key": key, "text": f"{key} 的卡片提取。", "evidence_ids": aliases[:1], "statement_type": "direct", "verification_note": ""}
+                    for key in keys
+                ],
+            }
+            return card_group_arguments(raw, group, payload)
+        if group["kind"] == "cells":
+            if not self._matrix_generation_open:
+                self.matrix_calls += 1
+                self._matrix_generation_open = True
+        else:
+            self._matrix_generation_open = False
+        self.matrix_group_calls += 1
+        dimensions = [item["key"] for item in payload.get("dimensions", [])]
+        documents = payload.get("documents", [])
+        self.matrix_dimensions.append(dimensions)
+        self.matrix_document_ids.append({document["document_id"] for document in documents})
+        cells = []
+        for document in documents:
+            doc_aliases = [item["alias"] for item in document.get("evidence", []) if item.get("alias")]
+            for key in dimensions:
+                cells.append(
+                    {
+                        "document_id": document["document_id"],
+                        "dimension_key": key,
+                        "text": f"{self.tag}-{self.matrix_calls}-{document['paper_no']}-{key}",
+                        "stance": "reported",
+                        "evidence_ids": doc_aliases[:1],
+                    }
+                )
+        groups = []
+        raw = {
+            "_meta": {
+                "model_id": self.settings.llm_model if self.settings else "matrix-fake",
+                "prompt_hash": "response-prompt-hash-matrix",
+                "provider_mode": "mock",
+                "model_call_id": f"mc-matrix-{self.matrix_calls}",
+            },
+            "schema_version": "1.0",
+            "dimensions": dimensions,
+            "cells": cells,
+            "difference_groups": groups,
+        }
+        return matrix_group_arguments(raw, group)
 
 
 def _settings(tmp_path: pathlib.Path, model: str = MODEL_A) -> Settings:
@@ -297,7 +379,10 @@ async def test_stage_fingerprint_change_forces_matrix_regeneration(
     env["gateway"].tag = "stage-b"
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(matrices_module, "MATRIX_SCHEMA", matrices_module.MATRIX_SCHEMA + "\n本轮新增矩阵契约。")
+        patch.setattr(
+            "app.services.validity.stage_fingerprint",
+            lambda stage: f"{stage}-changed-contract",
+        )
         second = await _matrix(env)
 
     assert env["gateway"].matrix_calls == 2, "当前阶段指纹变化必须重新调用矩阵模型"
@@ -418,8 +503,9 @@ async def test_generate_matrix_excludes_soft_deleted_documents(client: httpx.Cli
 
     result = await _matrix(env)
 
-    assert env["gateway"].matrix_document_ids[-1] == set(env["documents"][:2])
-    assert result["cells"] == len(env["documents"][:2]) * len(env["gateway"].matrix_dimensions[-1])
+    assert all(ids == set(env["documents"][:2]) for ids in env["gateway"].matrix_document_ids)
+    view = _view(client, result["matrix_id"])
+    assert result["cells"] == len(env["documents"][:2]) * len(view["dimensions"])
     view = _view(client, result["matrix_id"])
     assert deleted not in {document["id"] for document in view["documents"]}
     assert deleted not in {cell["document_id"] for cell in view["cells"]}
@@ -530,8 +616,8 @@ async def test_card_version_upgrade_with_identical_signature_keeps_review_state_
     assert version == 2
     assert env["gateway"].matrix_calls == 1, "签名相同的卡片版本升级不得新增矩阵模型调用"
     assert second["model_call_id"] is None
-    assert second["carried_cells"] == len(env["documents"]) * len(env["gateway"].matrix_dimensions[-1])
     view = _view(client, second["matrix_id"])
+    assert second["carried_cells"] == len(env["documents"]) * len(view["dimensions"])
     cell = next(
         item for item in view["cells"] if item["document_id"] == target_document and item["dimension_key"] == dimension
     )

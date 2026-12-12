@@ -224,6 +224,16 @@ def _project_docs(client, corpus, name: str, count: int = 2) -> tuple[str, list[
     return project["id"], [item["document_id"] for item in imported["files"]]
 
 
+def _expected_card_group_calls(db, project_id: str, document_id: str) -> int:
+    from app.ai.grouping import plan_card_groups
+    from app.services.templates import resolve_template, template_fields
+
+    with db.session() as session:
+        template = resolve_template(session, project_id, None)
+        fields = template_fields(template)
+    return len(plan_card_groups(document_id=document_id, template_fields=fields))
+
+
 def test_second_analyze_reuses_work_without_new_model_calls(client, live_server, corpus) -> None:
     from tests.conftest import wait_task
 
@@ -269,8 +279,12 @@ def test_only_failed_document_is_retried(client, live_server, corpus) -> None:
         card_calls_after = session.execute(
             select(func.count()).select_from(ModelCall).where(ModelCall.stage == "paper_card")
         ).scalar_one()
-    assert card_calls_after - card_calls_before == 1, "only the failed paper is re-analyzed"
+    expected_groups = _expected_card_group_calls(db, project_id, docs[2])
+    assert card_calls_after - card_calls_before == expected_groups, "only the failed paper is re-analyzed"
     assert _parse_runs(db) == runs_before, "successful parse results are reused"
+    card_steps = {step["document_id"]: step for step in task["steps"] if step["stage"] == "card"}
+    assert card_steps[docs[2]]["detail"].get("reused") is not True
+    assert all(card_steps[document_id]["detail"].get("reused") is True for document_id in docs[:2])
 
 
 def test_profile_change_invalidates_cards_but_not_parse(client, live_server, corpus) -> None:
@@ -291,7 +305,12 @@ def test_profile_change_invalidates_cards_but_not_parse(client, live_server, cor
     task = wait_task(client, second["task_id"])
     assert task["state"] == "complete", task
     assert _parse_runs(db) == runs_before
-    assert _model_calls(db) == calls_before + 1
+    expected_groups = _expected_card_group_calls(db, project_id, docs[0])
+    assert _model_calls(db) == calls_before + expected_groups
+    card_steps = {step["document_id"]: step for step in task["steps"] if step["stage"] == "card"}
+    assert card_steps[docs[0]]["detail"].get("reused") is not True
+    parse_steps = [step for step in task["steps"] if step["stage"] == "parse"]
+    assert parse_steps and all(step["detail"].get("reused") is True for step in parse_steps)
     assert client.get(f"/api/v1/documents/{docs[0]}").json()["card_meta"]["artifact_version"] == 2
 
 
