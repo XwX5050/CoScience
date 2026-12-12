@@ -237,6 +237,7 @@ async function runAgentOnce(
         ...streamOptions,
         maxTokens: Math.max(1, Math.min(options.maxTokens, config.model.maxTokens)),
         temperature: typeof req.temperature === "number" ? req.temperature : 0,
+        headers: config.headers,
         fetch: state.fetch,
         maxRetries: timeouts.maxRetries,
         maxRetryDelayMs: timeouts.maxRetryDelayMs,
