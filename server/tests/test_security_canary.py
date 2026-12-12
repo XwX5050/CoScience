@@ -136,6 +136,64 @@ def test_report_never_contains_a_raw_canary() -> None:
     assert report["checks"] == []
 
 
+def _passing_report() -> dict:
+    run = canary.CanaryRun()
+    _mark_all_clean(run)
+    return run.build_report(
+        canary_key="sk-canary-key",
+        header_value="header-canary",
+        runtime=_runtime_stub(),
+        tauri=_tauri_stub(),
+        python=_python_stub(),
+    )
+
+
+def test_report_full_path_verified_accepts_a_clean_full_report() -> None:
+    report = _passing_report()
+    assert canary.report_full_path_verified(report) is True
+    summary = canary.report_summary(report)
+    assert summary["full_path_verified"] is True
+    assert summary["status"] == "passed"
+    assert summary["scope"] == "full"
+    assert set(summary["required_legs"]) == set(canary.LEG_KEYS)
+    assert set(summary["executed_legs"]) == set(canary.LEG_KEYS)
+    assert summary["failed_legs"] == []
+    assert summary["unverified_legs"] == []
+
+
+def test_report_full_path_verified_rejects_missing_legs_and_inconsistent_manifests() -> None:
+    report = _passing_report()
+
+    missing = json.loads(json.dumps(report))
+    missing["required_legs"] = missing["required_legs"][:-1]
+    missing["manifest"]["required_legs"] = missing["manifest"]["required_legs"][:-1]
+    assert canary.report_full_path_verified(missing) is False
+
+    partial = json.loads(json.dumps(report))
+    partial["scope"] = "partial"
+    partial["manifest"]["scope"] = "partial"
+    assert canary.report_full_path_verified(partial) is False
+
+    failed = json.loads(json.dumps(report))
+    failed["legs"][0]["checks"][0]["ok"] = False
+    failed["legs"][0]["ok"] = False
+    assert canary.report_full_path_verified(failed) is False
+
+    unverified = json.loads(json.dumps(report))
+    unverified["unverified_legs"] = [{"leg": "python-chat", "reason": "not executed"}]
+    assert canary.report_full_path_verified(unverified) is False
+
+    manifest_mismatch = json.loads(json.dumps(report))
+    manifest_mismatch["manifest"]["full_path_verified"] = False
+    assert canary.report_full_path_verified(manifest_mismatch) is False
+
+    assert canary.report_full_path_verified(None) is False
+    missing_summary = canary.report_summary(None)
+    assert missing_summary["status"] == "missing"
+    assert missing_summary["full_path_verified"] is False
+    assert missing_summary["required_legs"] == []
+
+
 def test_scan_file_and_tree_detect_the_canary(tmp_path: pathlib.Path) -> None:
     needle = b"sk-unique-canary-value"
     leaked = tmp_path / "nested" / "events.jsonl"

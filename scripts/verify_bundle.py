@@ -263,6 +263,58 @@ def _multipart(field: str, filename: str, content: bytes) -> tuple[bytes, str]:
     return head + content + tail, f"multipart/form-data; boundary={boundary}"
 
 
+def workflow_environment(
+    *,
+    data_dir: pathlib.Path,
+    token: str,
+    ai_port: int,
+    ai_token: str,
+    revision: str,
+) -> dict[str, str]:
+    """The sidecar environment for the real-paper bundle workflow.
+
+    The Python Settings fields are ``ai_runtime_*`` and pydantic reads the
+    ``COSCIENCE_AI_RUNTIME_*`` names. The short names remain for compatibility
+    with the design/bundle tooling; both point at the same loopback runtime.
+    """
+    return {
+        "COSCIENCE_TOKEN": token,
+        "COSCIENCE_DATA_DIR": str(data_dir),
+        "COSCIENCE_LOG_DIR": str(data_dir / "logs"),
+        "COSCIENCE_VECTOR_SEARCH": "1",
+        "COSCIENCE_AI_BASE_URL": f"http://127.0.0.1:{ai_port}",
+        "COSCIENCE_AI_RUNTIME_BASE_URL": f"http://127.0.0.1:{ai_port}",
+        "COSCIENCE_AI_TOKEN": ai_token,
+        "COSCIENCE_AI_RUNTIME_TOKEN": ai_token,
+        "COSCIENCE_AI_CONFIG_REVISION": revision,
+        "COSCIENCE_AI_RUNTIME_CONFIG_REVISION": revision,
+        "COSCIENCE_LLM_PROVIDER": "bundle-verify",
+        "COSCIENCE_LLM_PROTOCOL": "openai-chat",
+        "COSCIENCE_LLM_MODEL": "bundle-verify-model",
+        "COSCIENCE_LLM_BASE_URL": "http://127.0.0.1:9/v1",
+        "COSCIENCE_LLM_REASONING_EFFORT": "",
+        "PATH": "/usr/bin:/bin",
+        "NO_PROXY": "127.0.0.1,localhost",
+    }
+
+
+WORKFLOW_REQUIRED = (
+    "workflow_executed",
+    "project_created",
+    "imported",
+    "unparsed_ok",
+    "task_ok",
+    "page_text_ok",
+    "summary_ok",
+    "vector_ok",
+)
+
+
+def workflow_passed(results: dict) -> bool:
+    """A started sidecar is not enough: every real workflow step must pass."""
+    return all(results.get(key) is True for key in WORKFLOW_REQUIRED)
+
+
 def run_workflow(port: int, token: str, results: dict) -> None:
     base = f"http://127.0.0.1:{port}"
     status, project = _http(base, token, "POST", "/api/v1/projects", json.dumps({"name": "bundle-verify", "research_direction": "反馈"}).encode(), "application/json")
@@ -304,6 +356,7 @@ def run_workflow(port: int, token: str, results: dict) -> None:
     results["vector_ready"] = vector.get("vector_ready")
     results["vector_ok"] = vector.get("vector_ready") is True and bool(vector.get("results"))
     results["vector_reason"] = vector.get("vector_reason")
+    results["workflow_executed"] = True
 
 
 def main() -> int:
@@ -431,22 +484,13 @@ def main() -> int:
         with stdout_path.open("wb") as out, stderr_path.open("wb") as err:
             process = subprocess.Popen(
                 [str(workflow_sidecar), "--port", str(port), "--data-dir", str(data_dir)],
-                env={
-                    "COSCIENCE_TOKEN": token,
-                    "COSCIENCE_DATA_DIR": str(data_dir),
-                    "COSCIENCE_LOG_DIR": str(data_dir / "logs"),
-                    "COSCIENCE_VECTOR_SEARCH": "1",
-                    "COSCIENCE_AI_BASE_URL": f"http://127.0.0.1:{ai_port}",
-                    "COSCIENCE_AI_TOKEN": ai_token,
-                    "COSCIENCE_AI_CONFIG_REVISION": revision,
-                    "COSCIENCE_LLM_PROVIDER": "bundle-verify",
-                    "COSCIENCE_LLM_PROTOCOL": "openai-chat",
-                    "COSCIENCE_LLM_MODEL": "bundle-verify-model",
-                    "COSCIENCE_LLM_BASE_URL": "http://127.0.0.1:9/v1",
-                    "COSCIENCE_LLM_REASONING_EFFORT": "",
-                    "PATH": "/usr/bin:/bin",
-                    "NO_PROXY": "127.0.0.1,localhost",
-                },
+                env=workflow_environment(
+                    data_dir=data_dir,
+                    ai_port=ai_port,
+                    ai_token=ai_token,
+                    revision=revision,
+                    token=token,
+                ),
                 stdout=out,
                 stderr=err,
                 start_new_session=True,
@@ -472,10 +516,18 @@ def main() -> int:
                     except ProcessLookupError:
                         pass
     checks.append({"check": "bundled_sidecar_ready", "ok": ready})
-    workflow_ok = all(
-        workflow.get(key) is True
-        for key in ("project_created", "imported", "unparsed_ok", "task_ok", "page_text_ok", "summary_ok", "vector_ok")
+    checks.append(
+        {
+            "check": "workflow_executed",
+            "ok": workflow.get("workflow_executed") is True,
+            "detail": {
+                "task_state": workflow.get("task_state"),
+                "summary_count": workflow.get("summary_count"),
+                "page_text_sample": workflow.get("page_text_sample"),
+            },
+        }
     )
+    workflow_ok = workflow_passed(workflow)
     checks.append({"check": "real_paper_workflow", "ok": workflow_ok, "detail": workflow})
     sidecar_errors = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.exists() else ""
     checks.append({

@@ -240,6 +240,109 @@ class CanaryRun:
         return report
 
 
+def report_leg_keys(entries: object) -> list[str]:
+    """Normalize ``failed_legs`` (strings) and ``unverified_legs`` (dicts)."""
+    if not isinstance(entries, list):
+        return []
+    keys: list[str] = []
+    for entry in entries:
+        key = entry.get("leg") if isinstance(entry, dict) else entry
+        if isinstance(key, str) and key:
+            keys.append(key)
+    return keys
+
+
+def report_full_path_verified(report: dict | None) -> bool:
+    """Fail-closed full-path predicate shared by manifest/log consumers.
+
+    True only when the canary report itself claims ``passed/full`` AND every
+    required leg is present, executed, clean, absent from failed/unverified
+    lists, and mirrored by the embedded manifest. Any missing, malformed or
+    inconsistent field returns False; consumers must not supply a permissive
+    default.
+    """
+    if not isinstance(report, dict):
+        return False
+    if report.get("status") != "passed" or report.get("scope") != "full":
+        return False
+    if report.get("full_path_verified") is not True:
+        return False
+    required = report.get("required_legs")
+    executed = report.get("executed_legs")
+    if not isinstance(required, list) or not required:
+        return False
+    if not all(isinstance(key, str) and key for key in required):
+        return False
+    if set(required) != set(LEG_KEYS):
+        return False
+    if not isinstance(executed, list):
+        return False
+    executed_set = {key for key in executed if isinstance(key, str) and key}
+    if set(required) - executed_set:
+        return False
+    if report_leg_keys(report.get("failed_legs")):
+        return False
+    if report_leg_keys(report.get("unverified_legs")):
+        return False
+    legs = report.get("legs")
+    if not isinstance(legs, list):
+        return False
+    by_key = {leg.get("leg"): leg for leg in legs if isinstance(leg, dict)}
+    for key in required:
+        leg = by_key.get(key)
+        if not isinstance(leg, dict):
+            return False
+        if leg.get("executed") is not True or leg.get("ok") is not True:
+            return False
+        checks = leg.get("checks")
+        if not isinstance(checks, list) or not checks:
+            return False
+        if any(not isinstance(check, dict) or check.get("ok") is not True for check in checks):
+            return False
+    manifest = report.get("manifest")
+    if not isinstance(manifest, dict):
+        return False
+    if manifest.get("status") != "passed" or manifest.get("full_path_verified") is not True:
+        return False
+    manifest_required = manifest.get("required_legs")
+    if not isinstance(manifest_required, list) or set(manifest_required) != set(required):
+        return False
+    if report_leg_keys(manifest.get("failed_legs")):
+        return False
+    if report_leg_keys(manifest.get("unverified_legs")):
+        return False
+    return True
+
+
+def report_summary(report: dict | None) -> dict:
+    """The public, fail-closed view consumed by manifest.py/verify_logs.py."""
+    if not isinstance(report, dict):
+        return {
+            "status": "missing",
+            "scope": "unverified",
+            "full_path_verified": False,
+            "required_legs": [],
+            "executed_legs": [],
+            "failed_legs": [],
+            "unverified_legs": [],
+            "checks": 0,
+            "problems": 0,
+        }
+    required = [key for key in report.get("required_legs") or [] if isinstance(key, str) and key]
+    executed = [key for key in report.get("executed_legs") or [] if isinstance(key, str) and key]
+    return {
+        "status": report.get("status", "unverified"),
+        "scope": report.get("scope", "partial"),
+        "full_path_verified": report_full_path_verified(report),
+        "required_legs": required,
+        "executed_legs": executed,
+        "failed_legs": report_leg_keys(report.get("failed_legs")),
+        "unverified_legs": report_leg_keys(report.get("unverified_legs")),
+        "checks": len(report.get("checks") or []),
+        "problems": len(report.get("problems") or []),
+    }
+
+
 # ---------------------------------------------------------------------------
 # faux provider
 # ---------------------------------------------------------------------------

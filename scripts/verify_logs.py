@@ -12,6 +12,10 @@ import sqlite3
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from security_canary import report_summary  # noqa: E402
+
 LOGS = ROOT / "artifacts" / "logs"
 CANARY_PATTERNS = [
     re.compile(r"sk-[A-Za-z0-9]{12,}"),
@@ -48,6 +52,19 @@ def scan_text(path: pathlib.Path) -> list[str]:
         for match in pattern.finditer(text):
             hits.append(f"{path.relative_to(ROOT)} → {match.group(0)[:6]}…（已截断）")
     return hits
+
+
+def security_canary_result(canary: dict | None) -> tuple[dict, list[str]]:
+    """Fail-closed canary view; a partial/missing report is a problem."""
+    summary = report_summary(canary)
+    problems: list[str] = []
+    if not summary["full_path_verified"]:
+        problems.append(
+            "security canary 未证明全路径通过: "
+            f"status={summary['status']} scope={summary['scope']} "
+            f"failed={summary['failed_legs']} unverified={summary['unverified_legs']}"
+        )
+    return summary, problems
 
 
 def main() -> int:
@@ -111,6 +128,8 @@ def main() -> int:
     if manifest is None:
         problems.append("manifest 不存在；请先运行 scripts/manifest.py")
     else:
+        if manifest.get("status") != "passed":
+            problems.append(f"manifest 状态不是 passed: {manifest.get('status')}")
         for item in manifest.get("items", []):
             checks += 1
             expected = item.get("expected_exit_code", 0)
@@ -155,7 +174,14 @@ def main() -> int:
             continue
 
     canary_path = ROOT / "artifacts" / "security-canary.json"
-    canary = json.loads(canary_path.read_text(encoding="utf-8")) if canary_path.exists() else None
+    canary = None
+    if canary_path.exists():
+        try:
+            canary = json.loads(canary_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            problems.append(f"security-canary.json 无法解析: {error}")
+    canary_result, canary_problems = security_canary_result(canary)
+    problems.extend(canary_problems)
     total_logs = len(list(LOGS.glob("run-*.jsonl")))
     result = {
         "logs": total_logs,
@@ -168,12 +194,7 @@ def main() -> int:
             "missing": missing_phases,
             "failed": sorted(set(failed_phases)),
         },
-        "security_canary": {
-            "status": (canary or {}).get("status", "missing"),
-            "scope": (canary or {}).get("scope", "unverified"),
-            "full_path_verified": False,
-            "unverified_legs": [entry.get("leg") for entry in (canary or {}).get("unverified_legs", [])],
-        },
+        "security_canary": canary_result,
         "status": "passed" if not problems else "failed",
         "problems": problems[:40],
         "real_model_verified": False,
