@@ -52,8 +52,9 @@ const STATE_INFO: Record<string, TaskStateInfo> = {
     tone: "warn",
     summary: "部分结果已保留，但未通过完整验收。",
     explanation: "有些论文或阶段没有成功；已生成的卡片、矩阵或报告仍然保留。",
-    nextStep: "从检查点恢复，只重跑失败或未完成阶段；重复失败时按失败阶段的原因处理。",
-    retained: "已完成阶段的结果会保留，并在恢复时复用。",
+    nextStep:
+      "从检查点恢复会复用仍有效的检查点，继续失败或未完成阶段；解析器、模型或研究画像变化、显式 reprocess、检查点失效或依赖阶段变化时，相关阶段会重新运行并可能产生模型调用。",
+    retained: "已完成阶段的结果会保留；恢复时只复用仍有效的检查点。",
     canResume: true,
   },
   failed: {
@@ -61,8 +62,9 @@ const STATE_INFO: Record<string, TaskStateInfo> = {
     tone: "danger",
     summary: "本轮没有完整结果，失败原因见下方。",
     explanation: "任务未能完成；已完成阶段不会因为失败而被删除。",
-    nextStep: "查看失败阶段的中文原因，从检查点恢复；若没有成功阶段，可重新发起任务。",
-    retained: "已完成阶段的结果与产物仍保留在项目中。",
+    nextStep:
+      "查看失败阶段的中文原因后从检查点恢复；只复用仍有效的检查点，解析器、模型或研究画像变化、显式 reprocess、检查点失效或依赖阶段变化时，相关阶段会重新运行并可能产生模型调用。若没有成功阶段，可重新发起任务。",
+    retained: "已完成阶段的结果与产物仍保留；恢复时只复用仍有效的检查点。",
     canResume: true,
   },
   cancelled: {
@@ -79,8 +81,9 @@ const STATE_INFO: Record<string, TaskStateInfo> = {
     tone: "warn",
     summary: "任务因本地服务重启或进程中断而停止。",
     explanation: "中断不会删除已完成的阶段。",
-    nextStep: "从检查点恢复，只重跑未完成阶段。",
-    retained: "已完成阶段的结果会保留，并在恢复时复用。",
+    nextStep:
+      "从检查点恢复会复用仍有效的检查点，继续未完成阶段；解析器、模型或研究画像变化、显式 reprocess、检查点失效或依赖阶段变化时，相关阶段会重新运行并可能产生模型调用。",
+    retained: "已完成阶段的结果会保留；恢复时只复用仍有效的检查点。",
     canResume: true,
   },
 };
@@ -206,6 +209,13 @@ const ERROR_GUIDANCE: Record<string, ErrorGuidance> = {
     shortAction: "先启动解析任务",
     retryable: true,
   },
+  PARTIAL: {
+    title: "部分阶段未完成",
+    explanation: "有论文或阶段被跳过或失败，结果不计为完整成功。",
+    action: "查看阶段原因；从检查点恢复时只复用仍有效的检查点。",
+    shortAction: "查看阶段原因",
+    retryable: true,
+  },
   MATRIX_INCOMPLETE: {
     title: "观点矩阵不完整",
     explanation: "矩阵没有覆盖全部论文与维度，结果不计为完整成功。",
@@ -244,14 +254,14 @@ const ERROR_GUIDANCE: Record<string, ErrorGuidance> = {
   TASK_INTERRUPTED: {
     title: "任务被中断",
     explanation: "任务在执行过程中被停止，已完成阶段保留。",
-    action: "从检查点恢复，只重跑未完成阶段。",
+    action: "从检查点恢复会复用仍有效的检查点；检查点失效或依赖阶段变化时，相关阶段会重新运行并可能产生模型调用。",
     shortAction: "从检查点恢复",
     retryable: true,
   },
   SIDECAR_RESTARTED: {
     title: "本地服务重启导致中断",
     explanation: "本地服务重启时任务正在运行，已完成阶段保留。",
-    action: "从检查点恢复，只重跑未完成阶段。",
+    action: "从检查点恢复会复用仍有效的检查点；检查点失效或依赖阶段变化时，相关阶段会重新运行并可能产生模型调用。",
     shortAction: "从检查点恢复",
     retryable: true,
   },
@@ -438,6 +448,14 @@ export function safeErrorDetail(detail: unknown): SafeDetailEntry[] {
     if (value !== null) entries.push({ key, label, value });
   }
   return entries;
+}
+
+export function isActionableFailureStep(
+  taskState: string,
+  step: { state: string; error_code: string | null },
+): boolean {
+  if (step.state === "failed" || step.state === "interrupted") return true;
+  return taskState !== "cancelled" && step.state === "cancelled" && Boolean(step.error_code);
 }
 
 export function stepLabel(step: { stage_label: string; paper_no: string | null }): string {

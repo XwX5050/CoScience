@@ -1,6 +1,13 @@
 import type { TaskDetail, TaskStep } from "../../api/types";
 import { Icon } from "../../components/Icon";
-import { errorGuidance, safeErrorDetail, stepLabel, taskStateInfo, type TaskTone } from "./taskStatus";
+import {
+  errorGuidance,
+  isActionableFailureStep,
+  safeErrorDetail,
+  stepLabel,
+  taskStateInfo,
+  type TaskTone,
+} from "./taskStatus";
 
 function toneBadge(tone: TaskTone): string {
   if (tone === "ok") return "badge badge-ok";
@@ -14,11 +21,11 @@ function retainedText(task: TaskDetail, completed: TaskStep[]): string {
   if (!completed.length) {
     return task.state === "pending" || task.state === "running"
       ? "尚无已完成的阶段。"
-      : "本轮没有可复用的已完成阶段；恢复会执行未完成阶段。";
+      : "本轮没有可复用的已完成检查点；恢复会执行未完成阶段，并可能产生模型调用。";
   }
   const shown = completed.slice(0, 4).map(stepLabel);
   const suffix = completed.length > shown.length ? ` 等 ${completed.length} 个阶段` : "";
-  return `已保留 ${shown.join("、")}${suffix}；恢复时直接复用。`;
+  return `已保留 ${shown.join("、")}${suffix}；恢复时会复用仍有效的检查点。`;
 }
 
 export function TaskOutcomePanel({
@@ -32,9 +39,9 @@ export function TaskOutcomePanel({
 }) {
   const info = taskStateInfo(task.state);
   const completed = task.steps.filter((step) => step.state === "succeeded");
-  const failed = task.steps.filter((step) => step.state === "failed" || step.state === "interrupted");
+  const failed = task.steps.filter((step) => isActionableFailureStep(task.state, step));
   const showTaskLevelFailure =
-    Boolean(task.error_code) && failed.length === 0 && !["complete", "pending", "running"].includes(task.state);
+    Boolean(task.error_code) && failed.length === 0 && !["complete", "pending", "running", "cancelled"].includes(task.state);
   const retained = retainedText(task, completed);
 
   return (
@@ -80,10 +87,10 @@ export function TaskOutcomePanel({
       </div>
 
       {failed.length || showTaskLevelFailure ? (
-        <section className="stack" aria-label="失败阶段与恢复动作" style={{ gap: 8, marginTop: 2 }}>
-          <h4 style={{ margin: 0, fontSize: 13 }}>失败阶段与下一步</h4>
+        <section className="stack" aria-label="未完成阶段与恢复动作" style={{ gap: 8, marginTop: 2 }}>
+          <h4 style={{ margin: 0, fontSize: 13 }}>未完成阶段与下一步</h4>
           {failed.map((step) => (
-            <FailedStepCard key={step.id} step={step} />
+            <FailureStepCard key={step.id} step={step} />
           ))}
           {showTaskLevelFailure ? (
             <TaskLevelFailure errorCode={task.error_code} errorMessage={task.error_message} />
@@ -92,21 +99,27 @@ export function TaskOutcomePanel({
       ) : null}
 
       {onResume && info.canResume ? (
-        <div className="row-between" style={{ gap: 12, flexWrap: "wrap" }}>
-          <span className="tiny muted">
-            从检查点恢复只重跑失败或未完成阶段；已成功的阶段不会重复生成。
-          </span>
-          <button type="button" className="btn btn-sm" onClick={onResume} disabled={resuming}>
-            <Icon name="refresh" size={12} />
-            <span>{resuming ? "恢复中…" : "从检查点恢复（保留已完成阶段）"}</span>
-          </button>
+        <div className="stack" style={{ gap: 6 }}>
+          <div className="notice" role="note" aria-label="恢复说明">
+            <span className="small">
+              <strong>恢复说明：</strong>
+              只复用仍有效的检查点。解析器、模型或研究画像变化、显式 reprocess、检查点失效或依赖阶段变化时，相关阶段会重新运行，并可能产生模型调用。
+            </span>
+          </div>
+          <div className="row-between" style={{ gap: 12, flexWrap: "wrap" }}>
+            <span className="tiny muted">恢复前会校验检查点是否仍有效。</span>
+            <button type="button" className="btn btn-sm" onClick={onResume} disabled={resuming}>
+              <Icon name="refresh" size={12} />
+              <span>{resuming ? "恢复中…" : "从检查点恢复（复用仍有效的检查点）"}</span>
+            </button>
+          </div>
         </div>
       ) : null}
     </section>
   );
 }
 
-function FailedStepCard({ step }: { step: TaskStep }) {
+function FailureStepCard({ step }: { step: TaskStep }) {
   const guidance = errorGuidance(step.error_code);
   const detail = safeErrorDetail(step.detail);
   const stateLabel = taskStateInfo(step.state).label;

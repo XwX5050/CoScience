@@ -19,7 +19,9 @@ vi.mock("../src/features/workspace/WorkspaceLayout", () => ({
 
 const TASK_ID = "task_1234567890";
 
-function listItem(overrides: Partial<{ state: string; units_completed: number; error_code: string | null }> = {}) {
+function listItem(
+  overrides: Partial<{ state: string; units_completed: number; units_total: number; error_code: string | null }> = {},
+) {
   return {
     id: TASK_ID,
     kind: "literature_review",
@@ -167,9 +169,15 @@ describe("TasksPage actionable failures", () => {
     expect(within(outcome).getByText("部分完成")).toBeVisible();
     expect(within(outcome).getByText("已完成 4/6 项")).toBeVisible();
     expect(within(outcome).getByText(/已保留 本地解析 · 论文 P1/)).toBeVisible();
-    expect(within(outcome).getAllByText(/只重跑失败或未完成阶段/).length).toBeGreaterThan(0);
+    expect(within(outcome).getAllByText(/复用仍有效的检查点/).length).toBeGreaterThan(0);
+    const recovery = within(outcome).getByRole("note", { name: "恢复说明" });
+    expect(within(recovery).getByText(/解析器、模型或研究画像变化/)).toBeVisible();
+    expect(within(recovery).getByText(/显式 reprocess/)).toBeVisible();
+    expect(within(recovery).getByText(/可能产生模型调用/)).toBeVisible();
+    expect(document.body.textContent).not.toContain("已成功的阶段不会重复生成");
+    expect(document.body.textContent).not.toContain("恢复时直接复用");
 
-    const failure = screen.getByRole("region", { name: "失败阶段与恢复动作" });
+    const failure = screen.getByRole("region", { name: "未完成阶段与恢复动作" });
     const card = within(failure).getByRole("article", { name: "单篇精读 · 论文 P1 失败" });
     expect(within(card).getByText("论文 P1")).toBeVisible();
     expect(within(card).getByText("模型在输出最终回答前耗尽了输出预算。")).toBeVisible();
@@ -191,7 +199,7 @@ describe("TasksPage actionable failures", () => {
     expect(document.body.textContent).not.toContain("authorization");
     expect(within(card).queryByText("本地解析")).not.toBeInTheDocument();
 
-    await userEvent.click(within(outcome).getByRole("button", { name: /从检查点恢复（保留已完成阶段）/ }));
+    await userEvent.click(within(outcome).getByRole("button", { name: /从检查点恢复（复用仍有效的检查点）/ }));
     await waitFor(() => expect(apiMock.post).toHaveBeenCalledWith(`/api/v1/tasks/${TASK_ID}/resume`, {}));
   });
 
@@ -231,13 +239,148 @@ describe("TasksPage actionable failures", () => {
 
     const outcome = await screen.findByRole("region", { name: "任务结果" });
     expect(within(outcome).getAllByText("失败").length).toBeGreaterThan(0);
-    expect(within(outcome).getByText(/本轮没有可复用的已完成阶段/)).toBeVisible();
+    expect(within(outcome).getByText(/本轮没有可复用的已完成检查点/)).toBeVisible();
     expect(within(outcome).getByText(/减少论文数量或调高任务时间预算/)).toBeVisible();
 
     const card = screen.getByRole("article", { name: "观点矩阵 失败" });
     expect(within(card).getByText("项目级阶段")).toBeVisible();
     expect(within(card).getByText("超出本轮时间预算。")).toBeVisible();
     expect(within(card).getByText("DEADLINE_EXCEEDED")).toBeInTheDocument();
+  });
+
+  it("shows error-bearing cancelled steps for non-cancelled tasks with the deletion-specific next step", async () => {
+    const detail = taskDetail({
+      state: "partial",
+      units_completed: 2,
+      units_total: 3,
+      error_code: "PARTIAL",
+      error_message: "部分论文或阶段未完成；部分结果不计为完整成功。",
+      steps: [
+        {
+          id: "step_parse_1",
+          stage: "parse",
+          stage_label: "本地解析",
+          document_id: "doc_1",
+          paper_no: "P1",
+          state: "succeeded",
+          attempt: 1,
+          error_code: null,
+          error_message: null,
+          started_at: "2026-12-12T08:00:00Z",
+          finished_at: "2026-12-12T08:00:10Z",
+          detail: {},
+        },
+        {
+          id: "step_card_deleted",
+          stage: "card",
+          stage_label: "单篇精读",
+          document_id: "doc_1",
+          paper_no: "P1",
+          state: "cancelled",
+          attempt: 1,
+          error_code: "DOCUMENT_DELETED",
+          error_message: "论文已删除，跳过该阶段。",
+          started_at: "2026-12-12T08:00:10Z",
+          finished_at: "2026-12-12T08:00:20Z",
+          detail: {},
+        },
+        {
+          id: "step_matrix_1",
+          stage: "matrix",
+          stage_label: "观点矩阵",
+          document_id: null,
+          paper_no: null,
+          state: "succeeded",
+          attempt: 1,
+          error_code: null,
+          error_message: null,
+          started_at: "2026-12-12T08:00:20Z",
+          finished_at: "2026-12-12T08:01:20Z",
+          detail: {},
+        },
+      ],
+    });
+    apiMock.get.mockImplementation((path: string) => {
+      if (path === "/api/v1/tasks?project_id=prj_test") {
+        return Promise.resolve({
+          items: [listItem({ state: "partial", units_completed: 2, units_total: 3, error_code: "PARTIAL" })],
+        });
+      }
+      if (path === `/api/v1/tasks/${TASK_ID}`) return Promise.resolve(detail);
+      return Promise.reject(new Error(`未 mock 的 GET：${path}`));
+    });
+
+    renderPage();
+    expect(await screen.findByText("部分阶段未完成")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "查看原因" }));
+
+    await screen.findByRole("region", { name: "任务结果" });
+    const failure = screen.getByRole("region", { name: "未完成阶段与恢复动作" });
+    const card = within(failure).getByRole("article", { name: "单篇精读 · 论文 P1 已取消" });
+    expect(within(card).getByText("论文已删除，跳过该阶段。")).toBeVisible();
+    expect(within(card).getByText("论文已删除")).toBeVisible();
+    expect(within(card).getByText("无需处理；如需分析该论文，请重新导入。")).toBeVisible();
+    expect(within(card).getByText("DOCUMENT_DELETED")).toBeInTheDocument();
+    expect(screen.queryByText("未识别的任务错误")).not.toBeInTheDocument();
+    expect(screen.queryByText("从检查点重试该阶段")).not.toBeInTheDocument();
+  });
+
+  it("does not show the failure panel for a user-cancelled task even when a step carries an error", async () => {
+    const cancelled = taskDetail({
+      state: "cancelled",
+      units_completed: 1,
+      units_total: 2,
+      error_code: "CANCELLED",
+      error_message: "任务已取消，已完成阶段保留。",
+      steps: [
+        {
+          id: "step_parse_1",
+          stage: "parse",
+          stage_label: "本地解析",
+          document_id: "doc_1",
+          paper_no: "P1",
+          state: "succeeded",
+          attempt: 1,
+          error_code: null,
+          error_message: null,
+          started_at: "2026-12-12T08:00:00Z",
+          finished_at: "2026-12-12T08:00:10Z",
+          detail: {},
+        },
+        {
+          id: "step_card_deleted",
+          stage: "card",
+          stage_label: "单篇精读",
+          document_id: "doc_1",
+          paper_no: "P1",
+          state: "cancelled",
+          attempt: 1,
+          error_code: "DOCUMENT_DELETED",
+          error_message: "论文已删除，跳过该阶段。",
+          started_at: "2026-12-12T08:00:10Z",
+          finished_at: "2026-12-12T08:00:20Z",
+          detail: {},
+        },
+      ],
+    });
+    apiMock.get.mockImplementation((path: string) => {
+      if (path === "/api/v1/tasks?project_id=prj_test") {
+        return Promise.resolve({
+          items: [listItem({ state: "cancelled", units_completed: 1, units_total: 2, error_code: "CANCELLED" })],
+        });
+      }
+      if (path === `/api/v1/tasks/${TASK_ID}`) return Promise.resolve(cancelled);
+      return Promise.reject(new Error(`未 mock 的 GET：${path}`));
+    });
+
+    renderPage();
+    await userEvent.click(await screen.findByRole("button", { name: TASK_ID.slice(-8) }));
+
+    const outcome = await screen.findByRole("region", { name: "任务结果" });
+    expect(within(outcome).getByText("已取消")).toBeVisible();
+    expect(screen.queryByRole("region", { name: "未完成阶段与恢复动作" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("article", { name: /已取消/ })).not.toBeInTheDocument();
+    expect(within(outcome).queryByRole("button", { name: /从检查点恢复/ })).not.toBeInTheDocument();
   });
 });
 

@@ -39,7 +39,7 @@ export function TaskStatusBar({ projectId }: { projectId: string }) {
           : task.state === "interrupted"
             ? `已中断：${retained}，可从检查点恢复`
             : info.label;
-  const guidanceLine = task.error_code ? `${guidance.title}；${guidance.shortAction}` : info.nextStep;
+  const guidanceLine = task.error_code ? `${guidance.title}；${guidance.shortAction}` : "查看任务中心的阶段原因";
   const barPercent = task.state === "complete" ? 100 : task.state === "running" ? Math.max(percent, 6) : percent;
 
   return (

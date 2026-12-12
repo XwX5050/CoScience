@@ -123,7 +123,7 @@ export function TasksPage() {
                           <button
                             type="button"
                             className="btn btn-sm"
-                            title="只重跑失败或未完成阶段，保留已完成结果"
+                            title="复用仍有效的检查点；失效或依赖阶段会重新运行，并可能产生模型调用"
                             onClick={() => resume.mutate(task.id)}
                           >
                             从检查点恢复

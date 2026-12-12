@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { errorGuidance, safeErrorDetail, stepLabel, taskStateInfo } from "../src/features/tasks/taskStatus";
+import {
+  errorGuidance,
+  isActionableFailureStep,
+  safeErrorDetail,
+  stepLabel,
+  taskStateInfo,
+} from "../src/features/tasks/taskStatus";
 
 describe("task state semantics", () => {
   it("distinguishes partial results from a total failure and keeps completion visible", () => {
@@ -9,13 +15,20 @@ describe("task state semantics", () => {
 
     expect(partial.label).toBe("部分完成");
     expect(partial.canResume).toBe(true);
-    expect(partial.nextStep).toContain("只重跑");
-    expect(partial.retained).toContain("保留");
+    expect(partial.nextStep).toContain("复用仍有效的检查点");
+    expect(partial.nextStep).toContain("解析器");
+    expect(partial.nextStep).toContain("模型");
+    expect(partial.nextStep).toContain("研究画像");
+    expect(partial.nextStep).toContain("显式 reprocess");
+    expect(partial.nextStep).toContain("依赖阶段");
+    expect(partial.nextStep).toContain("模型调用");
+    expect(partial.retained).toContain("仍有效的检查点");
     expect(failed.label).toBe("失败");
     expect(failed.tone).toBe("danger");
     expect(failed.canResume).toBe(true);
     expect(failed.nextStep).toContain("查看");
-    expect(failed.retained).toContain("保留");
+    expect(failed.nextStep).toContain("复用仍有效的检查点");
+    expect(failed.retained).toContain("仍有效的检查点");
     expect(complete.canResume).toBe(false);
     expect(complete.retained).toContain("全部结果");
   });
@@ -28,9 +41,21 @@ describe("task state semantics", () => {
   });
 
   it("treats interrupted runs as resumable and preserves unknown labels", () => {
-    expect(taskStateInfo("interrupted").canResume).toBe(true);
+    const interrupted = taskStateInfo("interrupted");
+    expect(interrupted.canResume).toBe(true);
+    expect(interrupted.nextStep).toContain("仍有效的检查点");
     expect(taskStateInfo("succeeded").label).toBe("完成");
     expect(taskStateInfo("custom_state").label).toBe("custom_state");
+  });
+
+  it("includes error-bearing cancelled steps only while the task itself is not user-cancelled", () => {
+    expect(isActionableFailureStep("partial", { state: "cancelled", error_code: "DOCUMENT_DELETED" })).toBe(true);
+    expect(isActionableFailureStep("failed", { state: "cancelled", error_code: "DOCUMENT_DELETED" })).toBe(true);
+    expect(isActionableFailureStep("cancelled", { state: "cancelled", error_code: "DOCUMENT_DELETED" })).toBe(false);
+    expect(isActionableFailureStep("partial", { state: "cancelled", error_code: null })).toBe(false);
+    expect(isActionableFailureStep("partial", { state: "failed", error_code: null })).toBe(true);
+    expect(isActionableFailureStep("partial", { state: "interrupted", error_code: "SIDECAR_RESTARTED" })).toBe(true);
+    expect(isActionableFailureStep("partial", { state: "succeeded", error_code: null })).toBe(false);
   });
 });
 
@@ -64,6 +89,17 @@ describe("error recovery guidance", () => {
     expect(auth.action).toContain("密钥");
     expect(auth.action).toContain("设置");
     expect(auth.retryable).toBe(false);
+  });
+
+  it("maps task-level partial and deleted-document reasons without a generic retry", () => {
+    const partial = errorGuidance("PARTIAL");
+    expect(partial.title).toBe("部分阶段未完成");
+    expect(partial.action).toContain("仍有效的检查点");
+
+    const deleted = errorGuidance("DOCUMENT_DELETED");
+    expect(deleted.title).toBe("论文已删除");
+    expect(deleted.action).toContain("重新导入");
+    expect(deleted.action).not.toContain("从检查点重试");
   });
 
   it("falls back safely for unknown and missing codes", () => {
