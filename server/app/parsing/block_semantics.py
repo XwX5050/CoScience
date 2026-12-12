@@ -226,6 +226,11 @@ def assign_sections(pages: Iterable[tuple[int, list[Any]]], doc_title_page: int 
                     current = reset
                 else:
                     detected = _detect_section(text)
+                    # references/acknowledgements require the exact whole-block
+                    # reset above; the legacy prefix helper must not turn
+                    # "References are recommended..." into an excluded section.
+                    if detected in {"references", "acknowledgements"}:
+                        detected = None
                     if detected is not None:
                         current = detected
             _set_section(record, current)

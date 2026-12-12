@@ -739,3 +739,53 @@ def test_whole_document_standard_from_basic_escalation_handles_only_targets(runt
     assert result["routing"]["page_routes"] == ["standard", "native"]
     assert any(call == ("standard", "auto", "1-2") for call in calls)
     assert result["quality"] == "good"
+
+
+@pytest.mark.parametrize(
+    ("engine_error", "expected"),
+    [
+        (PermissionError("encrypted"), PermissionError),
+        (InvalidRequestError("page_range_invalid", "bad generated range"), RuntimeError),
+    ],
+)
+def test_standard_gate_fallback_propagates_spec_errors(runtime, monkeypatch, engine_error, expected) -> None:
+    pdf, _ = runtime
+
+    def script(tier: str, parse_mode: str, page_range: str) -> dict | Exception:
+        if tier == "flash":
+            return _equation_middle([""])
+        if (tier, parse_mode) == ("basic", "txt"):
+            return _equation_middle([""])
+        if (tier, parse_mode) == ("standard", "auto"):
+            return engine_error
+        raise AssertionError((tier, parse_mode, page_range))
+
+    _install_script(monkeypatch, script)
+
+    with pytest.raises(expected):
+        parse_pdf_file(str(pdf))
+
+
+@pytest.mark.parametrize(
+    ("engine_error", "expected"),
+    [
+        (PermissionError("encrypted"), PermissionError),
+        (InvalidRequestError("page_range_invalid", "bad generated range"), RuntimeError),
+    ],
+)
+def test_missing_page_fallback_propagates_spec_errors(runtime, monkeypatch, engine_error, expected) -> None:
+    pdf, _ = runtime
+
+    def script(tier: str, parse_mode: str, page_range: str) -> dict | Exception:
+        if tier == "flash":
+            data = _equation_middle(["x = 1"])
+            data["pages"] = data["pages"][:1]
+            return data
+        if (tier, parse_mode) == ("standard", "auto"):
+            return engine_error
+        raise AssertionError((tier, parse_mode, page_range))
+
+    _install_script(monkeypatch, script)
+
+    with pytest.raises(expected):
+        parse_pdf_file(str(pdf))

@@ -176,3 +176,55 @@ def test_clean_bbox_repairs_non_finite_and_out_of_range_values() -> None:
     bbox, valid = clean_bbox([0.5, 0.5, 0.5, 0.5])
     assert valid is False
     assert bbox == [0.0, 0.0, 1.0, 1.0]
+
+
+def test_reference_prefix_sentence_does_not_exclude_following_body() -> None:
+    paragraph_records = [
+        record("paragraph_title", "References are recommended for further reading"),
+        record("text", "The following body text must remain searchable."),
+    ]
+    text_records = [
+        record("text", "References are recommended for further reading"),
+        record("text", "The following body text must remain searchable."),
+    ]
+
+    assign_sections([(0, paragraph_records), (1, text_records)])
+
+    assert paragraph_records[0].section is None
+    assert paragraph_records[1].section is None
+    assert text_records[0].section is None
+    assert text_records[1].section is None
+    assert indexed_for("body", text_records[1].text, text_records[1].section) is True
+
+
+def test_acknowledgement_prefix_sentence_does_not_exclude_following_body() -> None:
+    records = [
+        record("paragraph_title", "Acknowledgements are due to the reviewers"),
+        record("text", "This body text must remain searchable."),
+    ]
+
+    assign_sections([(0, records)])
+
+    assert records[0].section is None
+    assert records[1].section is None
+    assert indexed_for("body", records[1].text, records[1].section) is True
+
+
+def test_exact_references_and_ordinary_section_prefixes_still_work() -> None:
+    exact = [
+        record("paragraph_title", "References"),
+        record("text", "[1] Smith 2018"),
+    ]
+    ordinary = [
+        record("paragraph_title", "Introduction"),
+        record("text", "Ordinary introduction body."),
+    ]
+
+    assign_sections([(0, exact), (1, ordinary)])
+
+    assert exact[0].section == "references"
+    assert exact[1].section == "references"
+    assert indexed_for("body", exact[1].text, exact[1].section) is False
+    assert ordinary[0].section == "introduction"
+    assert ordinary[1].section == "introduction"
+    assert indexed_for("body", ordinary[1].text, ordinary[1].section) is True

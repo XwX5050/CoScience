@@ -988,6 +988,8 @@ def _parse_tiered(
             result: _GroupResult | None = None
             try:
                 result = executor.run_group("standard", "auto", targets, all_pages)
+            except (PermissionError, _ImplementationError):
+                raise
             except Exception:
                 # Keep the best lower-tier result; the final re-evaluation below
                 # turns still-failing gates into *_unverified + partial.
@@ -1060,6 +1062,8 @@ def _parse_tiered(
             result: _GroupResult | None = None
             try:
                 result = executor.run_group("standard", "auto", missing, all_pages)
+            except (PermissionError, _ImplementationError):
+                raise
             except Exception:
                 result = None
             if result is not None:
