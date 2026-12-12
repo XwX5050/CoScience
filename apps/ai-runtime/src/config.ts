@@ -166,7 +166,9 @@ export class ConfigStore {
 
     const protocol = request.protocol;
     const api = apiForProtocol(protocol);
-    const headers = sanitizeHeaders(request.headers ?? {});
+    // One frozen snapshot per revision: every provider request of this config
+    // forwards the same sanitized custom headers and can never mutate them.
+    const headers = Object.freeze(sanitizeHeaders(request.headers ?? {}));
     const capabilities: ProviderCapabilities = {
       tools: modelDefinition.supports_tools,
       strictJsonSchema:

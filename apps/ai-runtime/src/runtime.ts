@@ -145,6 +145,9 @@ async function callOnce(options: CallOnceOptions): Promise<AssistantMessage> {
     maxTokens: Math.max(1, Math.min(options.maxTokens, config.model.maxTokens)),
     temperature: typeof req.temperature === "number" ? req.temperature : 0,
     reasoning: toPiThinking(options.reasoning),
+    // pi-ai merges model, auth and per-request headers only; provider-level
+    // headers never reach the wire, so the sanitized custom headers ride here.
+    headers: config.headers,
     signal: state.signal,
     fetch: state.fetch,
     maxRetries: timeouts.maxRetries,
