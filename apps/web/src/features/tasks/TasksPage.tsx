@@ -4,16 +4,30 @@ import { api } from "../../api/client";
 import type { TaskDetail } from "../../api/types";
 import { Icon } from "../../components/Icon";
 import { useWorkspace } from "../workspace/WorkspaceLayout";
+import { TaskOutcomePanel } from "./TaskOutcomePanel";
+import { errorGuidance, taskStateInfo, type TaskTone } from "./taskStatus";
 
-const STATE_LABELS: Record<string, string> = {
-  pending: "排队中",
-  running: "运行中",
-  complete: "完成",
-  partial: "部分完成",
-  failed: "失败",
-  cancelled: "已取消",
-  interrupted: "已中断",
-};
+interface TaskRow {
+  id: string;
+  kind: string;
+  state: string;
+  units_completed: number;
+  units_total: number;
+  error_code: string | null;
+  created_at: string | null;
+}
+
+function toneBadge(tone: TaskTone): string {
+  if (tone === "ok") return "badge badge-ok";
+  if (tone === "warn") return "badge badge-warn";
+  if (tone === "danger") return "badge badge-danger";
+  return "badge";
+}
+
+function stepStateBadge(state: string): string {
+  const tone = taskStateInfo(state).tone;
+  return toneBadge(tone);
+}
 
 export function TasksPage() {
   const { project } = useWorkspace();
@@ -21,10 +35,7 @@ export function TasksPage() {
   const queryClient = useQueryClient();
   const tasks = useQuery({
     queryKey: ["tasks", project.id],
-    queryFn: () =>
-      api.get<{ items: Array<{ id: string; kind: string; state: string; units_completed: number; units_total: number; error_code: string | null; created_at: string | null }> }>(
-        `/api/v1/tasks?project_id=${project.id}`,
-      ),
+    queryFn: () => api.get<{ items: TaskRow[] }>(`/api/v1/tasks?project_id=${project.id}`),
     refetchInterval: 1500,
   });
   const detail = useQuery({
@@ -39,7 +50,10 @@ export function TasksPage() {
   });
   const resume = useMutation({
     mutationFn: (id: string) => api.post(`/api/v1/tasks/${id}/resume`, {}),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["tasks", project.id] }),
+    onSuccess: (_payload, id) => {
+      void queryClient.invalidateQueries({ queryKey: ["tasks", project.id] });
+      void queryClient.invalidateQueries({ queryKey: ["task", id] });
+    },
   });
 
   return (
@@ -66,6 +80,9 @@ export function TasksPage() {
             <tbody>
               {tasks.data.items.map((task) => {
                 const percent = task.units_total ? Math.round((task.units_completed / task.units_total) * 100) : 0;
+                const info = taskStateInfo(task.state);
+                const guidance = errorGuidance(task.error_code);
+                const faulted = ["partial", "failed", "interrupted"].includes(task.state);
                 return (
                   <tr key={task.id}>
                     <td>
@@ -75,20 +92,13 @@ export function TasksPage() {
                     </td>
                     <td>{task.kind}</td>
                     <td>
-                      <span
-                        className={`badge ${
-                          task.state === "complete"
-                            ? "badge-ok"
-                            : task.state === "failed"
-                              ? "badge-danger"
-                              : task.state === "partial"
-                                ? "badge-warn"
-                                : ""
-                        }`}
-                      >
-                        {STATE_LABELS[task.state] ?? task.state}
-                      </span>
-                      {task.error_code ? <div className="tiny mono">{task.error_code}</div> : null}
+                      <span className={toneBadge(info.tone)}>{info.label}</span>
+                      {task.error_code ? (
+                        <details className="tiny" style={{ marginTop: 3 }}>
+                          <summary style={{ cursor: "pointer" }}>{guidance.title}</summary>
+                          <code>{task.error_code}</code>
+                        </details>
+                      ) : null}
                     </td>
                     <td style={{ minWidth: 140 }}>
                       <div className="row" style={{ gap: 8 }}>
@@ -105,10 +115,20 @@ export function TasksPage() {
                         <button type="button" className="btn btn-sm btn-danger" onClick={() => cancel.mutate(task.id)}>
                           取消
                         </button>
-                      ) : ["partial", "failed", "interrupted"].includes(task.state) ? (
-                        <button type="button" className="btn btn-sm" onClick={() => resume.mutate(task.id)}>
-                          从检查点恢复
-                        </button>
+                      ) : faulted ? (
+                        <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                          <button type="button" className="btn btn-sm" onClick={() => setSelected(task.id)}>
+                            查看原因
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            title="复用仍有效的检查点；失效或依赖阶段会重新运行，并可能产生模型调用"
+                            onClick={() => resume.mutate(task.id)}
+                          >
+                            从检查点恢复
+                          </button>
+                        </div>
                       ) : (
                         <span className="tiny muted">—</span>
                       )}
@@ -127,10 +147,17 @@ export function TasksPage() {
         <section className="card stack" aria-label="任务详情">
           <div className="row-between">
             <h3 style={{ fontSize: 15 }}>任务 {detail.data.id.slice(-8)}</h3>
-            <span className="badge">
-              {STATE_LABELS[detail.data.state] ?? detail.data.state} · {detail.data.provider_mode}
+            <span className={toneBadge(taskStateInfo(detail.data.state).tone)}>
+              {taskStateInfo(detail.data.state).label} · {detail.data.provider_mode}
             </span>
           </div>
+
+          <TaskOutcomePanel
+            task={detail.data}
+            resuming={resume.isPending}
+            onResume={() => resume.mutate(detail.data.id)}
+          />
+
           <div className="table-wrap">
             <table className="table">
               <thead>
@@ -139,29 +166,46 @@ export function TasksPage() {
                   <th>论文</th>
                   <th>状态</th>
                   <th>尝试</th>
-                  <th>错误</th>
+                  <th>错误说明</th>
                   <th>耗时</th>
                 </tr>
               </thead>
               <tbody>
-                {detail.data.steps.map((step) => (
-                  <tr key={step.id}>
-                    <td>{step.stage_label}</td>
-                    <td className="mono">{step.paper_no ?? "—"}</td>
-                    <td>{STATE_LABELS[step.state] ?? step.state}</td>
-                    <td className="mono">{step.attempt}</td>
-                    <td className="tiny mono">{step.error_code ?? ""}</td>
-                    <td className="tiny mono">
-                      {step.started_at && step.finished_at
-                        ? `${Math.max(0, Math.round((new Date(step.finished_at).getTime() - new Date(step.started_at).getTime()) / 100) / 10)}s`
-                        : "—"}
-                    </td>
-                  </tr>
-                ))}
+                {detail.data.steps.map((step) => {
+                  const guidance = errorGuidance(step.error_code);
+                  return (
+                    <tr key={step.id}>
+                      <td>{step.stage_label}</td>
+                      <td className="mono">{step.paper_no ?? "—"}</td>
+                      <td>
+                        <span className={stepStateBadge(step.state)}>{taskStateInfo(step.state).label}</span>
+                        {step.state === "succeeded" ? <span className="tiny muted" style={{ marginLeft: 6 }}>已保留</span> : null}
+                      </td>
+                      <td className="mono">{step.attempt}</td>
+                      <td>
+                        {step.error_code ? (
+                          <div className="stack" style={{ gap: 2 }}>
+                            <span className="small">{step.error_message ?? guidance.explanation}</span>
+                            <details className="tiny">
+                              <summary style={{ cursor: "pointer" }}>错误码</summary>
+                              <code>{step.error_code}</code>
+                            </details>
+                          </div>
+                        ) : (
+                          <span className="tiny muted">—</span>
+                        )}
+                      </td>
+                      <td className="tiny mono">
+                        {step.started_at && step.finished_at
+                          ? `${Math.max(0, Math.round((new Date(step.finished_at).getTime() - new Date(step.started_at).getTime()) / 100) / 10)}s`
+                          : "—"}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
-          {detail.data.error_message ? <div className="error-block">{detail.data.error_message}</div> : null}
         </section>
       ) : null}
     </div>
