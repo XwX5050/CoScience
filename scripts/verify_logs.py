@@ -18,6 +18,7 @@ CANARY_PATTERNS = [
     re.compile(r"(?i)authorization:\s*bearer\s+[A-Za-z0-9._\-]{12,}"),
     re.compile(r"(?i)coscience_llm_api_key\s*=\s*[^\s\"']{8,}"),
 ]
+AI_RUNTIME_PHASES = ("ai-runtime-typecheck", "ai-runtime-tests", "ai-runtime-build", "ai-runtime-smoke")
 SKIP_FILES = {".DS_Store"}
 
 
@@ -52,6 +53,7 @@ def scan_text(path: pathlib.Path) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", default="artifacts/manifest.json")
+    parser.add_argument("--require-ai-runtime", action="store_true", help="要求 ai-runtime-* 四个阶段都已记录并通过")
     args = parser.parse_args()
     problems: list[str] = []
     checks = 0
@@ -72,6 +74,34 @@ def main() -> int:
                 expected = record.get("expected_exit_code", 0)
                 if (record["status"] == "passed") != (record["exit_code"] == expected):
                     problems.append(f"状态与退出码不一致: {record['run_id']}")
+
+    observed_phases = {record.get("name") for record in records}
+    missing_phases = [phase for phase in AI_RUNTIME_PHASES if phase not in observed_phases]
+    failed_phases = [
+        record.get("name")
+        for record in records
+        if record.get("name") in AI_RUNTIME_PHASES and record.get("status") != "passed"
+    ]
+    if args.require_ai_runtime and missing_phases:
+        problems.append(f"缺少 AI runtime 验收阶段: {', '.join(missing_phases)}")
+    if failed_phases:
+        problems.append(f"AI runtime 阶段未通过: {', '.join(sorted(set(failed_phases)))}")
+
+    build_path = ROOT / "dist-ai" / "coscience-ai-runtime" / "build.json"
+    if build_path.exists():
+        build = json.loads(build_path.read_text(encoding="utf-8"))
+        if build.get("protocol_version") != 1:
+            problems.append("AI runtime build.json 的 protocol_version 不是 1")
+        build_records = [record for record in records if record.get("name") == "ai-runtime-build"]
+        if build_records:
+            latest_build = build_records[-1]
+            stdout_path = ROOT / latest_build["stdout_path"]
+            if stdout_path.exists():
+                text = stdout_path.read_text(encoding="utf-8", errors="ignore")
+                if build.get("sha256") and build["sha256"] not in text:
+                    problems.append("ai-runtime-build 日志没有记录 build.json 中的二进制 sha256")
+    elif args.require_ai_runtime:
+        problems.append("缺少 dist-ai/coscience-ai-runtime/build.json")
 
     manifest_path = ROOT / args.manifest
     manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else None
@@ -100,6 +130,10 @@ def main() -> int:
 
     # Canary scan: logs, exports, project artifacts, database text columns.
     scan_roots = [LOGS, ROOT / "artifacts"]
+    data_dir = ROOT / ".coscience"
+    for extra in (data_dir / "logs", data_dir / "runtime"):
+        if extra.exists():
+            scan_roots.append(extra)
     for root in scan_roots:
         for path in root.rglob("*"):
             if path.is_file() and path.suffix in {".log", ".jsonl", ".json", ".md", ".csv"} and path.name not in SKIP_FILES:
@@ -123,6 +157,12 @@ def main() -> int:
         "records": len(records),
         "checks": checks,
         "canary_hits": len(problems),
+        "ai_runtime_phases": {
+            "expected": list(AI_RUNTIME_PHASES),
+            "observed": sorted(phase for phase in observed_phases if phase in AI_RUNTIME_PHASES),
+            "missing": missing_phases,
+            "failed": sorted(set(failed_phases)),
+        },
         "status": "passed" if not problems else "failed",
         "problems": problems[:40],
         "real_model_verified": False,

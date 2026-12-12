@@ -15,7 +15,11 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from provenance import (  # noqa: E402
+    AI_RUNTIME_GLOBS,
     SIDECAR_GLOBS,
+    ai_runtime_binary,
+    ai_runtime_dir,
+    ai_runtime_record,
     compute_fingerprint,
     hash_tree,
     sha256_artifact,
@@ -26,6 +30,7 @@ from provenance import (  # noqa: E402
 ARTIFACTS = ROOT / "artifacts"
 LOGS = ARTIFACTS / "logs"
 SIDECAR = ROOT / "dist-sidecar/coscience-sidecar/coscience-sidecar"
+AI_RUNTIME_SCRIPT = ROOT / "scripts" / "build_ai_runtime.py"
 APP = ROOT / "apps/desktop/src-tauri/target/release/bundle/macos/CoScience.app"
 
 
@@ -38,6 +43,10 @@ def run(cmd: list[str], log_path: pathlib.Path, cwd: pathlib.Path | None = None)
         process = subprocess.run(cmd, cwd=str(cwd or ROOT), stdout=log, stderr=subprocess.STDOUT, env=env)
     if process.returncode != 0:
         raise SystemExit(f"构建失败（exit {process.returncode}）：{log_path}")
+
+
+def build_ai_runtime_stage() -> None:
+    run([sys.executable, str(AI_RUNTIME_SCRIPT)], LOGS / "build-ai-runtime.log")
 
 
 def build_sidecar() -> None:
@@ -136,15 +145,24 @@ def _stage_record(fingerprint: dict, sha256: str | None) -> dict:
 
 def write_provenance(
     *,
+    ai_runtime_stage: dict | None,
     sidecar_fingerprint: dict,
     app_fingerprint: dict,
     previous: dict | None,
+    skip_ai_runtime: bool,
     skip_sidecar: bool,
     skip_app: bool,
 ) -> dict:
     app_sidecar = APP / "Contents/Resources/coscience-sidecar/coscience-sidecar"
+    app_runtime = APP / "Contents/Resources/coscience-ai-runtime" / ai_runtime_binary(ROOT).name
     gui = APP / "Contents/MacOS/coscience-desktop"
     sidecar_sha = sha256_artifact(SIDECAR.parent) if SIDECAR.exists() else None
+    if skip_ai_runtime:
+        runtime_stage = previous["ai_runtime"]  # validated before this call
+    else:
+        if ai_runtime_stage is None:
+            raise SystemExit("缺少 AI runtime 构建记录，不能写入 provenance")
+        runtime_stage = ai_runtime_stage
     if skip_sidecar:
         sidecar_stage = previous["sidecar"]  # validated before this call
     else:
@@ -155,6 +173,7 @@ def write_provenance(
         app_stage = {
             "source": app_fingerprint,
             "sidecar_sha256": sha256_artifact(app_sidecar.parent) if app_sidecar.exists() else None,
+            "ai_runtime_sha256": sha256_artifact(app_runtime.parent) if app_runtime.exists() else None,
             "gui_sha256": sha256_file(gui) if gui.exists() else None,
             "built_at": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
         }
@@ -165,9 +184,14 @@ def write_provenance(
         "build_complete": True,
         "model_assets": model_assets,
         "source": app_fingerprint,
+        "ai_runtime": runtime_stage,
         "sidecar": sidecar_stage,
         "app": app_stage,
-        "logs": ["artifacts/logs/build-sidecar.log", "artifacts/logs/build-app.log"],
+        "logs": [
+            "artifacts/logs/build-ai-runtime.log",
+            "artifacts/logs/build-sidecar.log",
+            "artifacts/logs/build-app.log",
+        ],
     }
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     (ARTIFACTS / "build-provenance.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -176,6 +200,7 @@ def write_provenance(
 
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--skip-ai-runtime", action="store_true")
     parser.add_argument("--skip-sidecar", action="store_true")
     parser.add_argument("--skip-app", action="store_true")
     parser.add_argument("--provenance-only", action="store_true")
@@ -183,24 +208,36 @@ def main() -> int:
     if args.provenance_only:
         print("--provenance-only 不能生成构建记录；请运行完整构建或只做 verify_bundle", file=sys.stderr)
         return 2
-    if args.skip_sidecar and args.skip_app:
+    if args.skip_ai_runtime and args.skip_sidecar and args.skip_app:
         print("至少需要重建一个阶段；不允许仅重写指纹", file=sys.stderr)
         return 2
 
     provenance_path = ARTIFACTS / "build-provenance.json"
     previous = json.loads(provenance_path.read_text()) if provenance_path.exists() else None
+    ai_runtime_fingerprint = compute_fingerprint(ROOT, AI_RUNTIME_GLOBS)
     sidecar_fingerprint = compute_fingerprint(ROOT, SIDECAR_GLOBS)
     app_fingerprint = compute_fingerprint(ROOT)
+    app_sidecar = APP / "Contents/Resources/coscience-sidecar/coscience-sidecar"
+    app_runtime = APP / "Contents/Resources/coscience-ai-runtime" / ai_runtime_binary(ROOT).name
 
+    # Validate every skip before running any build so an invalid reuse never
+    # leaves a partially rebuilt workspace.
+    if args.skip_ai_runtime:
+        current_runtime_dir = ai_runtime_dir(ROOT)
+        problem = stage_reuse_problem(
+            previous,
+            "ai_runtime",
+            ai_runtime_fingerprint["fingerprint"],
+            sha256_artifact(current_runtime_dir) if current_runtime_dir.is_dir() else None,
+        )
+        if problem:
+            print(f"不能跳过 AI runtime：{problem}", file=sys.stderr)
+            return 2
     if args.skip_sidecar:
         problem = stage_reuse_problem(previous, "sidecar", sidecar_fingerprint["fingerprint"], sha256_artifact(SIDECAR.parent) if SIDECAR.exists() else None)
         if problem:
             print(f"不能跳过 sidecar：{problem}", file=sys.stderr)
             return 2
-    else:
-        build_sidecar()
-
-    app_sidecar = APP / "Contents/Resources/coscience-sidecar/coscience-sidecar"
     if args.skip_app:
         if previous is None:
             print("不能跳过 .app：缺少上一次构建记录", file=sys.stderr)
@@ -212,13 +249,30 @@ def main() -> int:
         if previous["app"].get("sidecar_sha256") != (sha256_artifact(app_sidecar.parent) if app_sidecar.exists() else None):
             print("不能跳过 .app：内置 sidecar 与记录不一致", file=sys.stderr)
             return 2
-    else:
+        bundled_runtime_sha = sha256_artifact(app_runtime.parent) if app_runtime.exists() else None
+        if not previous["app"].get("ai_runtime_sha256") or previous["app"].get("ai_runtime_sha256") != bundled_runtime_sha:
+            print("不能跳过 .app：内置 AI runtime 与记录不一致（需要重新打包）", file=sys.stderr)
+            return 2
+
+    # Build order is fixed by design §11.4: runtime -> sidecar -> .app.
+    runtime_stage: dict | None = None
+    if not args.skip_ai_runtime:
+        build_ai_runtime_stage()
+        runtime_stage = ai_runtime_record(ROOT)
+        if runtime_stage["source"]["fingerprint"] != ai_runtime_fingerprint["fingerprint"]:
+            print("AI runtime 产物的源码指纹与当前源码不一致", file=sys.stderr)
+            return 2
+    if not args.skip_sidecar:
+        build_sidecar()
+    if not args.skip_app:
         build_app()
 
     record = write_provenance(
+        ai_runtime_stage=runtime_stage,
         sidecar_fingerprint=sidecar_fingerprint,
         app_fingerprint=app_fingerprint,
         previous=previous,
+        skip_ai_runtime=args.skip_ai_runtime,
         skip_sidecar=args.skip_sidecar,
         skip_app=args.skip_app,
     )
@@ -226,10 +280,13 @@ def main() -> int:
         json.dumps(
             {
                 "fingerprint": record["source"]["fingerprint"],
-                "sidecar_fingerprint": record["sidecar"]["source"]["fingerprint"],
+                "ai_runtime_fingerprint": record["ai_runtime"]["source"]["fingerprint"],
+                "ai_runtime": record["ai_runtime"].get("binary_sha256"),
+                "ai_runtime_version": record["ai_runtime"].get("version"),
                 "files": record["source"]["file_count"],
                 "sidecar": record["sidecar"]["sha256"],
                 "app_sidecar": record["app"].get("sidecar_sha256"),
+                "app_ai_runtime": record["app"].get("ai_runtime_sha256"),
                 "app_gui": record["app"].get("gui_sha256"),
             },
             ensure_ascii=False,

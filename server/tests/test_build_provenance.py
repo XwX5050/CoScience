@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import pathlib
@@ -14,6 +15,32 @@ def _module():
     assert spec and spec.loader
     spec.loader.exec_module(module)
     return module
+
+
+def _install_fake_ai_runtime(root: pathlib.Path, module) -> dict:
+    """Creates a minimal dist-ai directory + build.json and returns its record."""
+    (root / "apps/ai-runtime/src").mkdir(parents=True, exist_ok=True)
+    (root / "apps/ai-runtime/src/main.ts").write_text("export {};", encoding="utf-8")
+    (root / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+    (root / "pnpm-workspace.yaml").write_text('packages: ["apps/ai-runtime"]\n', encoding="utf-8")
+    directory = module.ai_runtime_dir(root)
+    directory.mkdir(parents=True, exist_ok=True)
+    binary = directory / "coscience-ai-runtime"
+    binary.write_bytes(b"fake-runtime-binary")
+    fingerprint = module.compute_fingerprint(root, module.AI_RUNTIME_GLOBS)
+    build = {
+        "schema_version": 1,
+        "runtime_version": "0.2.0",
+        "protocol_version": 1,
+        "pi_versions": {"pi_ai": "1.9.1", "pi_agent_core": "1.9.1"},
+        "bun_version": "1.3.14",
+        "target": "bun-darwin-arm64",
+        "sha256": hashlib.sha256(b"fake-runtime-binary").hexdigest(),
+        "source_fingerprint": fingerprint["fingerprint"],
+        "self_check": {"ran": True, "ok": True, "protocol_version": 1},
+    }
+    (directory / "build.json").write_text(json.dumps(build), encoding="utf-8")
+    return module.ai_runtime_record(root)
 
 
 def test_fingerprint_changes_when_sidecar_source_changes(tmp_path: pathlib.Path) -> None:
@@ -44,10 +71,12 @@ def test_stale_provenance_is_rejected(tmp_path: pathlib.Path) -> None:
     (tmp_path / "artifacts").mkdir()
     (tmp_path / "server/app/main.py").write_text("v1", encoding="utf-8")
     (tmp_path / "scripts/sidecar_entry.py").write_text("entry", encoding="utf-8")
+    runtime = _install_fake_ai_runtime(tmp_path, module)
     source = module.compute_fingerprint(tmp_path)
     record = {
         "build_complete": True,
         "source": source,
+        "ai_runtime": runtime,
         "sidecar": {"source": module.compute_fingerprint(tmp_path, module.SIDECAR_GLOBS)},
         "app": {"source": source},
     }
@@ -134,9 +163,11 @@ def test_deleting_a_model_file_invalidates_provenance(tmp_path: pathlib.Path) ->
     (tmp_path / "scripts/sidecar_entry.py").write_text("entry", encoding="utf-8")
     (tmp_path / "server/runtime/models/LICENSE").write_text("MIT", encoding="utf-8")
     (tmp_path / "server/runtime/models/model.onnx").write_text("weights", encoding="utf-8")
+    runtime = _install_fake_ai_runtime(tmp_path, module)
     record = {
         "build_complete": True,
         "source": module.compute_fingerprint(tmp_path),
+        "ai_runtime": runtime,
         "sidecar": {"source": module.compute_fingerprint(tmp_path, module.SIDECAR_GLOBS)},
         "app": {"source": module.compute_fingerprint(tmp_path)},
         "model_assets": module.hash_tree(tmp_path / "server/runtime/models", tmp_path),
@@ -170,6 +201,136 @@ def test_directory_artifact_hash_is_location_independent_and_covers_libraries(tm
     assert first == second
     (tmp_path / "bundled/coscience-sidecar/_internal/libpython.dylib").write_bytes(b"changed")
     assert module.sha256_artifact(tmp_path / "bundled/coscience-sidecar") != first
+
+
+def test_ai_runtime_fingerprint_covers_sources_and_excludes_the_artifact(tmp_path: pathlib.Path) -> None:
+    module = _module()
+    record = _install_fake_ai_runtime(tmp_path, module)
+    paths = {item["path"] for item in record["source"]["files"]}
+    assert "apps/ai-runtime/src/main.ts" in paths
+    assert "pnpm-lock.yaml" in paths
+    assert not any(path.startswith("dist-ai/") for path in paths), "构建产物不能进入源码指纹，否则跳过重建永远失效"
+
+
+def test_ai_runtime_source_change_invalidates_provenance(tmp_path: pathlib.Path) -> None:
+    module = _module()
+    (tmp_path / "artifacts").mkdir()
+    runtime = _install_fake_ai_runtime(tmp_path, module)
+    record = {
+        "build_complete": True,
+        "source": module.compute_fingerprint(tmp_path),
+        "ai_runtime": runtime,
+        "sidecar": {"source": module.compute_fingerprint(tmp_path, module.SIDECAR_GLOBS)},
+        "app": {"source": module.compute_fingerprint(tmp_path)},
+    }
+    path = tmp_path / "artifacts/build-provenance.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    assert module.verify_fingerprint(tmp_path, path) == []
+    (tmp_path / "apps/ai-runtime/src/main.ts").write_text("export const changed = 1;", encoding="utf-8")
+    problems = module.verify_fingerprint(tmp_path, path)
+    assert any("AI runtime 源码指纹" in problem for problem in problems), problems
+
+
+def test_missing_ai_runtime_record_or_artifact_is_rejected(tmp_path: pathlib.Path) -> None:
+    module = _module()
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "server/app").mkdir(parents=True)
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "server/app/main.py").write_text("v1", encoding="utf-8")
+    (tmp_path / "scripts/sidecar_entry.py").write_text("entry", encoding="utf-8")
+    source = module.compute_fingerprint(tmp_path)
+    path = tmp_path / "artifacts/build-provenance.json"
+    path.write_text(
+        json.dumps(
+            {
+                "build_complete": True,
+                "source": source,
+                "sidecar": {"source": module.compute_fingerprint(tmp_path, module.SIDECAR_GLOBS)},
+                "app": {"source": source},
+            }
+        ),
+        encoding="utf-8",
+    )
+    problems = module.verify_fingerprint(tmp_path, path)
+    assert any("缺少 AI runtime" in problem for problem in problems), problems
+
+    runtime = _install_fake_ai_runtime(tmp_path, module)
+    path.write_text(
+        json.dumps(
+            {
+                "build_complete": True,
+                "source": module.compute_fingerprint(tmp_path),
+                "ai_runtime": runtime,
+                "sidecar": {"source": module.compute_fingerprint(tmp_path, module.SIDECAR_GLOBS)},
+                "app": {"source": module.compute_fingerprint(tmp_path)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (module.ai_runtime_dir(tmp_path) / "coscience-ai-runtime").write_bytes(b"tampered")
+    problems = module.verify_fingerprint(tmp_path, path)
+    assert any("AI runtime" in problem for problem in problems), problems
+
+
+def _build_module():
+    import importlib.util
+
+    path = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "build_ai_runtime.py"
+    spec = importlib.util.spec_from_file_location("build_ai_runtime_module", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_build_targets_and_artifact_names_follow_the_design_matrix() -> None:
+    module = _build_module()
+    assert module.target_for_platform("darwin", "arm64") == "bun-darwin-arm64"
+    assert module.target_for_platform("darwin", "x86_64") == "bun-darwin-x64-baseline"
+    assert module.target_for_platform("win32", "AMD64") == "bun-windows-x64-baseline"
+    assert module.artifact_name("bun-windows-x64-baseline") == "coscience-ai-runtime.exe"
+    assert module.artifact_name("bun-darwin-arm64") == "coscience-ai-runtime"
+    try:
+        module.target_for_platform("sunos", "sparc")
+    except module.BuildError as error:
+        assert "不支持" in str(error)
+    else:  # pragma: no cover - must never accept an unknown platform
+        raise AssertionError("unknown platform must be rejected")
+
+
+def test_build_metadata_matches_the_runtime_types() -> None:
+    module = _build_module()
+    metadata = module.read_runtime_metadata()
+    assert metadata["runtime_version"] == "0.2.0"
+    assert metadata["protocol_version"] == 1
+    assert metadata["pi_versions"]["pi_ai"] == "1.9.1"
+    assert metadata["pi_versions"]["pi_agent_core"] == "1.9.1"
+
+
+def test_build_release_builds_the_runtime_before_sidecar_and_app() -> None:
+    root = pathlib.Path(__file__).resolve().parents[2]
+    source = (root / "scripts/build_release.py").read_text(encoding="utf-8")
+    runtime_at = source.index("build_ai_runtime_stage()")
+    sidecar_at = source.index("build_sidecar()", runtime_at)
+    app_at = source.index("build_app()", sidecar_at)
+    assert runtime_at < sidecar_at < app_at
+    assert '"ai_runtime": runtime_stage' in source
+    assert "skip_ai_runtime" in source
+
+
+def test_runtime_resource_and_binary_paths_are_packaged() -> None:
+    root = pathlib.Path(__file__).resolve().parents[2]
+    config = json.loads((root / "apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
+    assert config["bundle"]["resources"]["../../../dist-ai/coscience-ai-runtime"] == "coscience-ai-runtime"
+    desktop = (root / "apps/desktop/src-tauri/src/lib.rs").read_text(encoding="utf-8")
+    assert 'const AI_RUNTIME_DIR: &str = "coscience-ai-runtime";' in desktop
+    assert 'join(AI_RUNTIME_DIR)' in desktop
+    assert "dist-ai" in desktop
+    preflight = (root / "scripts/preflight.py").read_text(encoding="utf-8")
+    assert "ai_runtime_check" in preflight
+    manifest = (root / "scripts/manifest.py").read_text(encoding="utf-8")
+    for milestone in ("ai-runtime-tests", "ai-runtime-build", "ai-runtime-smoke"):
+        assert milestone in manifest
 
 
 def test_onedir_sidecar_layout_is_consistent_across_build_bundle_and_verifier() -> None:

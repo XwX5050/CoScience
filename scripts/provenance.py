@@ -17,6 +17,18 @@ SIDECAR_GLOBS = [
     "server/uv.lock",
     "scripts/sidecar_entry.py",
 ]
+# The Bun-compiled runtime is fingerprinted from its sources; the compiled
+# directory is an artifact whose own hash is recorded separately
+# (`ai_runtime.sha256`), because a source-glob that includes dist-ai would
+# change while it is being built and could never be reused.
+AI_RUNTIME_GLOBS = [
+    "apps/ai-runtime/**/*",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "package.json",
+]
+AI_RUNTIME_DIR = "dist-ai/coscience-ai-runtime"
+AI_RUNTIME_SUFFIXES = (".exe", "")
 INCLUDE_GLOBS = [
     "server/app/**/*.py",
     "server/alembic/**/*",
@@ -24,6 +36,7 @@ INCLUDE_GLOBS = [
     "server/pyproject.toml",
     "server/uv.lock",
     "scripts/sidecar_entry.py",
+    "apps/ai-runtime/**/*",
     "apps/desktop/src-tauri/Cargo.toml",
     "apps/desktop/src-tauri/Cargo.lock",
     "apps/desktop/src-tauri/tauri.conf.json",
@@ -32,6 +45,7 @@ INCLUDE_GLOBS = [
     "apps/web/src/**/*.{ts,tsx,css}",
     "package.json",
     "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
 ]
 EXCLUDE_PARTS = {"__pycache__", ".pyc", "node_modules", "target", "dist", ".coscience"}
 
@@ -105,6 +119,100 @@ def stage_reuse_problem(previous: dict | None, stage: str, current_fingerprint: 
     return None
 
 
+def ai_runtime_dir(root: pathlib.Path = ROOT) -> pathlib.Path:
+    return root / AI_RUNTIME_DIR
+
+
+def ai_runtime_binary(root: pathlib.Path = ROOT) -> pathlib.Path:
+    directory = ai_runtime_dir(root)
+    for suffix in AI_RUNTIME_SUFFIXES:
+        candidate = directory / f"coscience-ai-runtime{suffix}"
+        if candidate.is_file():
+            return candidate
+    return directory / "coscience-ai-runtime"
+
+
+def read_ai_runtime_build(root: pathlib.Path = ROOT) -> dict | None:
+    path = ai_runtime_dir(root) / "build.json"
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def ai_runtime_record(root: pathlib.Path = ROOT) -> dict:
+    """Snapshot the built Bun runtime: sources, directory hash and identity.
+
+    Raises when the artifact or its build manifest is missing or inconsistent;
+    callers must not record a provenance entry for an unverifiable runtime.
+    """
+    directory = ai_runtime_dir(root)
+    binary = ai_runtime_binary(root)
+    build = read_ai_runtime_build(root)
+    if not directory.is_dir() or not binary.is_file():
+        raise FileNotFoundError(f"AI runtime 产物缺失: {AI_RUNTIME_DIR}")
+    if build is None:
+        raise FileNotFoundError(f"AI runtime 缺少 build.json: {AI_RUNTIME_DIR}/build.json")
+    binary_sha = sha256_file(binary)
+    if build.get("sha256") != binary_sha:
+        raise ValueError("AI runtime build.json 的 sha256 与二进制不一致")
+    source = compute_fingerprint(root, AI_RUNTIME_GLOBS)
+    if build.get("source_fingerprint") not in (None, source["fingerprint"]):
+        raise ValueError("AI runtime build.json 的源码指纹与当前源码不一致")
+    return {
+        "source": source,
+        "sha256": sha256_artifact(directory),
+        "binary_sha256": binary_sha,
+        "version": build.get("runtime_version"),
+        "protocol_version": build.get("protocol_version"),
+        "target": build.get("target"),
+        "bun_version": build.get("bun_version"),
+        "pi_versions": build.get("pi_versions", {}),
+        "built_at": build.get("built_at"),
+        "self_check": build.get("self_check"),
+        "build": build,
+    }
+
+
+def verify_ai_runtime(root: pathlib.Path = ROOT) -> list[str]:
+    """Checks the runtime artifact against its own build.json and the sources."""
+    problems: list[str] = []
+    directory = ai_runtime_dir(root)
+    binary = ai_runtime_binary(root)
+    if not directory.is_dir():
+        return [f"AI runtime 产物缺失: {AI_RUNTIME_DIR}"]
+    if not binary.is_file():
+        return [f"AI runtime 二进制缺失: {binary.relative_to(root)}"]
+    build = read_ai_runtime_build(root)
+    if build is None:
+        return [f"AI runtime 缺少 build.json: {AI_RUNTIME_DIR}/build.json"]
+    if sha256_file(binary) != build.get("sha256"):
+        problems.append("AI runtime build.json 的 sha256 与二进制不一致")
+    if build.get("protocol_version") != 1:
+        problems.append(f"AI runtime protocol_version 必须为 1，实际为 {build.get('protocol_version')!r}")
+    current = compute_fingerprint(root, AI_RUNTIME_GLOBS)
+    if build.get("source_fingerprint") not in (None, current["fingerprint"]):
+        problems.append("AI runtime 源码指纹与 build.json 不一致（源码变化但 runtime 未重建）")
+    return problems
+
+
+def _verify_ai_runtime(root: pathlib.Path, record: dict) -> list[str]:
+    fundamentals = verify_ai_runtime(root)
+    runtime = record.get("ai_runtime")
+    if not runtime:
+        return ["构建记录缺少 AI runtime 指纹（runtime 未构建或记录被手改）", *fundamentals]
+    problems = list(fundamentals)
+    if not problems:
+        current = compute_fingerprint(root, AI_RUNTIME_GLOBS)
+        if runtime.get("source", {}).get("fingerprint") != current["fingerprint"]:
+            problems.append("AI runtime 源码指纹与构建记录不一致（源码变化但 runtime 未重建）")
+        if sha256_artifact(ai_runtime_dir(root)) != runtime.get("sha256"):
+            problems.append("AI runtime 产物指纹与构建记录不一致（二进制或 build.json 被替换）")
+        build = read_ai_runtime_build(root) or {}
+        if runtime.get("version") != build.get("runtime_version"):
+            problems.append("AI runtime 版本与构建记录不一致")
+    return problems
+
+
 def verify_fingerprint(root: pathlib.Path = ROOT, provenance_path: pathlib.Path | None = None) -> list[str]:
     path = provenance_path or (root / "artifacts" / "build-provenance.json")
     if not path.exists():
@@ -119,6 +227,7 @@ def verify_fingerprint(root: pathlib.Path = ROOT, provenance_path: pathlib.Path 
     app_record = record.get("app", {})
     if sidecar_record.get("source", {}).get("fingerprint") != current_sidecar["fingerprint"]:
         problems.append("sidecar 源码指纹与构建记录不一致（源码变化但 sidecar 未重建）")
+    problems.extend(_verify_ai_runtime(root, record))
     model_record = record.get("model_assets")
     model_dir = root / "server/runtime/models"
     if model_record:
