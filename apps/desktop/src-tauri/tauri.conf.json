@@ -34,7 +34,8 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../../../dist-sidecar/coscience-sidecar": "coscience-sidecar"
+      "../../../dist-sidecar/coscience-sidecar": "coscience-sidecar",
+      "../../../dist-ai/coscience-ai-runtime": "coscience-ai-runtime"
     },
     "macOS": {
       "minimumSystemVersion": "11.0",

@@ -18,6 +18,7 @@ CANARY_PATTERNS = [
     re.compile(r"(?i)authorization:\s*bearer\s+[A-Za-z0-9._\-]{12,}"),
     re.compile(r"(?i)coscience_llm_api_key\s*=\s*[^\s\"']{8,}"),
 ]
+AI_RUNTIME_PHASES = ("ai-runtime-typecheck", "ai-runtime-tests", "ai-runtime-build", "ai-runtime-smoke")
 SKIP_FILES = {".DS_Store"}
 
 
@@ -52,6 +53,7 @@ def scan_text(path: pathlib.Path) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", default="artifacts/manifest.json")
+    parser.add_argument("--require-ai-runtime", action="store_true", help="要求 ai-runtime-* 四个阶段都已记录并通过")
     args = parser.parse_args()
     problems: list[str] = []
     checks = 0
@@ -72,6 +74,37 @@ def main() -> int:
                 expected = record.get("expected_exit_code", 0)
                 if (record["status"] == "passed") != (record["exit_code"] == expected):
                     problems.append(f"状态与退出码不一致: {record['run_id']}")
+
+    # Only the latest run of each phase counts: an earlier failed attempt that a
+    # later run superseded must not keep failing the acceptance log forever.
+    latest_ai: dict[str, dict] = {}
+    for record in records:
+        name = record.get("name")
+        if name in AI_RUNTIME_PHASES:
+            latest_ai[name] = record
+    observed_phases = set(latest_ai)
+    missing_phases = [phase for phase in AI_RUNTIME_PHASES if phase not in latest_ai]
+    failed_phases = [name for name, record in latest_ai.items() if record.get("status") != "passed"]
+    if args.require_ai_runtime and missing_phases:
+        problems.append(f"缺少 AI runtime 验收阶段: {', '.join(missing_phases)}")
+    if failed_phases:
+        problems.append(f"AI runtime 阶段未通过: {', '.join(sorted(set(failed_phases)))}")
+
+    build_path = ROOT / "dist-ai" / "coscience-ai-runtime" / "build.json"
+    if build_path.exists():
+        build = json.loads(build_path.read_text(encoding="utf-8"))
+        if build.get("protocol_version") != 1:
+            problems.append("AI runtime build.json 的 protocol_version 不是 1")
+        latest_build = latest_ai.get("ai-runtime-build")
+        if latest_build:
+            stdout_path = ROOT / latest_build["stdout_path"]
+            if stdout_path.exists():
+                text = stdout_path.read_text(encoding="utf-8", errors="ignore")
+                recorded = [build.get("sha256"), build.get("unsigned_sha256")]
+                if not any(sha and sha in text for sha in recorded):
+                    problems.append("ai-runtime-build 日志没有记录 build.json 中的二进制 sha256")
+    elif args.require_ai_runtime:
+        problems.append("缺少 dist-ai/coscience-ai-runtime/build.json")
 
     manifest_path = ROOT / args.manifest
     manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else None
@@ -100,6 +133,10 @@ def main() -> int:
 
     # Canary scan: logs, exports, project artifacts, database text columns.
     scan_roots = [LOGS, ROOT / "artifacts"]
+    data_dir = ROOT / ".coscience"
+    for extra in (data_dir / "logs", data_dir / "runtime"):
+        if extra.exists():
+            scan_roots.append(extra)
     for root in scan_roots:
         for path in root.rglob("*"):
             if path.is_file() and path.suffix in {".log", ".jsonl", ".json", ".md", ".csv"} and path.name not in SKIP_FILES:
@@ -117,12 +154,26 @@ def main() -> int:
         except sqlite3.Error:
             continue
 
+    canary_path = ROOT / "artifacts" / "security-canary.json"
+    canary = json.loads(canary_path.read_text(encoding="utf-8")) if canary_path.exists() else None
     total_logs = len(list(LOGS.glob("run-*.jsonl")))
     result = {
         "logs": total_logs,
         "records": len(records),
         "checks": checks,
         "canary_hits": len(problems),
+        "ai_runtime_phases": {
+            "expected": list(AI_RUNTIME_PHASES),
+            "observed": sorted(phase for phase in observed_phases if phase in AI_RUNTIME_PHASES),
+            "missing": missing_phases,
+            "failed": sorted(set(failed_phases)),
+        },
+        "security_canary": {
+            "status": (canary or {}).get("status", "missing"),
+            "scope": (canary or {}).get("scope", "unverified"),
+            "full_path_verified": False,
+            "unverified_legs": [entry.get("leg") for entry in (canary or {}).get("unverified_legs", [])],
+        },
         "status": "passed" if not problems else "failed",
         "problems": problems[:40],
         "real_model_verified": False,

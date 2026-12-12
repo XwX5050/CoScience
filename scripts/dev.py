@@ -19,6 +19,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 PYTHON = ROOT / "server" / ".venv" / "bin" / "python"
 
 
+DEV_MODES = ("mock", "replay")
+SECRET_ENV = ("COSCIENCE_LLM_API_KEY", "COSCIENCE_LLM_HEADERS")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=int(os.environ.get("COSCIENCE_PORT", "8765")))
@@ -26,8 +30,19 @@ def main() -> int:
     parser.add_argument("--data-dir", default=os.environ.get("COSCIENCE_DATA_DIR", ".coscience"))
     args = parser.parse_args()
 
+    if args.mode == "live":
+        print(
+            "dev.py 不启动 live 模式：真实模型由桌面 Tauri 壳负责（钥匙串、AI runtime 与配置注入）。\n"
+            "请运行桌面应用，或使用 --mode mock/replay 开发。",
+            file=sys.stderr,
+        )
+        return 2
+
     python = str(PYTHON) if PYTHON.exists() else sys.executable
     env = os.environ.copy()
+    # mock/replay 走 FakeAiRuntimeClient；开发脚本永不读取、传递或打印 provider key。
+    for name in SECRET_ENV:
+        env.pop(name, None)
     env.update({"COSCIENCE_PORT": str(args.port), "COSCIENCE_MODE": args.mode, "COSCIENCE_DATA_DIR": args.data_dir})
     handshake = str((ROOT / args.data_dir / "runtime" / "handshake.json").resolve())
     env["COSCIENCE_HANDSHAKE"] = handshake
@@ -53,7 +68,8 @@ def main() -> int:
         return 1
 
     vite = subprocess.Popen(["corepack", "pnpm", "--dir", "apps/web", "dev"], cwd=ROOT, env=env)
-    print(f"\n  CoScience dev ready → http://localhost:5173  (sidecar 127.0.0.1:{args.port}, mode={args.mode})\n")
+    print(f"\n  CoScience dev ready → http://localhost:5173  (sidecar 127.0.0.1:{args.port}, mode={args.mode})")
+    print("  AI runtime: 不启动（mock/replay 使用 Fake）；live 请使用桌面应用。\n")
 
     def shutdown(*_: object) -> None:
         for process in (vite, sidecar):

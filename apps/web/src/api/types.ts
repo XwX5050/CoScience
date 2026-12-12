@@ -364,3 +364,33 @@ export interface SearchResult {
   quote: string;
   section?: string | null;
 }
+
+/**
+ * Readiness of the Bun AI runtime sidecar (additive to the desktop status).
+ * Mirrors `AiRuntimeStatusView` in `apps/desktop/src-tauri/src/lib.rs`.
+ */
+export interface AiRuntimeStatus {
+  ready: boolean;
+  process_alive: boolean;
+  starting: boolean;
+  error: string | null;
+  warning: string | null;
+  port: number | null;
+  revision: string | null;
+  key_configured: boolean;
+  protocol_version: number | null;
+  version: string | null;
+  status: "ready" | "degraded" | "starting" | "stopped";
+}
+
+/** Desktop sidecar status returned by `get_sidecar_status`. */
+export interface SidecarStatus {
+  ready: boolean;
+  process_alive: boolean;
+  starting: boolean;
+  error: string | null;
+  warning: string | null;
+  port: number | null;
+  hot_applied?: boolean;
+  ai_runtime: AiRuntimeStatus;
+}

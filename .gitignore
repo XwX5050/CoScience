@@ -12,6 +12,7 @@ apps/web/test-results/
 apps/web/playwright-report/
 apps/desktop/src-tauri/target/
 dist-sidecar/
+dist-ai/
 .coscience-e2e/
 .coscience-debug/
 .coscience-dev/

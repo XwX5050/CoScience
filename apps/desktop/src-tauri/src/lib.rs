@@ -1,28 +1,33 @@
-//! Tauri 2 desktop shell: owns the sidecar lifecycle and the handshake token.
+//! Tauri 2 desktop shell: owns both sidecar lifecycles and their tokens.
 //!
-//! The token is generated per launch, passed to the sidecar as an environment
-//! variable, and returned to the WebView through `get_bootstrap_config`. It is
-//! never written to SQLite, logs or the frontend bundle. In production the
-//! Python sidecar should be bundled as a PyInstaller binary named
-//! `coscience-sidecar` in the Tauri resource directory; in development we fall
-//! back to `server/.venv/bin/python scripts/serve.py`.
+//! Startup (design §3.2/§11.2): pick loopback ports, generate per-launch tokens,
+//! spawn the Bun AI runtime first, wait for `/health` with `protocol_version=1`,
+//! read the active provider from settings plus the keychain, inject the provider
+//! key/headers into the runtime through the loopback admin endpoint, and only
+//! then spawn Python with the AI base URL/request token/config revision and
+//! non-secret model metadata. The API key never enters Python's environment,
+//! command line, logs or SQLite.
 //!
-//! Readiness is decided by `GET /ready` (database, migrations, writable data
-//! dir), not merely by an open TCP port. Port conflicts are detected before
-//! spawning and the shell walks to the next candidate port. Startup failures are
-//! surfaced to the WebView via `get_sidecar_status` so the UI can show a
-//! recoverable banner instead of a blank window.
+//! Shutdown stops Python first (finish tasks, release SQLite), then the runtime
+//! (abort in-flight provider calls) and finally kills the process groups. On
+//! Windows each child is placed in a kill-on-close Job Object.
+//!
+//! The WebView only ever talks to Python; `get_sidecar_status` additionally
+//! reports the runtime's own readiness so the UI can explain a degraded AI
+//! kernel.
 
 mod settings;
 
 use settings::{
-    activate_default_profile, activate_profile, delete_profile, keychain_account, read_provider_settings, resolve_headers, upsert_profile,
-    write_provider_settings, AppSettings, ProviderModel, ProviderProfile, RuntimeProviderConfig,
+    activate_default_profile, activate_profile, delete_profile, keychain_account,
+    read_provider_settings, resolve_headers, upsert_profile, write_provider_settings, AppSettings,
+    ProviderModel, ProviderProfile, RuntimeProviderConfig,
 };
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -30,11 +35,38 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
+const AI_RUNTIME_START_TIMEOUT: Duration = Duration::from_secs(15);
+const SIDECAR_START_TIMEOUT: Duration = Duration::from_secs(45);
+const PYTHON_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const AI_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+const KEYCHAIN_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const AI_PROTOCOL_VERSION: u64 = 1;
+const AI_RUNTIME_DIR: &str = "coscience-ai-runtime";
+const AI_REQUEST_TIMEOUT_MS: u64 = 90_000;
+const AI_IDLE_TIMEOUT_MS: u64 = 30_000;
+const AI_MAX_RETRIES: u64 = 1;
+const AI_MAX_RETRY_DELAY_MS: u64 = 2_000;
+
 #[derive(Clone, Serialize)]
 pub struct BootstrapConfig {
     pub base_url: String,
     pub token: String,
     pub port: u16,
+}
+
+#[derive(Clone, Serialize, Default)]
+pub struct AiRuntimeStatusView {
+    pub ready: bool,
+    pub process_alive: bool,
+    pub starting: bool,
+    pub error: Option<String>,
+    pub warning: Option<String>,
+    pub port: Option<u16>,
+    pub revision: Option<String>,
+    pub key_configured: bool,
+    pub protocol_version: Option<u64>,
+    pub version: Option<String>,
+    pub status: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -46,9 +78,10 @@ pub struct SidecarStatus {
     pub warning: Option<String>,
     pub port: Option<u16>,
     pub hot_applied: bool,
+    pub ai_runtime: AiRuntimeStatusView,
 }
 
- #[derive(Clone, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct AppSettingsView {
     pub mode: String,
     pub base_url: String,
@@ -97,9 +130,126 @@ pub struct DeleteProviderPayload {
     pub provider_id: String,
 }
 
+/// A child process that is terminated as a whole group/tree.
+struct ManagedChild {
+    child: Child,
+    #[cfg(windows)]
+    job: Option<windows_job::JobHandle>,
+}
+
+impl ManagedChild {
+    fn spawn(command: &mut Command) -> std::io::Result<Self> {
+        let child = command.spawn()?;
+        Self::from_child(child)
+    }
+
+    /// On Windows a child that cannot be placed in a kill-on-close Job Object
+    /// is terminated immediately and the spawn fails: a silently unprotected
+    /// process tree would violate §11.1/§11.5.
+    #[cfg(windows)]
+    fn from_child(mut child: Child) -> std::io::Result<Self> {
+        match windows_job::JobHandle::assign(&child) {
+            Ok(job) => Ok(Self { child, job: Some(job) }),
+            Err(failure) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(std::io::Error::other(failure.message()))
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn from_child(child: Child) -> std::io::Result<Self> {
+        Ok(Self { child })
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+}
+
+/// Structured, user-visible Job Object failure. Defined outside the Windows
+/// module so the message contract is testable on every platform.
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+struct JobFailure {
+    operation: &'static str,
+    error: std::io::Error,
+}
+
+#[cfg(any(windows, test))]
+impl JobFailure {
+    fn new(operation: &'static str, error: std::io::Error) -> Self {
+        Self { operation, error }
+    }
+
+    fn message(&self) -> String {
+        match self.error.raw_os_error() {
+            Some(code) => format!(
+                "Windows Job Object {} 失败（OS error {code}）：{}",
+                self.operation, self.error
+            ),
+            None => format!("Windows Job Object {} 失败：{}", self.operation, self.error),
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows_job {
+    //! Kill-on-close Job Object so children never outlive the desktop shell.
+    use std::os::windows::io::AsRawHandle;
+
+    use super::JobFailure;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    pub struct JobHandle(HANDLE);
+
+    impl JobHandle {
+        pub fn assign(child: &std::process::Child) -> Result<Self, JobFailure> {
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    return Err(JobFailure::new("CreateJobObjectW", std::io::Error::last_os_error()));
+                }
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let configured = SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const core::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if configured == 0 {
+                    let error = std::io::Error::last_os_error();
+                    CloseHandle(job);
+                    return Err(JobFailure::new("SetInformationJobObject", error));
+                }
+                let handle = child.as_raw_handle() as HANDLE;
+                if AssignProcessToJobObject(job, handle) == 0 {
+                    let error = std::io::Error::last_os_error();
+                    CloseHandle(job);
+                    return Err(JobFailure::new("AssignProcessToJobObject", error));
+                }
+                Ok(Self(job))
+            }
+        }
+
+        pub fn close(self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct SidecarState {
-    child: Mutex<Option<Child>>,
+    child: Mutex<Option<ManagedChild>>,
     config: Mutex<Option<BootstrapConfig>>,
     error: Mutex<Option<String>>,
     warning: Mutex<Option<String>>,
@@ -107,53 +257,148 @@ pub struct SidecarState {
     shutting_down: Mutex<bool>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AiHealth {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub protocol_version: Option<u64>,
+    #[serde(default)]
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub key_configured: bool,
+}
+
+#[derive(Default)]
+pub struct AiRuntimeState {
+    child: Mutex<Option<ManagedChild>>,
+    port: Mutex<Option<u16>>,
+    token: Mutex<Option<String>>,
+    admin_token: Mutex<Option<String>>,
+    revision: Mutex<Option<String>>,
+    health: Mutex<Option<AiHealth>>,
+    error: Mutex<Option<String>>,
+    warning: Mutex<Option<String>>,
+    starting: Mutex<bool>,
+    shutting_down: Mutex<bool>,
+}
+
+#[derive(Default)]
+pub struct AppState {
+    sidecar: SidecarState,
+    ai: AiRuntimeState,
+}
+
 fn is_starting(state: &SidecarState) -> bool {
-    state.starting.lock().map(|starting| *starting).unwrap_or(false)
+    state
+        .starting
+        .lock()
+        .map(|starting| *starting)
+        .unwrap_or(false)
 }
 
 fn is_shutting_down(state: &SidecarState) -> bool {
-    state.shutting_down.lock().map(|shutting_down| *shutting_down).unwrap_or(false)
+    state
+        .shutting_down
+        .lock()
+        .map(|shutting_down| *shutting_down)
+        .unwrap_or(false)
 }
 
-fn begin_launch(state: &SidecarState) -> Result<(), String> {
-    if is_shutting_down(state) {
+fn ai_is_starting(state: &AiRuntimeState) -> bool {
+    state
+        .starting
+        .lock()
+        .map(|starting| *starting)
+        .unwrap_or(false)
+}
+
+fn ai_is_shutting_down(state: &AiRuntimeState) -> bool {
+    state
+        .shutting_down
+        .lock()
+        .map(|shutting_down| *shutting_down)
+        .unwrap_or(false)
+}
+
+fn begin_launch(state: &AppState) -> Result<(), String> {
+    if is_shutting_down(&state.sidecar) || ai_is_shutting_down(&state.ai) {
         return Err("应用正在退出，无法启动本地服务".to_string());
     }
-    let mut starting = state.starting.lock().map_err(|_| "starting lock poisoned")?;
-    if *starting {
-        return Err("本地服务正在启动".to_string());
+    if ai_is_starting(&state.ai) {
+        return Err("AI 内核正在启动".to_string());
     }
-    *starting = true;
-    if let Ok(mut error) = state.error.lock() {
-        *error = None;
+    {
+        let mut starting = state
+            .sidecar
+            .starting
+            .lock()
+            .map_err(|_| "starting lock poisoned")?;
+        if *starting {
+            return Err("本地服务正在启动".to_string());
+        }
+        *starting = true;
+    }
+    if let Ok(mut starting) = state.ai.starting.lock() {
+        *starting = true;
+    }
+    for slot in [&state.sidecar.error, &state.ai.error] {
+        if let Ok(mut error) = slot.lock() {
+            *error = None;
+        }
     }
     Ok(())
 }
 
-fn finish_launch(state: &SidecarState) {
-    if let Ok(mut starting) = state.starting.lock() {
+fn finish_launch(state: &AppState) {
+    if let Ok(mut starting) = state.sidecar.starting.lock() {
+        *starting = false;
+    }
+    if let Ok(mut starting) = state.ai.starting.lock() {
         *starting = false;
     }
 }
 
-fn begin_shutdown(state: &SidecarState) {
-    if let Ok(mut shutting_down) = state.shutting_down.lock() {
+fn begin_shutdown(state: &AppState) {
+    if let Ok(mut shutting_down) = state.sidecar.shutting_down.lock() {
         *shutting_down = true;
     }
-    stop_child(state);
+    if let Ok(mut shutting_down) = state.ai.shutting_down.lock() {
+        *shutting_down = true;
+    }
+    stop_children(state);
 }
 
 fn path_from_env(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from)
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
     if let Some(path) = path_from_env("COSCIENCE_SETTINGS_PATH") {
         return Ok(path);
     }
-    let dir = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     Ok(dir.join("settings.json"))
+}
+
+fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = match path_from_env("COSCIENCE_DATA_DIR") {
+        Some(path) => path,
+        None => app
+            .path()
+            .app_data_dir()
+            .map_err(|error| error.to_string())?,
+    };
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    Ok(dir)
 }
 
 fn read_settings_file(path: &std::path::Path) -> AppSettings {
@@ -181,8 +426,6 @@ struct ProviderKeyRead {
     timed_out: bool,
 }
 
-const KEYCHAIN_READ_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// Bounded keychain read: a blocked keychain call must not stop the sidecar
 /// from starting. The worker thread is detached and is never joined; a late
 /// result is dropped with the channel.
@@ -191,22 +434,38 @@ where
     F: FnOnce() -> Option<String> + Send + 'static,
 {
     let (sender, receiver) = mpsc::channel();
-    let worker = std::thread::Builder::new().name("keychain-read".into()).spawn(move || {
-        let _ = sender.send(read());
-    });
+    let worker = std::thread::Builder::new()
+        .name("keychain-read".into())
+        .spawn(move || {
+            let _ = sender.send(read());
+        });
     if worker.is_err() {
-        return ProviderKeyRead { key: None, timed_out: false };
+        return ProviderKeyRead {
+            key: None,
+            timed_out: false,
+        };
     }
     match receiver.recv_timeout(timeout) {
-        Ok(key) => ProviderKeyRead { key, timed_out: false },
-        Err(RecvTimeoutError::Timeout) => ProviderKeyRead { key: None, timed_out: true },
-        Err(RecvTimeoutError::Disconnected) => ProviderKeyRead { key: None, timed_out: false },
+        Ok(key) => ProviderKeyRead {
+            key,
+            timed_out: false,
+        },
+        Err(RecvTimeoutError::Timeout) => ProviderKeyRead {
+            key: None,
+            timed_out: true,
+        },
+        Err(RecvTimeoutError::Disconnected) => ProviderKeyRead {
+            key: None,
+            timed_out: false,
+        },
     }
 }
 
 fn provider_keychain_key_with_timeout(provider_id: &str) -> ProviderKeyRead {
     let provider_id = provider_id.to_string();
-    read_key_with_timeout(KEYCHAIN_READ_TIMEOUT, move || provider_keychain_key(&provider_id))
+    read_key_with_timeout(KEYCHAIN_READ_TIMEOUT, move || {
+        provider_keychain_key(&provider_id)
+    })
 }
 
 fn random_token() -> Result<String, String> {
@@ -216,26 +475,78 @@ fn random_token() -> Result<String, String> {
         std::fs::File::open("/dev/urandom")
             .and_then(|mut file| file.read_exact(&mut buffer))
             .map_err(|error| error.to_string())?;
-        return Ok(buffer.iter().map(|byte| format!("{byte:02x}")).collect());
+        Ok(buffer.iter().map(|byte| format!("{byte:02x}")).collect())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        // Windows is a later packaging target; use a per-launch value from the
-        // OS random source exposed by std when available via the shell later.
-        let seed = format!("{:?}-{}", std::time::SystemTime::now(), std::process::id());
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        use std::hash::{Hash, Hasher};
-        seed.hash(&mut hasher);
-        Ok(format!("{:016x}{:016x}", hasher.finish(), std::process::id()))
+        use windows_sys::Win32::Security::Cryptography::{
+            BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        };
+        let mut buffer = [0u8; 32];
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            return Err(format!("无法从系统随机源生成令牌（NTSTATUS {status}）"));
+        }
+        Ok(buffer.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err("当前平台没有可用的安全随机源".to_string())
     }
 }
 
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap_or_else(|_| PathBuf::from("."))
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn ai_runtime_executable_name() -> &'static str {
+    if cfg!(windows) {
+        "coscience-ai-runtime.exe"
+    } else {
+        "coscience-ai-runtime"
+    }
 }
 
 fn bundled_sidecar(app: &AppHandle) -> Option<PathBuf> {
-    app.path().resource_dir().ok().map(|dir| dir.join("coscience-sidecar/coscience-sidecar")).filter(|path| path.exists())
+    app.path()
+        .resource_dir()
+        .ok()
+        .map(|dir| dir.join("coscience-sidecar/coscience-sidecar"))
+        .filter(|path| path.exists())
+}
+
+fn bundled_ai_runtime(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .resource_dir()
+        .ok()
+        .map(|dir| dir.join(AI_RUNTIME_DIR).join(ai_runtime_executable_name()))
+        .filter(|path| path.exists())
+}
+
+/// The runtime is either bundled next to the app or built into `dist-ai` for
+/// development. Returns the first existing candidate.
+fn select_ai_runtime(bundled: Option<PathBuf>, development: PathBuf) -> Option<PathBuf> {
+    bundled
+        .filter(|path| path.is_file())
+        .or_else(|| development.is_file().then_some(development))
+}
+
+fn resolve_ai_runtime(app: &AppHandle) -> Option<PathBuf> {
+    let development = repo_root()
+        .join("dist-ai")
+        .join(AI_RUNTIME_DIR)
+        .join(ai_runtime_executable_name());
+    select_ai_runtime(bundled_ai_runtime(app), development)
 }
 
 /// Pick the first free loopback port, starting at `preferred`.
@@ -250,7 +561,73 @@ fn pick_port(preferred: u16) -> Result<u16, String> {
             Err(_) => continue,
         }
     }
-    Err(format!("本地端口 {preferred}–{} 均被占用", preferred.saturating_add(19)))
+    Err(format!(
+        "本地端口 {preferred}–{} 均被占用",
+        preferred.saturating_add(19)
+    ))
+}
+
+#[derive(Debug, Clone)]
+struct HttpResponse {
+    status: u16,
+    body: String,
+}
+
+/// Minimal loopback HTTP/1.0 client. Requests never leave 127.0.0.1 and never
+/// pass through a system proxy.
+fn http_json_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+    timeout: Duration,
+) -> Result<HttpResponse, String> {
+    let address: SocketAddr = format!("127.0.0.1:{port}")
+        .parse()
+        .map_err(|error| format!("本地服务地址无效: {error}"))?;
+    let mut stream = TcpStream::connect_timeout(&address, timeout.min(Duration::from_secs(2)))
+        .map_err(|error| format!("无法连接本地服务 127.0.0.1:{port}: {error}"))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|error| error.to_string())?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|error| error.to_string())?;
+    let mut request = format!("{method} {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    let payload = body.unwrap_or("");
+    if body.is_some() {
+        request.push_str("Content-Type: application/json\r\n");
+        request.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    request.push_str("\r\n");
+    request.push_str(payload);
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| format!("无法发送本地请求: {error}"))?;
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .map_err(|error| format!("无法读取本地服务响应: {error}"))?;
+    let status = response
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse::<u16>().ok())
+        .ok_or_else(|| {
+            format!(
+                "本地服务响应缺少状态行: {}",
+                response.lines().next().unwrap_or("")
+            )
+        })?;
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default();
+    Ok(HttpResponse { status, body })
 }
 
 /// A real readiness probe: HTTP 200 from `/ready`, which checks DB, migrations
@@ -265,7 +642,8 @@ fn probe_ready(port: u16) -> bool {
         Err(_) => return false,
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let request = format!("GET /ready HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let request =
+        format!("GET /ready HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     if stream.write_all(request.as_bytes()).is_err() {
         return false;
     }
@@ -277,72 +655,467 @@ fn probe_ready(port: u16) -> bool {
         && response.contains("\"status\":\"ready\"")
 }
 
-#[derive(Debug)]
-enum RuntimeApplyError {
-    Unavailable(String),
-    Rejected(String),
+fn parse_ai_health(body: &str) -> Option<AiHealth> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    Some(AiHealth {
+        status: value
+            .get("status")
+            .and_then(|item| item.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        version: value
+            .get("version")
+            .and_then(|item| item.as_str())
+            .map(str::to_string),
+        protocol_version: value.get("protocol_version").and_then(|item| item.as_u64()),
+        revision: value
+            .get("revision")
+            .and_then(|item| item.as_str())
+            .map(str::to_string),
+        key_configured: value
+            .get("key_configured")
+            .and_then(|item| item.as_bool())
+            .unwrap_or(false),
+    })
 }
 
-fn apply_provider_runtime(
-    config: &BootstrapConfig,
+fn fetch_ai_health(port: u16) -> Option<AiHealth> {
+    let response =
+        http_json_request(port, "GET", "/health", &[], None, Duration::from_secs(2)).ok()?;
+    if response.status != 200 {
+        return None;
+    }
+    parse_ai_health(&response.body)
+}
+
+fn ai_health_problem(health: &AiHealth) -> Option<String> {
+    match health.protocol_version {
+        Some(AI_PROTOCOL_VERSION) => None,
+        Some(other) => Some(format!(
+            "AI 内核协议版本不兼容（期望 {AI_PROTOCOL_VERSION}，实际 {other}）"
+        )),
+        None => Some("AI 内核心跳缺少 protocol_version".to_string()),
+    }
+}
+
+fn wait_ai_health(port: u16, timeout: Duration) -> Result<AiHealth, String> {
+    let deadline = Instant::now() + timeout;
+    let mut last_problem: Option<String> = None;
+    while Instant::now() < deadline {
+        if let Some(health) = fetch_ai_health(port) {
+            match ai_health_problem(&health) {
+                None => return Ok(health),
+                Some(problem) => return Err(problem),
+            }
+        }
+        last_problem = Some("AI 内核在限定时间内未返回 /health".to_string());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(last_problem.unwrap_or_else(|| "AI 内核启动超时".to_string()))
+}
+
+#[derive(Debug)]
+enum ProviderApplyError {
+    Unavailable(String),
+    Rejected {
+        code: String,
+        message: String,
+    },
+}
+
+impl ProviderApplyError {
+    fn is_conflict(&self) -> bool {
+        matches!(self, ProviderApplyError::Rejected { code, .. } if code == "CONFIG_CONFLICT")
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            ProviderApplyError::Unavailable(message) => message,
+            ProviderApplyError::Rejected { message, .. } => message,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct InstalledAiConfig {
+    revision: String,
+    #[serde(default)]
+    key_configured: bool,
+}
+
+fn response_error(response: &HttpResponse) -> (String, String) {
+    let value: serde_json::Value =
+        serde_json::from_str(&response.body).unwrap_or(serde_json::Value::Null);
+    let error = value.get("error");
+    let code = error
+        .and_then(|item| item.get("code"))
+        .and_then(|item| item.as_str())
+        .unwrap_or("")
+        .to_string();
+    let message = error
+        .and_then(|item| item.get("message"))
+        .and_then(|item| item.as_str())
+        .map(str::to_string)
+        .or_else(|| {
+            value
+                .get("message")
+                .and_then(|item| item.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| format!("AI 内核返回 HTTP {}", response.status));
+    (code, message)
+}
+
+fn apply_ai_config(
+    port: u16,
+    admin_token: &str,
+    body: &serde_json::Value,
+) -> Result<InstalledAiConfig, ProviderApplyError> {
+    let payload = body.to_string();
+    let response = http_json_request(
+        port,
+        "PUT",
+        "/v1/config",
+        &[("X-CoScience-AI-Admin-Token", admin_token)],
+        Some(&payload),
+        Duration::from_secs(5),
+    )
+    .map_err(ProviderApplyError::Unavailable)?;
+    if response.status == 200 {
+        return serde_json::from_str::<InstalledAiConfig>(&response.body).map_err(|error| {
+            ProviderApplyError::Unavailable(format!("AI 内核配置响应无法解析: {error}"))
+        });
+    }
+    let (code, message) = response_error(&response);
+    if (400..500).contains(&response.status) {
+        Err(ProviderApplyError::Rejected { code, message })
+    } else {
+        Err(ProviderApplyError::Unavailable(message))
+    }
+}
+
+fn fetch_ai_revision(port: u16, admin_token: &str) -> Option<String> {
+    let response = http_json_request(
+        port,
+        "GET",
+        "/v1/config",
+        &[("X-CoScience-AI-Admin-Token", admin_token)],
+        None,
+        Duration::from_secs(3),
+    )
+    .ok()?;
+    if response.status != 200 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(&response.body).ok()?;
+    value
+        .get("revision")
+        .and_then(|item| item.as_str())
+        .map(str::to_string)
+}
+
+/// Applies a config with an optional CAS revision. A stale CAS (409) is retried
+/// once against the runtime's current revision (design §4.3).
+fn apply_ai_config_with_cas<F>(
+    port: u16,
+    admin_token: &str,
+    build: F,
+    previous: Option<&str>,
+) -> Result<InstalledAiConfig, ProviderApplyError>
+where
+    F: Fn(Option<&str>) -> serde_json::Value,
+{
+    match apply_ai_config(port, admin_token, &build(previous)) {
+        Err(error) if error.is_conflict() => {
+            let current = fetch_ai_revision(port, admin_token);
+            apply_ai_config(port, admin_token, &build(current.as_deref()))
+        }
+        other => other,
+    }
+}
+
+fn model_definition(model: &ProviderModel, reasoning_effort: &str) -> serde_json::Value {
+    let context = model.context.max(1);
+    serde_json::json!({
+        "id": model.id,
+        "display_name": if model.display_name.is_empty() { model.id.clone() } else { model.display_name.clone() },
+        "context_window": context,
+        "max_output_tokens": 8192u64.min(context),
+        "reasoning": !reasoning_effort.is_empty(),
+        "supports_tools": true,
+        "supports_strict_schema": false,
+        "input": ["text"],
+    })
+}
+
+/// Builds the exact `PUT /v1/config` body (design §5.4). The key and resolved
+/// header values are the only secrets and are sent only to the runtime.
+fn build_ai_config_body(
     runtime: &RuntimeProviderConfig,
-    headers: std::collections::BTreeMap<String, String>,
-    key: Option<String>,
-) -> Result<(), RuntimeApplyError> {
-    let body = serde_json::json!({
+    profile: Option<&ProviderProfile>,
+    key: Option<&str>,
+    headers: &BTreeMap<String, String>,
+    previous_revision: Option<&str>,
+) -> serde_json::Value {
+    let mut models: Vec<serde_json::Value> = profile
+        .map(|profile| {
+            profile
+                .models
+                .iter()
+                .map(|model| model_definition(model, &runtime.reasoning_effort))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !models
+        .iter()
+        .any(|model| model.get("id").and_then(|id| id.as_str()) == Some(runtime.model.as_str()))
+    {
+        models.push(model_definition(
+            &ProviderModel {
+                id: runtime.model.clone(),
+                context: 200_000,
+                display_name: runtime.model.clone(),
+            },
+            &runtime.reasoning_effort,
+        ));
+    }
+    serde_json::json!({
+        "protocol_version": AI_PROTOCOL_VERSION,
+        "provider_profile_id": runtime.provider_id,
+        "protocol": runtime.protocol,
+        "base_url": runtime.base_url,
+        "model": runtime.model,
+        "models": models,
+        "api_key": key.unwrap_or(""),
+        "headers": headers,
+        "reasoning_effort": runtime.reasoning_effort,
+        "timeouts": {
+            "request_ms": AI_REQUEST_TIMEOUT_MS,
+            "idle_timeout_ms": AI_IDLE_TIMEOUT_MS,
+            "max_retries": AI_MAX_RETRIES,
+            "max_retry_delay_ms": AI_MAX_RETRY_DELAY_MS,
+        },
+        "previous_revision": previous_revision,
+    })
+}
+
+/// Non-secret provider metadata for Python (design §3.2 step 5/§11.3 step 4).
+fn python_provider_body(runtime: &RuntimeProviderConfig, revision: &str) -> serde_json::Value {
+    serde_json::json!({
         "provider_id": runtime.provider_id,
         "mode": runtime.mode,
         "protocol": runtime.protocol,
         "base_url": runtime.base_url,
         "model": runtime.model,
-        "headers": headers,
         "reasoning_effort": runtime.reasoning_effort,
-        "api_key": key.unwrap_or_default(),
+        "config_revision": revision,
+        "headers": {},
+        "api_key": "",
     })
-    .to_string();
-    let address: SocketAddr = format!("127.0.0.1:{}", config.port).parse().map_err(|error| RuntimeApplyError::Unavailable(format!("本地服务地址无效: {error}")))?;
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))
-        .map_err(|error| RuntimeApplyError::Unavailable(format!("无法连接当前本地服务: {error}")))?;
-    stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|error| RuntimeApplyError::Unavailable(error.to_string()))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5))).map_err(|error| RuntimeApplyError::Unavailable(error.to_string()))?;
-    let request = format!(
-        "PUT /api/v1/settings/provider HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nX-CoScience-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        config.port,
-        config.token,
-        body.len(),
-        body,
-    );
-    stream.write_all(request.as_bytes()).map_err(|error| RuntimeApplyError::Unavailable(format!("无法发送模型配置: {error}")))?;
-    let mut response = String::new();
-    stream.read_to_string(&mut response).map_err(|error| RuntimeApplyError::Unavailable(format!("无法读取模型配置结果: {error}")))?;
-    let status = response
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(0);
-    if status == 200 {
+}
+
+fn apply_python_provider(
+    port: u16,
+    token: &str,
+    runtime: &RuntimeProviderConfig,
+    revision: &str,
+) -> Result<(), ProviderApplyError> {
+    let body = python_provider_body(runtime, revision).to_string();
+    let response = http_json_request(
+        port,
+        "PUT",
+        "/api/v1/settings/provider",
+        &[("X-CoScience-Token", token)],
+        Some(&body),
+        Duration::from_secs(5),
+    )
+    .map_err(ProviderApplyError::Unavailable)?;
+    if response.status == 200 {
         return Ok(());
     }
-    let response_body = response.split_once("\r\n\r\n").map(|(_, body)| body).unwrap_or("");
-    let message = serde_json::from_str::<serde_json::Value>(response_body)
-        .ok()
-        .and_then(|value| value.get("message").and_then(|message| message.as_str()).map(str::to_string))
-        .unwrap_or_else(|| format!("本地服务返回 HTTP {status}"));
-    if (400..500).contains(&status) {
-        Err(RuntimeApplyError::Rejected(message))
+    let (code, message) = response_error(&response);
+    if (400..500).contains(&response.status) {
+        Err(ProviderApplyError::Rejected { code, message })
     } else {
-        Err(RuntimeApplyError::Unavailable(message))
+        Err(ProviderApplyError::Unavailable(message))
     }
 }
 
-fn spawn_sidecar(app: &AppHandle, state: &SidecarState, port: u16, token: &str) -> Result<BootstrapConfig, String> {
-    let data_dir = match path_from_env("COSCIENCE_DATA_DIR") {
-        Some(path) => path,
-        None => app.path().app_data_dir().map_err(|error| error.to_string())?,
-    };
-    std::fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
-    let log_dir = data_dir.join("logs");
+/// Variables the sidecars may inherit from the desktop process. Everything
+/// else (provider keys, OPENCODE_SESSION_ID, arbitrary developer secrets) is
+/// dropped: the runtime gets its key only through the admin loopback and
+/// Python never sees a provider secret at all.
+const HOST_ENVIRONMENT_WHITELIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "PATHEXT",
+    "COMSPEC",
+];
+
+fn host_environment() -> Vec<(String, String)> {
+    HOST_ENVIRONMENT_WHITELIST
+        .iter()
+        .filter_map(|name| {
+            std::env::var(name)
+                .ok()
+                .map(|value| ((*name).to_string(), value))
+        })
+        .collect()
+}
+
+/// Replaces the inherited environment with an explicit allowlist. Used for
+/// both sidecars so no ambient variable can leak into a child process.
+fn configure_isolated_command(command: &mut Command, environment: &[(String, String)]) {
+    command.env_clear();
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+}
+
+fn loopback_no_proxy() -> [(String, String); 2] {
+    [
+        ("NO_PROXY".to_string(), "127.0.0.1,localhost".to_string()),
+        ("no_proxy".to_string(), "127.0.0.1,localhost".to_string()),
+    ]
+}
+
+fn spawn_ai_runtime(
+    app: &AppHandle,
+    state: &AiRuntimeState,
+    port: u16,
+    token: &str,
+    admin_token: &str,
+) -> Result<PathBuf, String> {
+    let binary = resolve_ai_runtime(app).ok_or_else(|| {
+        format!(
+            "未找到 AI 内核可执行文件（{}）。请先运行 python3 scripts/build_ai_runtime.py，或安装完整应用包。",
+            ai_runtime_executable_name()
+        )
+    })?;
+    let dir = data_dir(app)?;
+    let log_dir = dir.join("logs");
+    std::fs::create_dir_all(&log_dir).map_err(|error| error.to_string())?;
+    let log_path = log_dir.join("ai-runtime.log");
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|error| format!("无法创建 AI 内核日志 {}: {error}", log_path.display()))?;
+    let log_file_err = log_file.try_clone().map_err(|error| error.to_string())?;
+
+    let mut command = Command::new(&binary);
+    let mut environment = host_environment();
+    environment.extend([
+        ("COSCIENCE_AI_PORT".to_string(), port.to_string()),
+        ("COSCIENCE_AI_TOKEN".to_string(), token.to_string()),
+        (
+            "COSCIENCE_AI_ADMIN_TOKEN".to_string(),
+            admin_token.to_string(),
+        ),
+        ("COSCIENCE_AI_LOG".to_string(), "info".to_string()),
+    ]);
+    environment.extend(loopback_no_proxy());
+    configure_isolated_command(&mut command, &environment);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_file_err));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let child = ManagedChild::spawn(&mut command)
+        .map_err(|error| format!("无法启动 AI 内核 {}: {error}", binary.display()))?;
+    *state.child.lock().map_err(|_| "ai child lock poisoned")? = Some(child);
+    *state.port.lock().map_err(|_| "ai port lock poisoned")? = Some(port);
+    *state.token.lock().map_err(|_| "ai token lock poisoned")? = Some(token.to_string());
+    *state
+        .admin_token
+        .lock()
+        .map_err(|_| "ai admin lock poisoned")? = Some(admin_token.to_string());
+    if let Ok(mut health) = state.health.lock() {
+        *health = None;
+    }
+    Ok(binary)
+}
+
+/// Environment handed to Python. Must contain the AI request token and
+/// revision but never a provider key or provider header value.
+fn sidecar_environment(
+    data_dir: &Path,
+    log_dir: &Path,
+    spawn: &SidecarSpawn,
+    runtime: &RuntimeProviderConfig,
+) -> Vec<(String, String)> {
+    vec![
+        ("COSCIENCE_TOKEN".to_string(), spawn.token.clone()),
+        (
+            "COSCIENCE_DATA_DIR".to_string(),
+            data_dir.to_string_lossy().to_string(),
+        ),
+        ("COSCIENCE_PORT".to_string(), spawn.port.to_string()),
+        ("COSCIENCE_MODE".to_string(), runtime.mode.clone()),
+        ("COSCIENCE_ALLOW_MOCK".to_string(), "0".to_string()),
+        (
+            "COSCIENCE_LOG_DIR".to_string(),
+            log_dir.to_string_lossy().to_string(),
+        ),
+        (
+            "COSCIENCE_AI_BASE_URL".to_string(),
+            format!("http://127.0.0.1:{}", spawn.ai_port),
+        ),
+        ("COSCIENCE_AI_TOKEN".to_string(), spawn.ai_token.clone()),
+        (
+            "COSCIENCE_AI_CONFIG_REVISION".to_string(),
+            spawn.revision.clone(),
+        ),
+        (
+            "COSCIENCE_LLM_PROVIDER".to_string(),
+            runtime.provider_id.clone(),
+        ),
+        (
+            "COSCIENCE_LLM_PROTOCOL".to_string(),
+            runtime.protocol.clone(),
+        ),
+        ("COSCIENCE_LLM_MODEL".to_string(), runtime.model.clone()),
+        (
+            "COSCIENCE_LLM_BASE_URL".to_string(),
+            runtime.base_url.clone(),
+        ),
+        (
+            "COSCIENCE_LLM_REASONING_EFFORT".to_string(),
+            runtime.reasoning_effort.clone(),
+        ),
+    ]
+}
+
+struct SidecarSpawn {
+    port: u16,
+    token: String,
+    ai_port: u16,
+    ai_token: String,
+    revision: String,
+}
+
+fn spawn_sidecar(
+    app: &AppHandle,
+    state: &SidecarState,
+    spawn: &SidecarSpawn,
+    runtime: &RuntimeProviderConfig,
+) -> Result<BootstrapConfig, String> {
+    let dir = data_dir(app)?;
+    let log_dir = dir.join("logs");
     std::fs::create_dir_all(&log_dir).map_err(|error| error.to_string())?;
     let log_path = log_dir.join("sidecar.log");
     let log_file = std::fs::OpenOptions::new()
@@ -357,103 +1130,166 @@ fn spawn_sidecar(app: &AppHandle, state: &SidecarState, port: u16, token: &str) 
         Command::new(binary)
     } else {
         let python = root.join("server/.venv/bin/python");
-        let interpreter = if python.exists() { python } else { PathBuf::from("python3") };
+        let interpreter = if python.exists() {
+            python
+        } else {
+            PathBuf::from("python3")
+        };
         let mut cmd = Command::new(interpreter);
         cmd.arg(root.join("scripts/serve.py"));
         cmd.current_dir(&root);
         cmd
     };
-
-    let mut stored = read_settings_file(&settings_path(app)?);
-    let active_provider_id = stored.active_provider_id.clone();
-    let active_model_id = stored.active_model_id.clone();
-    let configured_mode = stored.mode.clone();
-    let mut runtime = activate_profile(&mut stored, &active_provider_id, &active_model_id)
-        .or_else(|_| activate_default_profile(&mut stored))?;
-    runtime.mode = effective_runtime_mode(configured_mode.as_deref(), &runtime.provider_id);
-    let ProviderKeyRead { key, timed_out } = provider_keychain_key_with_timeout(&runtime.provider_id);
-    if runtime.mode == "live" && key.is_none() {
-        if let Ok(mut guard) = state.warning.lock() {
-            *guard = Some(if timed_out {
-                "钥匙串读取超时，真实模型暂不可用；解锁系统钥匙串后可重试".into()
-            } else {
-                "未配置模型密钥，真实模型暂不可用；请在设置中配置".into()
-            });
-        }
-    } else if let Ok(mut guard) = state.warning.lock() {
-        *guard = None;
-    }
-    let resolved_headers = serde_json::to_string(&resolve_headers(&runtime.headers)?).map_err(|error| error.to_string())?;
-
+    let mut environment = host_environment();
+    environment.extend(sidecar_environment(&dir, &log_dir, spawn, runtime));
+    environment.extend(loopback_no_proxy());
+    configure_isolated_command(&mut command, &environment);
+    command
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_file_err));
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    command
-        .env("COSCIENCE_TOKEN", token)
-        .env("COSCIENCE_DATA_DIR", &data_dir)
-        .env("COSCIENCE_PORT", port.to_string())
-        .env("COSCIENCE_MODE", &runtime.mode)
-        .env("COSCIENCE_ALLOW_MOCK", "0")
-        .env("COSCIENCE_LLM_BASE_URL", &runtime.base_url)
-        .env("COSCIENCE_LLM_MODEL", &runtime.model)
-        .env("COSCIENCE_LLM_PROTOCOL", &runtime.protocol)
-        .env("COSCIENCE_LLM_PROVIDER", &runtime.provider_id)
-        .env("COSCIENCE_LLM_REASONING_EFFORT", &runtime.reasoning_effort)
-        .env("COSCIENCE_LLM_HEADERS", resolved_headers)
-        .env("COSCIENCE_LOG_DIR", &log_dir)
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(log_file_err));
-    if let Some(secret) = key {
-        command.env("COSCIENCE_LLM_API_KEY", secret);
-    }
 
     if is_shutting_down(state) {
         return Err("应用正在退出，已取消启动本地服务".to_string());
     }
-    let child = command.spawn().map_err(|error| format!("无法启动本地服务: {error}"))?;
+    let child =
+        ManagedChild::spawn(&mut command).map_err(|error| format!("无法启动本地服务: {error}"))?;
     *state.child.lock().map_err(|_| "sidecar lock poisoned")? = Some(child);
     if is_shutting_down(state) {
         stop_child(state);
         return Err("应用正在退出，已取消启动本地服务".to_string());
     }
 
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let deadline = Instant::now() + SIDECAR_START_TIMEOUT;
     while Instant::now() < deadline {
-        if probe_ready(port) {
-            return Ok(BootstrapConfig { base_url: format!("http://127.0.0.1:{port}"), token: token.to_string(), port });
+        if probe_ready(spawn.port) {
+            return Ok(BootstrapConfig {
+                base_url: format!("http://127.0.0.1:{}", spawn.port),
+                token: spawn.token.clone(),
+                port: spawn.port,
+            });
         }
         std::thread::sleep(Duration::from_millis(250));
     }
     Err(format!(
-        "本地服务在 45 秒内未通过 /ready 检查（端口 {port}）；日志：{}",
+        "本地服务在 {} 秒内未通过 /ready 检查（端口 {}）；日志：{}",
+        SIDECAR_START_TIMEOUT.as_secs(),
+        spawn.port,
         log_path.display()
     ))
 }
 
-fn stop_child(state: &SidecarState) {
-    if let Ok(mut guard) = state.child.lock() {
-        if let Some(mut child) = guard.take() {
-            #[cfg(unix)]
-            let _ = Command::new("/bin/kill").stdout(Stdio::null()).stderr(Stdio::null()).arg("-TERM").arg(format!("-{}", child.id())).status();
-            let _ = child.kill();
-            let _ = child.wait();
+#[cfg(unix)]
+fn signal_terminate(managed: &mut ManagedChild) -> bool {
+    let group = managed.child.id();
+    Command::new("/bin/kill")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .args(["-TERM".to_string(), format!("-{group}")])
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn signal_terminate(managed: &mut ManagedChild) -> bool {
+    // Windows has no SIGTERM for these children; closing the job object
+    // terminates the whole tree (kill-on-close). Assignment failure already
+    // failed the spawn, so a missing job here is an explicit degraded event.
+    match managed.job.take() {
+        Some(job) => job.close(),
+        None => {
+            eprintln!(
+                "sidecar child {} has no Job Object; falling back to a single-process kill",
+                managed.child.id()
+            );
+            let _ = managed.child.kill();
         }
+    }
+    false
+}
+
+#[cfg(not(any(unix, windows)))]
+fn signal_terminate(managed: &mut ManagedChild) -> bool {
+    let _ = managed.child.kill();
+    false
+}
+
+#[cfg(unix)]
+fn force_kill(managed: &mut ManagedChild) {
+    let group = managed.child.id();
+    let _ = Command::new("/bin/kill")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .args(["-KILL".to_string(), format!("-{group}")])
+        .status();
+}
+
+#[cfg(not(unix))]
+fn force_kill(managed: &mut ManagedChild) {
+    let _ = managed.child.kill();
+}
+
+/// Stops one child gracefully (SIGTERM + bounded wait) and falls back to a
+/// hard kill of the whole group.
+fn terminate_child(managed: &mut ManagedChild, grace: Duration) -> bool {
+    let signalled = signal_terminate(managed);
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        match managed.try_wait() {
+            Ok(Some(_)) => return signalled,
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => break,
+        }
+    }
+    force_kill(managed);
+    let _ = managed.child.wait();
+    false
+}
+
+fn take_child(slot: &Mutex<Option<ManagedChild>>) -> Option<ManagedChild> {
+    slot.lock().ok().and_then(|mut guard| guard.take())
+}
+
+fn stop_children_parts_in_order(python: Option<ManagedChild>, runtime: Option<ManagedChild>) {
+    if let Some(mut child) = python {
+        terminate_child(&mut child, PYTHON_SHUTDOWN_GRACE);
+    }
+    if let Some(mut child) = runtime {
+        terminate_child(&mut child, AI_SHUTDOWN_GRACE);
     }
 }
 
-fn launch(app: &AppHandle, state: &SidecarState) -> Result<BootstrapConfig, String> {
+/// Ordered shutdown: Python first (design §3.2), then the AI runtime.
+fn stop_children(state: &AppState) {
+    let python = take_child(&state.sidecar.child);
+    let runtime = take_child(&state.ai.child);
+    stop_children_parts_in_order(python, runtime);
+}
+
+fn stop_child(state: &SidecarState) {
+    let python = take_child(&state.child);
+    stop_children_parts_in_order(python, None);
+}
+
+fn launch(app: &AppHandle, state: &AppState) -> Result<BootstrapConfig, String> {
     begin_launch(state)?;
     let result = launch_locked(app, state);
     match &result {
         Ok(_) => {
-            if let Ok(mut error) = state.error.lock() {
+            if let Ok(mut error) = state.sidecar.error.lock() {
                 *error = None;
             }
         }
         Err(error) => {
-            if let Ok(mut guard) = state.error.lock() {
+            if let Ok(mut guard) = state.sidecar.error.lock() {
+                *guard = Some(error.clone());
+            }
+            if let Ok(mut guard) = state.ai.error.lock() {
                 *guard = Some(error.clone());
             }
         }
@@ -462,14 +1298,147 @@ fn launch(app: &AppHandle, state: &SidecarState) -> Result<BootstrapConfig, Stri
     result
 }
 
-fn launch_locked(app: &AppHandle, state: &SidecarState) -> Result<BootstrapConfig, String> {
-    stop_child(state);
-    *state.config.lock().map_err(|_| "config lock poisoned")? = None;
-    let token = random_token()?;
-    let port = pick_port(8765)?;
-    let config = spawn_sidecar(app, state, port, &token)?;
-    *state.config.lock().map_err(|_| "config lock poisoned")? = Some(config.clone());
-    Ok(config)
+struct ActiveRuntime {
+    settings: AppSettings,
+    provider: RuntimeProviderConfig,
+    key: Option<String>,
+    headers: BTreeMap<String, String>,
+}
+
+fn active_runtime(app: &AppHandle, state: &AppState) -> Result<ActiveRuntime, String> {
+    let mut stored = read_settings_file(&settings_path(app)?);
+    let active_provider_id = stored.active_provider_id.clone();
+    let active_model_id = stored.active_model_id.clone();
+    let configured_mode = stored.mode.clone();
+    let mut runtime = activate_profile(&mut stored, &active_provider_id, &active_model_id)
+        .or_else(|_| activate_default_profile(&mut stored))?;
+    runtime.mode = effective_runtime_mode(configured_mode.as_deref(), &runtime.provider_id);
+    let ProviderKeyRead { key, timed_out } =
+        provider_keychain_key_with_timeout(&runtime.provider_id);
+    if runtime.mode == "live" && key.is_none() {
+        let message = if timed_out {
+            "钥匙串读取超时，真实模型暂不可用；解锁系统钥匙串后可重试".to_string()
+        } else {
+            "未配置模型密钥，真实模型暂不可用；请在设置中配置".to_string()
+        };
+        if let Ok(mut guard) = state.sidecar.warning.lock() {
+            *guard = Some(message.clone());
+        }
+        if let Ok(mut guard) = state.ai.warning.lock() {
+            *guard = Some(message);
+        }
+    } else {
+        if let Ok(mut guard) = state.sidecar.warning.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = state.ai.warning.lock() {
+            *guard = None;
+        }
+    }
+    let headers = resolve_headers(&runtime.headers)?;
+    Ok(ActiveRuntime {
+        settings: stored,
+        provider: runtime,
+        key,
+        headers,
+    })
+}
+
+fn clear_ai_runtime_state(state: &AppState) {
+    if let Ok(mut revision) = state.ai.revision.lock() {
+        *revision = None;
+    }
+    if let Ok(mut health) = state.ai.health.lock() {
+        *health = None;
+    }
+    if let Ok(mut port) = state.ai.port.lock() {
+        *port = None;
+    }
+    if let Ok(mut token) = state.ai.token.lock() {
+        *token = None;
+    }
+    if let Ok(mut token) = state.ai.admin_token.lock() {
+        *token = None;
+    }
+}
+
+fn launch_locked(app: &AppHandle, state: &AppState) -> Result<BootstrapConfig, String> {
+    stop_children(state);
+    *state
+        .sidecar
+        .config
+        .lock()
+        .map_err(|_| "config lock poisoned")? = None;
+    clear_ai_runtime_state(state);
+
+    let py_token = random_token()?;
+    let ai_token = random_token()?;
+    let ai_admin_token = random_token()?;
+    let py_port = pick_port(8765)?;
+    let ai_port = pick_port(8876)?;
+    let ActiveRuntime {
+        settings: stored,
+        provider: runtime,
+        key,
+        headers,
+    } = active_runtime(app, state)?;
+    let profile = stored.provider(&runtime.provider_id).cloned();
+
+    let outcome = (|| -> Result<BootstrapConfig, String> {
+        spawn_ai_runtime(app, &state.ai, ai_port, &ai_token, &ai_admin_token)?;
+        if let Ok(mut error) = state.ai.error.lock() {
+            *error = None;
+        }
+        let health = wait_ai_health(ai_port, AI_RUNTIME_START_TIMEOUT)?;
+        if let Ok(mut slot) = state.ai.health.lock() {
+            *slot = Some(health);
+        }
+        let installed = apply_ai_config_with_cas(
+            ai_port,
+            &ai_admin_token,
+            |previous| {
+                build_ai_config_body(
+                    &runtime,
+                    profile.as_ref(),
+                    key.as_deref(),
+                    &headers,
+                    previous,
+                )
+            },
+            None,
+        )
+        .map_err(ProviderApplyError::into_message)?;
+        *state
+            .ai
+            .revision
+            .lock()
+            .map_err(|_| "ai revision lock poisoned")? = Some(installed.revision.clone());
+        if installed.key_configured {
+            if let Ok(mut warning) = state.ai.warning.lock() {
+                *warning = None;
+            }
+        }
+        let spawn = SidecarSpawn {
+            port: py_port,
+            token: py_token,
+            ai_port,
+            ai_token,
+            revision: installed.revision,
+        };
+        let config = spawn_sidecar(app, &state.sidecar, &spawn, &runtime)?;
+        *state
+            .sidecar
+            .config
+            .lock()
+            .map_err(|_| "config lock poisoned")? = Some(config.clone());
+        Ok(config)
+    })();
+
+    if outcome.is_err() {
+        stop_children(state);
+        clear_ai_runtime_state(state);
+    }
+    outcome
 }
 
 /// Runs a blocking startup task (keychain access, process spawn, `/ready`
@@ -485,15 +1454,21 @@ where
 }
 
 #[tauri::command]
-fn get_bootstrap_config(state: State<'_, SidecarState>) -> Result<BootstrapConfig, String> {
-    let config = state.config.lock().map_err(|_| "config lock poisoned".to_string())?.clone();
+fn get_bootstrap_config(state: State<'_, AppState>) -> Result<BootstrapConfig, String> {
+    let config = state
+        .sidecar
+        .config
+        .lock()
+        .map_err(|_| "config lock poisoned".to_string())?
+        .clone();
     if let Some(config) = config {
         return Ok(config);
     }
-    if is_starting(&state) {
+    if is_starting(&state.sidecar) {
         return Err("本地服务正在启动".to_string());
     }
     Err(state
+        .sidecar
         .error
         .lock()
         .ok()
@@ -512,27 +1487,91 @@ fn evaluate_child_status(
     let mut alive = false;
     match wait {
         Some(Ok(None)) => alive = true,
-        Some(Ok(Some(status))) => {
-            if error.is_none() {
-                error = Some(format!("本地服务已退出（{status}）；请查看数据目录 logs/sidecar.log"));
-            }
+        Some(Ok(Some(status))) if error.is_none() => {
+            error = Some(format!(
+                "本地服务已退出（{status}）；请查看数据目录 logs/sidecar.log"
+            ));
         }
-        Some(Err(err)) => {
-            if error.is_none() {
-                error = Some(format!("无法检查本地服务状态: {err}"));
-            }
+        Some(Err(err)) if error.is_none() => {
+            error = Some(format!("无法检查本地服务状态: {err}"));
         }
-        None => {}
+        _ => {}
     }
     (config_present && error.is_none() && alive, alive, error)
 }
 
-fn sidecar_status(state: &SidecarState) -> SidecarStatus {
-    let config = state.config.lock().ok().and_then(|guard| guard.clone());
-    let error = state.error.lock().ok().and_then(|guard| guard.clone());
+fn ai_runtime_status(state: &AiRuntimeState) -> AiRuntimeStatusView {
+    let health = state.health.lock().ok().and_then(|guard| guard.clone());
+    let revision = state.revision.lock().ok().and_then(|guard| guard.clone());
+    let port = state.port.lock().ok().and_then(|guard| *guard);
+    let mut error = state.error.lock().ok().and_then(|guard| guard.clone());
     let warning = state.warning.lock().ok().and_then(|guard| guard.clone());
-    let starting = is_starting(state);
+    let starting = ai_is_starting(state);
     let wait = state
+        .child
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.as_mut().map(|child| child.try_wait()));
+    let alive = matches!(wait, Some(Ok(None)));
+    if let Some(Ok(Some(exit))) = wait {
+        if error.is_none() {
+            error = Some(format!(
+                "AI 内核已退出（{exit}）；请查看数据目录 logs/ai-runtime.log"
+            ));
+        }
+    }
+    let protocol_ok =
+        health.as_ref().and_then(|health| health.protocol_version) == Some(AI_PROTOCOL_VERSION);
+    let ready = alive && protocol_ok && error.is_none();
+    let status = if ready {
+        "ready"
+    } else if starting {
+        "starting"
+    } else if alive {
+        "degraded"
+    } else {
+        "stopped"
+    };
+    AiRuntimeStatusView {
+        ready,
+        process_alive: alive,
+        starting,
+        error,
+        warning,
+        port,
+        revision: revision.or_else(|| health.as_ref().and_then(|health| health.revision.clone())),
+        key_configured: health
+            .as_ref()
+            .map(|health| health.key_configured)
+            .unwrap_or(false),
+        protocol_version: health.as_ref().and_then(|health| health.protocol_version),
+        version: health.as_ref().and_then(|health| health.version.clone()),
+        status: status.to_string(),
+    }
+}
+
+fn sidecar_status(state: &AppState) -> SidecarStatus {
+    let config = state
+        .sidecar
+        .config
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let error = state
+        .sidecar
+        .error
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let warning = state
+        .sidecar
+        .warning
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let starting = is_starting(&state.sidecar);
+    let wait = state
+        .sidecar
         .child
         .lock()
         .ok()
@@ -546,11 +1585,12 @@ fn sidecar_status(state: &SidecarState) -> SidecarStatus {
         warning,
         port: config.map(|config| config.port),
         hot_applied: false,
+        ai_runtime: ai_runtime_status(&state.ai),
     }
 }
 
 #[tauri::command]
-fn get_sidecar_status(state: State<'_, SidecarState>) -> SidecarStatus {
+fn get_sidecar_status(state: State<'_, AppState>) -> SidecarStatus {
     sidecar_status(&state)
 }
 
@@ -558,10 +1598,14 @@ fn get_sidecar_status(state: State<'_, SidecarState>) -> SidecarStatus {
 async fn get_app_settings(app: AppHandle) -> Result<AppSettingsView, String> {
     spawn_background_task(move || -> Result<AppSettingsView, String> {
         let stored = read_settings_file(&settings_path(&app)?);
-        let key_configured = provider_keychain_key_with_timeout(&stored.active_provider_id).key.is_some();
+        let key_configured = provider_keychain_key_with_timeout(&stored.active_provider_id)
+            .key
+            .is_some();
         Ok(AppSettingsView {
             mode: stored.mode.unwrap_or_else(|| "live".to_string()),
-            base_url: stored.base_url.unwrap_or_else(|| "https://api.deepseek.com".to_string()),
+            base_url: stored
+                .base_url
+                .unwrap_or_else(|| "https://api.deepseek.com".to_string()),
             model: stored.model.unwrap_or_else(|| "deepseek-flash".to_string()),
             key_configured,
         })
@@ -582,7 +1626,10 @@ where
                 scope.spawn(move || read(&provider.id).key.is_some())
             })
             .collect::<Vec<_>>();
-        handles.into_iter().map(|handle| handle.join().unwrap_or(false)).collect()
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or(false))
+            .collect()
     })
 }
 
@@ -590,7 +1637,8 @@ where
 async fn get_model_providers(app: AppHandle) -> Result<ProviderSettingsView, String> {
     spawn_background_task(move || -> Result<ProviderSettingsView, String> {
         let stored = read_settings_file(&settings_path(&app)?);
-        let key_configurations = provider_key_configurations(&stored.providers, provider_keychain_key_with_timeout);
+        let key_configurations =
+            provider_key_configurations(&stored.providers, provider_keychain_key_with_timeout);
         let providers = stored
             .providers
             .iter()
@@ -638,10 +1686,56 @@ fn validate_settings(mode: &str, base_url: &str, has_key: bool) -> Result<(), St
     Ok(())
 }
 
+struct HotApplyTargets {
+    ai_port: u16,
+    admin_token: String,
+    py_port: u16,
+    py_token: String,
+    revision: Option<String>,
+}
+
+fn runtime_port_for_hot_apply(state: &AppState) -> Option<HotApplyTargets> {
+    let ai_port = state.ai.port.lock().ok().and_then(|guard| *guard)?;
+    let admin_token = state
+        .ai
+        .admin_token
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())?;
+    let revision = state
+        .ai
+        .revision
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let config = state
+        .sidecar
+        .config
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())?;
+    Some(HotApplyTargets {
+        ai_port,
+        admin_token,
+        py_port: config.port,
+        py_token: config.token,
+        revision,
+    })
+}
+
 #[tauri::command]
-async fn save_app_settings(app: AppHandle, payload: AppSettingsPayload) -> Result<SidecarStatus, String> {
-    let has_key = payload.api_key.as_deref().map(|value| !value.trim().is_empty()).unwrap_or(false)
-        || read_key_with_timeout(KEYCHAIN_READ_TIMEOUT, keychain_key).key.is_some();
+async fn save_app_settings(
+    app: AppHandle,
+    payload: AppSettingsPayload,
+) -> Result<SidecarStatus, String> {
+    let has_key = payload
+        .api_key
+        .as_deref()
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false)
+        || read_key_with_timeout(KEYCHAIN_READ_TIMEOUT, keychain_key)
+            .key
+            .is_some();
     validate_settings(&payload.mode, &payload.base_url, has_key)?;
     if let Some(key) = payload.api_key {
         if !key.trim().is_empty() {
@@ -661,7 +1755,11 @@ async fn save_app_settings(app: AppHandle, payload: AppSettingsPayload) -> Resul
             base_url: payload.base_url.trim_end_matches('/').to_string(),
             headers: "{}".into(),
             reasoning_effort: String::new(),
-            models: vec![ProviderModel { id: model_id.clone(), context: 200_000, display_name: model_id.clone() }],
+            models: vec![ProviderModel {
+                id: model_id.clone(),
+                context: 200_000,
+                display_name: model_id.clone(),
+            }],
         };
         upsert_profile(&mut stored, provider)?;
         activate_profile(&mut stored, "legacy-live", &model_id)?;
@@ -676,13 +1774,13 @@ async fn save_app_settings(app: AppHandle, payload: AppSettingsPayload) -> Resul
 async fn restart_sidecar(app: AppHandle) -> SidecarStatus {
     let handle = app.clone();
     let joined = spawn_background_task(move || {
-        let state = handle.state::<SidecarState>();
+        let state = handle.state::<AppState>();
         launch(&handle, &state)
     })
     .await;
-    let state = app.state::<SidecarState>();
+    let state = app.state::<AppState>();
     if let Err(error) = joined {
-        if let Ok(mut guard) = state.error.lock() {
+        if let Ok(mut guard) = state.sidecar.error.lock() {
             *guard = Some(format!("本地服务启动任务异常: {error}"));
         }
         finish_launch(&state);
@@ -690,10 +1788,55 @@ async fn restart_sidecar(app: AppHandle) -> SidecarStatus {
     sidecar_status(&state)
 }
 
+fn rollback_ai_config(
+    port: u16,
+    admin_token: &str,
+    previous: &RuntimeProviderConfig,
+    previous_profile: Option<&ProviderProfile>,
+    previous_key: Option<&str>,
+    previous_headers: &BTreeMap<String, String>,
+) -> Option<String> {
+    apply_ai_config(
+        port,
+        admin_token,
+        &build_ai_config_body(
+            previous,
+            previous_profile,
+            previous_key,
+            previous_headers,
+            None,
+        ),
+    )
+    .ok()
+    .map(|installed| installed.revision)
+}
+
 #[tauri::command]
-async fn save_model_provider(app: AppHandle, payload: SaveProviderPayload) -> Result<SidecarStatus, String> {
+async fn save_model_provider(
+    app: AppHandle,
+    payload: SaveProviderPayload,
+) -> Result<SidecarStatus, String> {
     let provider_id = payload.provider.id.clone();
     let mut stored = read_settings_file(&settings_path(&app)?);
+    let previous = stored.clone();
+    let mut previous_activation = previous.clone();
+    let previous_runtime = activate_profile(
+        &mut previous_activation,
+        &previous.active_provider_id,
+        &previous.active_model_id,
+    )
+    .or_else(|_| activate_default_profile(&mut previous_activation))
+    .ok();
+    let previous_profile = previous_runtime
+        .as_ref()
+        .and_then(|runtime| previous.provider(&runtime.provider_id).cloned());
+    let previous_key = previous_runtime
+        .as_ref()
+        .and_then(|runtime| provider_keychain_key_with_timeout(&runtime.provider_id).key);
+    let previous_headers = previous_runtime
+        .as_ref()
+        .and_then(|runtime| resolve_headers(&runtime.headers).ok());
+
     upsert_profile(&mut stored, payload.provider)?;
     let runtime = activate_profile(&mut stored, &provider_id, &payload.active_model_id)?;
     let supplied_key = payload
@@ -702,50 +1845,168 @@ async fn save_model_provider(app: AppHandle, payload: SaveProviderPayload) -> Re
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    let key = supplied_key.clone().or_else(|| provider_keychain_key_with_timeout(&provider_id).key);
+    let key = supplied_key
+        .clone()
+        .or_else(|| provider_keychain_key_with_timeout(&provider_id).key);
     validate_settings(&runtime.mode, &runtime.base_url, key.is_some())?;
-    if let Some(secret) = supplied_key {
-        keyring::Entry::new("com.coscience.local", &keychain_account(&provider_id))
-            .map_err(|error| error.to_string())?
-            .set_password(&secret)
-            .map_err(|error| error.to_string())?;
-    }
-    let resolved_headers = resolve_headers(&runtime.headers)?;
-    write_settings_file(&settings_path(&app)?, &stored)?;
+    let headers = resolve_headers(&runtime.headers)?;
+    let profile = stored.provider(&provider_id).cloned();
 
-    let config = {
-        let state = app.state::<SidecarState>();
-        let guard = state.config.lock().map_err(|_| "config lock poisoned")?;
-        guard.clone()
+    let Some(HotApplyTargets {
+        ai_port,
+        admin_token,
+        py_port,
+        py_token,
+        revision,
+    }) = runtime_port_for_hot_apply(&app.state::<AppState>())
+    else {
+        // Runtime is not running: persist and restart both children, which
+        // injects the new config before Python starts.
+        if let Some(secret) = supplied_key {
+            keyring::Entry::new("com.coscience.local", &keychain_account(&provider_id))
+                .map_err(|error| error.to_string())?
+                .set_password(&secret)
+                .map_err(|error| error.to_string())?;
+        }
+        write_settings_file(&settings_path(&app)?, &stored)?;
+        return Ok(restart_sidecar(app).await);
     };
-    if let Some(config) = config {
-        match apply_provider_runtime(&config, &runtime, resolved_headers, key) {
-            Ok(()) => {
-                let state = app.state::<SidecarState>();
-                if let Ok(mut warning) = state.warning.lock() {
-                    *warning = None;
-                }
-                let mut status = sidecar_status(&state);
-                status.hot_applied = true;
-                return Ok(status);
+
+    // 1. Apply to the runtime first; a rejected config leaves keychain and
+    //    settings untouched (design §11.3).
+    let installed = match apply_ai_config_with_cas(
+        ai_port,
+        &admin_token,
+        |previous_revision| {
+            build_ai_config_body(
+                &runtime,
+                profile.as_ref(),
+                key.as_deref(),
+                &headers,
+                previous_revision,
+            )
+        },
+        revision.as_deref(),
+    ) {
+        Ok(installed) => installed,
+        Err(ProviderApplyError::Rejected { message, .. }) => return Err(message),
+        Err(ProviderApplyError::Unavailable(message)) => {
+            if let Ok(mut warning) = app.state::<AppState>().ai.warning.lock() {
+                *warning = Some(format!("模型热应用连接失败，正在重启本地服务：{message}"));
             }
-            Err(RuntimeApplyError::Rejected(message)) => return Err(message),
-            Err(RuntimeApplyError::Unavailable(message)) => {
-                let state = app.state::<SidecarState>();
-                if let Ok(mut warning) = state.warning.lock() {
-                    *warning = Some(format!("模型热应用连接失败，正在重启本地服务：{message}"));
-                };
+            if let Some(secret) = supplied_key {
+                keyring::Entry::new("com.coscience.local", &keychain_account(&provider_id))
+                    .map_err(|error| error.to_string())?
+                    .set_password(&secret)
+                    .map_err(|error| error.to_string())?;
             }
+            write_settings_file(&settings_path(&app)?, &stored)?;
+            return Ok(restart_sidecar(app).await);
+        }
+    };
+
+    // 2. Persist the key and non-secret settings. A persistence failure rolls
+    //    the runtime back to the previous revision.
+    let persist = (|| -> Result<(), String> {
+        if let Some(secret) = supplied_key {
+            keyring::Entry::new("com.coscience.local", &keychain_account(&provider_id))
+                .map_err(|error| error.to_string())?
+                .set_password(&secret)
+                .map_err(|error| error.to_string())?;
+        }
+        write_settings_file(&settings_path(&app)?, &stored)
+    })();
+    if let Err(error) = persist {
+        if let (Some(previous), Some(previous_headers)) =
+            (previous_runtime.as_ref(), previous_headers.as_ref())
+        {
+            let _ = rollback_ai_config(
+                ai_port,
+                &admin_token,
+                previous,
+                previous_profile.as_ref(),
+                previous_key.as_deref(),
+                previous_headers,
+            );
+        }
+        return Err(format!("无法保存模型配置：{error}"));
+    }
+
+    // 3. Tell Python the non-secret metadata and the new revision. If Python
+    //    cannot accept it, restart it so it does not stay on a stale revision.
+    if let Ok(mut revision) = app.state::<AppState>().ai.revision.lock() {
+        *revision = Some(installed.revision.clone());
+    }
+    if let Err(error) = apply_python_provider(py_port, &py_token, &runtime, &installed.revision) {
+        if let Ok(mut warning) = app.state::<AppState>().ai.warning.lock() {
+            *warning = Some(format!(
+                "模型元数据未能热更新，正在重启本地服务：{}",
+                error.into_message()
+            ));
+        }
+        return Ok(restart_sidecar(app).await);
+    }
+    let state = app.state::<AppState>();
+    if let Ok(mut health) = state.ai.health.lock() {
+        if let Some(health) = health.as_mut() {
+            health.key_configured = installed.key_configured;
+            health.revision = Some(installed.revision.clone());
         }
     }
-    Ok(restart_sidecar(app).await)
+    if let Ok(mut warning) = state.ai.warning.lock() {
+        *warning = None;
+    }
+    if let Ok(mut warning) = state.sidecar.warning.lock() {
+        *warning = None;
+    }
+    let mut status = sidecar_status(&state);
+    status.hot_applied = true;
+    Ok(status)
 }
 
 #[tauri::command]
-async fn delete_model_provider(app: AppHandle, payload: DeleteProviderPayload) -> Result<SidecarStatus, String> {
+async fn delete_model_provider(
+    app: AppHandle,
+    payload: DeleteProviderPayload,
+) -> Result<SidecarStatus, String> {
     let mut stored = read_settings_file(&settings_path(&app)?);
     delete_profile(&mut stored, &payload.provider_id)?;
-    if let Ok(entry) = keyring::Entry::new("com.coscience.local", &keychain_account(&payload.provider_id)) {
+    let provider_id = stored.active_provider_id.clone();
+    let model_id = stored.active_model_id.clone();
+    let runtime = activate_profile(&mut stored, &provider_id, &model_id)?;
+    let key = provider_keychain_key_with_timeout(&runtime.provider_id).key;
+    validate_settings(&runtime.mode, &runtime.base_url, key.is_some())?;
+    let headers = resolve_headers(&runtime.headers)?;
+    let profile = stored.provider(&runtime.provider_id).cloned();
+
+    if let Some(HotApplyTargets {
+        ai_port,
+        admin_token,
+        revision,
+        ..
+    }) = runtime_port_for_hot_apply(&app.state::<AppState>())
+    {
+        apply_ai_config_with_cas(
+            ai_port,
+            &admin_token,
+            |previous_revision| {
+                build_ai_config_body(
+                    &runtime,
+                    profile.as_ref(),
+                    key.as_deref(),
+                    &headers,
+                    previous_revision,
+                )
+            },
+            revision.as_deref(),
+        )
+        .map_err(ProviderApplyError::into_message)?;
+    }
+
+    if let Ok(entry) = keyring::Entry::new(
+        "com.coscience.local",
+        &keychain_account(&payload.provider_id),
+    ) {
         let _ = entry.delete_credential();
     }
     write_settings_file(&settings_path(&app)?, &stored)?;
@@ -759,7 +2020,10 @@ async fn retry_sidecar(app: AppHandle) -> SidecarStatus {
 
 #[tauri::command]
 fn qa_report(app: AppHandle, payload: serde_json::Value) -> Result<(), String> {
-    let dir = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let phase = payload
         .get("phase")
@@ -779,7 +2043,7 @@ fn store_api_key(key: String) -> Result<(), String> {
 }
 
 pub fn run() {
-    let state = SidecarState::default();
+    let state = AppState::default();
 
     let app = tauri::Builder::default()
         .on_page_load(|window, _payload| {
@@ -845,7 +2109,7 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
             spawn_background_task(move || {
-                let state = handle.state::<SidecarState>();
+                let state = handle.state::<AppState>();
                 if let Err(error) = launch(&handle, &state) {
                     eprintln!("sidecar start failed: {error}");
                 }
@@ -854,7 +2118,7 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
-                if let Some(state) = window.try_state::<SidecarState>() {
+                if let Some(state) = window.try_state::<AppState>() {
                     begin_shutdown(&state);
                 }
             }
@@ -875,8 +2139,11 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running CoScience");
     app.run(|app, event| {
-        if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
-            begin_shutdown(&app.state::<SidecarState>());
+        if matches!(
+            event,
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+        ) {
+            begin_shutdown(&app.state::<AppState>());
         }
     });
 }
@@ -884,6 +2151,19 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn serve_once(response: String) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0u8; 8192];
+                let _ = stream.read(&mut buffer);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (port, handle)
+    }
 
     #[test]
     fn pick_port_skips_an_occupied_port() {
@@ -916,7 +2196,8 @@ mod tests {
 
     #[test]
     fn settings_file_roundtrip_does_not_touch_keys() {
-        let path = std::env::temp_dir().join(format!("coscience-settings-{}.json", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("coscience-settings-{}.json", std::process::id()));
         let settings = AppSettings {
             mode: Some("live".to_string()),
             base_url: Some("https://example.test/v1".to_string()),
@@ -971,22 +2252,28 @@ mod tests {
         std::env::remove_var(name);
         assert!(path_from_env(name).is_none());
         std::env::set_var(name, "/tmp/coscience-isolated-qa");
-        assert_eq!(path_from_env(name), Some(PathBuf::from("/tmp/coscience-isolated-qa")));
+        assert_eq!(
+            path_from_env(name),
+            Some(PathBuf::from("/tmp/coscience-isolated-qa"))
+        );
         std::env::remove_var(name);
     }
 
     #[cfg(unix)]
     #[test]
-    fn stop_child_terminates_process_group() {
+    fn stop_children_terminates_process_group() {
         use std::io::{BufRead, BufReader};
         use std::os::unix::process::CommandExt;
 
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", "sleep 30 & echo $!; wait"]).stdout(Stdio::piped()).process_group(0);
-        let mut child = command.spawn().expect("spawn grouped child");
-        let group_id = child.id();
+        command
+            .args(["-c", "sleep 30 & echo $!; wait"])
+            .stdout(Stdio::piped())
+            .process_group(0);
+        let mut child = ManagedChild::spawn(&mut command).expect("spawn grouped child");
+        let group_id = child.child.id();
         let mut line = String::new();
-        BufReader::new(child.stdout.take().expect("child stdout"))
+        BufReader::new(child.child.stdout.take().expect("child stdout"))
             .read_line(&mut line)
             .expect("read descendant pid");
         let descendant = line.trim().parse::<i32>().expect("descendant pid");
@@ -997,14 +2284,59 @@ mod tests {
 
         let mut running = true;
         for _ in 0..20 {
-            running = Command::new("/bin/kill").stdout(Stdio::null()).stderr(Stdio::null()).arg("-0").arg(descendant.to_string()).status().expect("probe descendant").success();
+            running = Command::new("/bin/kill")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .arg("-0")
+                .arg(descendant.to_string())
+                .status()
+                .expect("probe descendant")
+                .success();
             if !running {
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        let _ = Command::new("/bin/kill").stdout(Stdio::null()).stderr(Stdio::null()).arg("-TERM").arg(format!("-{group_id}")).status();
+        let _ = Command::new("/bin/kill")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .arg("-TERM")
+            .arg(format!("-{group_id}"))
+            .status();
         assert!(!running, "descendant process survived sidecar shutdown");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_stops_python_before_the_ai_runtime() {
+        use std::os::unix::process::CommandExt;
+
+        fn spawn_sleeper() -> ManagedChild {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "sleep 30"]).process_group(0);
+            ManagedChild::spawn(&mut command).expect("spawn sleeper")
+        }
+
+        let python = spawn_sleeper();
+        let runtime = spawn_sleeper();
+        let python_id = python.child.id();
+        let runtime_id = runtime.child.id();
+        let started = Instant::now();
+        stop_children_parts_in_order(Some(python), Some(runtime));
+        assert!(
+            started.elapsed() < PYTHON_SHUTDOWN_GRACE + AI_SHUTDOWN_GRACE + Duration::from_secs(2)
+        );
+        for pid in [python_id, runtime_id] {
+            let alive = Command::new("/bin/kill")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .arg("-0")
+                .arg(pid.to_string())
+                .status()
+                .expect("probe")
+                .success();
+            assert!(!alive, "child {pid} survived ordered shutdown");
+        }
     }
 
     #[test]
@@ -1034,48 +2366,69 @@ mod tests {
             dispatch_duration < Duration::from_millis(250),
             "调度阻塞了调用方 {dispatch_duration:?}，慢启动任务应在后台执行"
         );
-        started_rx.recv_timeout(Duration::from_secs(2)).expect("后台任务应已启动");
-        assert!(done_rx.try_recv().is_err(), "调用方返回时后台任务不应已经完成");
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("后台任务应已启动");
+        assert!(
+            done_rx.try_recv().is_err(),
+            "调用方返回时后台任务不应已经完成"
+        );
         drop(release_tx);
-        done_rx.recv_timeout(Duration::from_secs(2)).expect("后台任务应能独立完成");
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("后台任务应能独立完成");
     }
 
     #[test]
     fn starting_state_rejects_duplicate_launch_and_finish_allows_retry() {
-        let state = SidecarState::default();
+        let state = AppState::default();
 
         begin_launch(&state).expect("首次启动应被接受");
-        assert!(is_starting(&state));
+        assert!(is_starting(&state.sidecar));
+        assert!(ai_is_starting(&state.ai));
         let error = begin_launch(&state).expect_err("启动中不得重复启动");
         assert!(error.contains("正在启动"), "unexpected error: {error}");
 
         finish_launch(&state);
-        assert!(!is_starting(&state), "finish_launch 必须清除 starting");
+        assert!(
+            !is_starting(&state.sidecar),
+            "finish_launch 必须清除 starting"
+        );
+        assert!(
+            !ai_is_starting(&state.ai),
+            "finish_launch 必须清除 AI runtime starting"
+        );
         begin_launch(&state).expect("finish 之后应允许再次启动");
     }
 
     #[test]
     fn shutting_down_rejects_launch() {
-        let state = SidecarState::default();
+        let state = AppState::default();
 
         begin_shutdown(&state);
-        assert!(is_shutting_down(&state));
-        assert!(!is_starting(&state));
+        assert!(is_shutting_down(&state.sidecar));
+        assert!(ai_is_shutting_down(&state.ai));
+        assert!(!is_starting(&state.sidecar));
 
         let error = begin_launch(&state).expect_err("退出中不得启动本地服务");
         assert!(error.contains("退出"), "unexpected error: {error}");
-        assert!(!is_starting(&state), "被拒绝的启动不应把状态置为 starting");
+        assert!(
+            !is_starting(&state.sidecar),
+            "被拒绝的启动不应把状态置为 starting"
+        );
     }
 
     #[test]
     fn sidecar_status_exposes_starting_without_reporting_ready() {
-        let state = SidecarState::default();
+        let state = AppState::default();
         begin_launch(&state).expect("启动应被接受");
 
         let status = sidecar_status(&state);
         assert!(status.starting, "健康检查应能区分启动中");
         assert!(!status.ready);
         assert!(!status.process_alive);
+        assert_eq!(status.ai_runtime.status, "starting");
+        assert!(!status.ai_runtime.ready);
 
         finish_launch(&state);
         assert!(!sidecar_status(&state).starting);
@@ -1083,12 +2436,20 @@ mod tests {
 
     #[test]
     fn begin_launch_clears_a_stale_error() {
-        let state = SidecarState::default();
-        *state.error.lock().expect("error lock") = Some("旧的启动失败".to_string());
+        let state = AppState::default();
+        *state.sidecar.error.lock().expect("error lock") = Some("旧的启动失败".to_string());
+        *state.ai.error.lock().expect("error lock") = Some("AI 内核旧错误".to_string());
 
         begin_launch(&state).expect("新启动应被接受");
 
-        assert!(state.error.lock().expect("error lock").is_none(), "新启动不应保留旧错误");
+        assert!(
+            state.sidecar.error.lock().expect("error lock").is_none(),
+            "新启动不应保留旧错误"
+        );
+        assert!(
+            state.ai.error.lock().expect("error lock").is_none(),
+            "新启动不应保留 AI 内核旧错误"
+        );
     }
 
     #[test]
@@ -1107,10 +2468,16 @@ mod tests {
         let started = Instant::now();
         let configured = provider_key_configurations(&providers, |_| {
             std::thread::sleep(Duration::from_millis(200));
-            ProviderKeyRead { key: Some("test-key".into()), timed_out: false }
+            ProviderKeyRead {
+                key: Some("test-key".into()),
+                timed_out: false,
+            }
         });
         assert_eq!(configured, vec![true, true, true, true]);
-        assert!(started.elapsed() < Duration::from_millis(450), "供应商密钥状态应并行读取，避免逐个等待");
+        assert!(
+            started.elapsed() < Duration::from_millis(450),
+            "供应商密钥状态应并行读取，避免逐个等待"
+        );
     }
 
     #[test]
@@ -1121,14 +2488,22 @@ mod tests {
             Some("test-key-value".to_string())
         });
 
-        assert!(read.timed_out, "slow keychain read must be reported as a timeout");
+        assert!(
+            read.timed_out,
+            "slow keychain read must be reported as a timeout"
+        );
         assert!(read.key.is_none(), "a timed-out read must not return a key");
-        assert!(started.elapsed() < Duration::from_secs(1), "timeout must not wait for the slow reader");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "timeout must not wait for the slow reader"
+        );
     }
 
     #[test]
     fn keychain_read_returns_an_immediately_available_key() {
-        let read = read_key_with_timeout(Duration::from_secs(2), || Some("test-key-value".to_string()));
+        let read = read_key_with_timeout(Duration::from_secs(2), || {
+            Some("test-key-value".to_string())
+        });
 
         assert!(!read.timed_out);
         assert_eq!(read.key.as_deref(), Some("test-key-value"));
@@ -1173,8 +2548,45 @@ mod tests {
         }
     }
 
+    fn profile_for_test() -> ProviderProfile {
+        ProviderProfile {
+            id: "opencode-go".into(),
+            name: "OpenCode Go".into(),
+            protocol: "openai-chat".into(),
+            base_url: "https://opencode.ai/inference/go/openai/v1".into(),
+            headers: r#"{"x-opencode-session":"{env:OPENCODE_SESSION_ID}"}"#.into(),
+            reasoning_effort: "max".into(),
+            models: vec![
+                ProviderModel {
+                    id: "deepseek-v4.1-flash".into(),
+                    context: 1_000_000,
+                    display_name: "DeepSeek V4.1 Flash".into(),
+                },
+                ProviderModel {
+                    id: "deepseek-v4-pro".into(),
+                    context: 1_000_000,
+                    display_name: "DeepSeek V4 Pro".into(),
+                },
+            ],
+        }
+    }
+
     #[test]
-    fn hot_apply_uses_existing_bootstrap_and_complete_runtime_json() {
+    fn ai_health_requires_protocol_version_one() {
+        let health =
+            parse_ai_health(r#"{"status":"ready","protocol_version":1,"version":"0.2.0"}"#)
+                .expect("parse");
+        assert!(ai_health_problem(&health).is_none());
+        let wrong = parse_ai_health(r#"{"status":"ready","protocol_version":2}"#).expect("parse");
+        assert!(ai_health_problem(&wrong)
+            .unwrap_or_default()
+            .contains("协议版本"));
+        let missing = parse_ai_health(r#"{"status":"ready"}"#).expect("parse");
+        assert!(ai_health_problem(&missing).is_some());
+    }
+
+    #[test]
+    fn apply_ai_config_uses_the_admin_token_and_installs_a_revision() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral");
         let port = listener.local_addr().expect("addr").port();
         let server = std::thread::spawn(move || {
@@ -1189,46 +2601,335 @@ mod tests {
                 }
             }
             let request = String::from_utf8_lossy(&request);
-            assert!(request.starts_with("PUT /api/v1/settings/provider HTTP/1.0\r\n"));
-            assert!(request.contains("X-CoScience-Token: bootstrap-token\r\n"));
-            assert!(request.contains("\"provider_id\":\"opencode-go\""));
-            assert!(request.contains("\"x-opencode-session\":\"resolved-session\""));
+            assert!(
+                request.starts_with("PUT /v1/config HTTP/1.0\r\n"),
+                "unexpected request: {request}"
+            );
+            assert!(request.contains("X-CoScience-AI-Admin-Token: admin-canary-token\r\n"));
+            assert!(request.contains("\"protocol_version\":1"));
+            assert!(request.contains("\"provider_profile_id\":\"opencode-go\""));
             assert!(request.contains("\"api_key\":\"canary-secret-key\""));
-            let body = "{\"mode\":\"live\"}";
-            let response = format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
-            stream.write_all(response.as_bytes()).expect("write response");
+            assert!(request.contains("\"x-opencode-session\":\"resolved-session\""));
+            assert!(request.contains("\"max_output_tokens\":8192"));
+            let body = "{\"ok\":true,\"revision\":\"cfg_1_abcd\",\"key_configured\":true}";
+            let response = format!(
+                "HTTP/1.0 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response");
         });
-        let config = BootstrapConfig {
-            base_url: format!("http://127.0.0.1:{port}"),
-            token: "bootstrap-token".into(),
-            port,
-        };
-        let headers = std::collections::BTreeMap::from([("x-opencode-session".to_string(), "resolved-session".to_string())]);
-        apply_provider_runtime(&config, &runtime_config_for_test(), headers, Some("canary-secret-key".into()))
-            .expect("hot apply should succeed");
+        let headers = BTreeMap::from([(
+            "x-opencode-session".to_string(),
+            "resolved-session".to_string(),
+        )]);
+        let body = build_ai_config_body(
+            &runtime_config_for_test(),
+            Some(&profile_for_test()),
+            Some("canary-secret-key"),
+            &headers,
+            None,
+        );
+        let installed =
+            apply_ai_config(port, "admin-canary-token", &body).expect("config installs");
+        assert_eq!(installed.revision, "cfg_1_abcd");
+        assert!(installed.key_configured);
         server.join().expect("join server");
     }
 
     #[test]
-    fn hot_apply_maps_validation_response_to_rejection() {
+    fn apply_ai_config_maps_a_conflict_to_a_retryable_cas_error() {
+        let (port, server) = serve_once(
+            "HTTP/1.0 409 Conflict\r\nContent-Length: 90\r\nConnection: close\r\n\r\n{\"ok\":false,\"error\":{\"code\":\"CONFIG_CONFLICT\",\"message\":\"revision moved\"}}"
+                .to_string(),
+        );
+        let body = build_ai_config_body(
+            &runtime_config_for_test(),
+            None,
+            None,
+            &BTreeMap::new(),
+            Some("cfg_0_old"),
+        );
+        let error = apply_ai_config(port, "admin", &body).expect_err("conflict must be rejected");
+        assert!(
+            error.is_conflict(),
+            "conflict must be retryable with a fresh revision"
+        );
+        if let ProviderApplyError::Rejected { message, .. } = error {
+            assert_eq!(message, "revision moved");
+        }
+        server.join().expect("join server");
+    }
+
+    #[test]
+    fn hot_apply_retries_a_stale_cas_with_the_current_revision() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral");
         let port = listener.local_addr().expect("addr").port();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            let mut buffer = [0u8; 4096];
-            let _ = stream.read(&mut buffer);
-            let body = "{\"message\":\"配置不合法\"}";
-            let response = format!("HTTP/1.0 422 Unprocessable Entity\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
-            stream.write_all(response.as_bytes()).expect("write response");
+            let responses = [
+                "HTTP/1.0 409 Conflict\r\nContent-Length: 88\r\nConnection: close\r\n\r\n{\"ok\":false,\"error\":{\"code\":\"CONFIG_CONFLICT\",\"message\":\"revision moved\"}}",
+                "HTTP/1.0 200 OK\r\nContent-Length: 45\r\nConnection: close\r\n\r\n{\"ok\":true,\"revision\":\"cfg_9_new\",\"key_configured\":true}",
+                "HTTP/1.0 200 OK\r\nContent-Length: 46\r\nConnection: close\r\n\r\n{\"ok\":true,\"revision\":\"cfg_10_new\",\"key_configured\":true}",
+            ];
+            let mut bodies = Vec::new();
+            for response in responses {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let count = stream.read(&mut buffer).expect("read");
+                    if count == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("Content-Length: "))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if body.len() >= length {
+                            break;
+                        }
+                    }
+                }
+                bodies.push(String::from_utf8_lossy(&request).to_string());
+                stream.write_all(response.as_bytes()).expect("write");
+            }
+            bodies
         });
-        let config = BootstrapConfig {
-            base_url: format!("http://127.0.0.1:{port}"),
-            token: "bootstrap-token".into(),
+
+        let installed = apply_ai_config_with_cas(
             port,
+            "admin",
+            |revision| build_ai_config_body(&runtime_config_for_test(), None, None, &BTreeMap::new(), revision),
+            Some("cfg_0_old"),
+        )
+        .expect("CAS retry should succeed");
+        assert_eq!(installed.revision, "cfg_10_new");
+        let bodies = server.join().expect("join");
+        assert!(bodies[0].contains("\"previous_revision\":\"cfg_0_old\""), "first attempt must use the known revision");
+        assert!(bodies[2].contains("\"previous_revision\":\"cfg_9_new\""), "retry must use the runtime's current revision");
+    }
+
+    #[test]
+    fn python_provider_body_contains_no_secrets() {
+        let body = python_provider_body(&runtime_config_for_test(), "cfg_7_zzzz");
+        assert_eq!(
+            body.get("api_key").and_then(|value| value.as_str()),
+            Some("")
+        );
+        assert_eq!(
+            body.get("config_revision").and_then(|value| value.as_str()),
+            Some("cfg_7_zzzz")
+        );
+        assert_eq!(
+            body.get("headers")
+                .and_then(|value| value.as_object())
+                .map(|map| map.len()),
+            Some(0)
+        );
+        let text = body.to_string();
+        assert!(!text.contains("sk-"));
+    }
+
+    #[test]
+    fn host_environment_whitelist_never_inherits_provider_secrets() {
+        std::env::set_var("OPENCODE_SESSION_ID", "opencode-session-canary");
+        std::env::set_var("COSCIENCE_PARENT_SECRET_CANARY", "parent-secret-canary");
+        let names: Vec<String> = host_environment().into_iter().map(|(name, _)| name).collect();
+        assert!(!names.iter().any(|name| name.contains("OPENCODE")));
+        assert!(!names.iter().any(|name| name.contains("CANARY")));
+        assert!(!names.iter().any(|name| name.contains("KEY")));
+        assert!(names.iter().any(|name| name == "PATH"));
+        std::env::remove_var("OPENCODE_SESSION_ID");
+        std::env::remove_var("COSCIENCE_PARENT_SECRET_CANARY");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_child_environment_is_whitelisted_end_to_end() {
+        std::env::set_var("OPENCODE_SESSION_ID", "parent-session-canary");
+        std::env::set_var("COSCIENCE_PARENT_SECRET_CANARY", "parent-secret-canary");
+        let spawn = SidecarSpawn {
+            port: 8765,
+            token: "py-token".into(),
+            ai_port: 8876,
+            ai_token: "ai-request-token".into(),
+            revision: "cfg_3_abcd".into(),
         };
-        let error = apply_provider_runtime(&config, &runtime_config_for_test(), std::collections::BTreeMap::new(), None)
-            .expect_err("validation must be rejected");
-        assert!(matches!(error, RuntimeApplyError::Rejected(message) if message == "配置不合法"));
+        let mut environment = host_environment();
+        environment.extend(sidecar_environment(
+            Path::new("/tmp/coscience-data"),
+            Path::new("/tmp/coscience-logs"),
+            &spawn,
+            &runtime_config_for_test(),
+        ));
+        environment.extend(loopback_no_proxy());
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "env"]);
+        configure_isolated_command(&mut command, &environment);
+        let output = command.output().expect("spawn env child");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(!text.contains("OPENCODE_SESSION_ID"), "inherited OPENCODE_SESSION_ID: {text}");
+        assert!(!text.contains("parent-session-canary"), "inherited session secret: {text}");
+        assert!(!text.contains("COSCIENCE_PARENT_SECRET_CANARY"), "inherited arbitrary secret: {text}");
+        assert!(text.contains("COSCIENCE_AI_TOKEN=ai-request-token"));
+        assert!(text.contains("COSCIENCE_LLM_MODEL=deepseek-v4.1-flash"));
+        assert!(text.contains("NO_PROXY=127.0.0.1,localhost"));
+        assert!(text.lines().any(|line| line.starts_with("PATH=")), "PATH must be whitelisted");
+        std::env::remove_var("OPENCODE_SESSION_ID");
+        std::env::remove_var("COSCIENCE_PARENT_SECRET_CANARY");
+    }
+
+    #[test]
+    fn job_object_failure_is_explicit_and_actionable() {
+        let failure = JobFailure::new("AssignProcessToJobObject", std::io::Error::from_raw_os_error(5));
+        let message = failure.message();
+        assert!(message.contains("AssignProcessToJobObject"), "{message}");
+        assert!(message.contains("OS error 5"), "{message}");
+        assert!(message.contains("失败"), "{message}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_child_always_gets_a_job_object_or_spawn_fails() {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "exit", "0"]);
+        let mut child = ManagedChild::spawn(&mut command).expect("Job Object assignment must succeed");
+        assert!(child.job.is_some(), "a spawned child must be attached to a Job Object");
+        let _ = child.child.wait();
+    }
+
+    #[test]
+    fn sidecar_environment_has_ai_runtime_coordinates_and_no_provider_secrets() {
+        let runtime = runtime_config_for_test();
+        let spawn = SidecarSpawn {
+            port: 8765,
+            token: "py-token".into(),
+            ai_port: 8876,
+            ai_token: "ai-request-token".into(),
+            revision: "cfg_3_abcd".into(),
+        };
+        let env = sidecar_environment(
+            Path::new("/tmp/coscience-data"),
+            Path::new("/tmp/coscience-logs"),
+            &spawn,
+            &runtime,
+        );
+        let map: BTreeMap<String, String> = env.into_iter().collect();
+        assert_eq!(
+            map.get("COSCIENCE_AI_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:8876")
+        );
+        assert_eq!(
+            map.get("COSCIENCE_AI_TOKEN").map(String::as_str),
+            Some("ai-request-token")
+        );
+        assert_eq!(
+            map.get("COSCIENCE_AI_CONFIG_REVISION").map(String::as_str),
+            Some("cfg_3_abcd")
+        );
+        assert_eq!(
+            map.get("COSCIENCE_LLM_PROVIDER").map(String::as_str),
+            Some("opencode-go")
+        );
+        assert_eq!(
+            map.get("COSCIENCE_LLM_MODEL").map(String::as_str),
+            Some("deepseek-v4.1-flash")
+        );
+        assert!(!map.contains_key("COSCIENCE_LLM_API_KEY"));
+        assert!(!map.contains_key("COSCIENCE_LLM_HEADERS"));
+        assert!(!map.values().any(|value| value.contains("sk-")));
+    }
+
+    #[test]
+    fn ai_runtime_status_reports_a_crashed_child() {
+        let state = AiRuntimeState::default();
+        let mut command = Command::new("true");
+        *state.child.lock().expect("child lock") =
+            Some(ManagedChild::spawn(&mut command).expect("spawn"));
+        std::thread::sleep(Duration::from_millis(100));
+        let status = ai_runtime_status(&state);
+        assert!(!status.ready);
+        assert!(!status.process_alive);
+        assert!(status.error.unwrap_or_default().contains("AI 内核已退出"));
+        assert_eq!(status.status, "stopped");
+    }
+
+    #[test]
+    fn ai_runtime_status_reports_health_and_revision() {
+        let state = AiRuntimeState::default();
+        *state.health.lock().expect("health lock") = Some(AiHealth {
+            status: "ready".into(),
+            version: Some("0.2.0".into()),
+            protocol_version: Some(1),
+            revision: Some("cfg_2_abcd".into()),
+            key_configured: true,
+        });
+        let status = ai_runtime_status(&state);
+        assert_eq!(status.protocol_version, Some(1));
+        assert_eq!(status.version.as_deref(), Some("0.2.0"));
+        assert_eq!(status.revision.as_deref(), Some("cfg_2_abcd"));
+        assert!(status.key_configured);
+    }
+
+    #[test]
+    fn launch_starts_the_ai_runtime_before_python() {
+        let source = include_str!("lib.rs");
+        let runtime_at = source
+            .find("spawn_ai_runtime(app, &state.ai")
+            .expect("launch must spawn the AI runtime");
+        let ready_at = source
+            .find("wait_ai_health(ai_port, AI_RUNTIME_START_TIMEOUT)")
+            .expect("launch must wait for AI health");
+        let python_at = source
+            .find("spawn_sidecar(app, &state.sidecar")
+            .expect("launch must spawn Python");
+        assert!(runtime_at < ready_at && ready_at < python_at);
+    }
+
+    #[test]
+    fn select_ai_runtime_prefers_the_bundled_binary() {
+        let dir = std::env::temp_dir().join(format!("coscience-runtime-{}", std::process::id()));
+        let bundled = dir.join("bundled/coscience-ai-runtime");
+        let development = dir.join("dist-ai/coscience-ai-runtime");
+        std::fs::create_dir_all(bundled.parent().expect("parent")).expect("mkdir");
+        std::fs::create_dir_all(development.parent().expect("parent")).expect("mkdir");
+        assert!(select_ai_runtime(Some(bundled.clone()), development.clone()).is_none());
+        std::fs::write(&development, b"binary").expect("write");
+        assert_eq!(
+            select_ai_runtime(Some(bundled.clone()), development.clone()),
+            Some(development.clone())
+        );
+        std::fs::write(&bundled, b"binary").expect("write");
+        assert_eq!(
+            select_ai_runtime(Some(bundled.clone()), development),
+            Some(bundled)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hot_apply_maps_validation_response_to_rejection() {
+        let (port, server) = serve_once(
+            "HTTP/1.0 422 Unprocessable Entity\r\nContent-Length: 33\r\nConnection: close\r\n\r\n{\"message\":\"配置不合法\"}"
+                .to_string(),
+        );
+        let body = build_ai_config_body(
+            &runtime_config_for_test(),
+            None,
+            None,
+            &BTreeMap::new(),
+            None,
+        );
+        let error = apply_ai_config(port, "admin", &body).expect_err("validation must be rejected");
+        assert!(
+            matches!(error, ProviderApplyError::Rejected { message, .. } if message == "配置不合法")
+        );
         server.join().expect("join server");
     }
 }

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import pathlib
@@ -17,10 +18,19 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from provenance import sha256_artifact, sha256_file, verify_fingerprint  # noqa: E402
+from provenance import (  # noqa: E402
+    ai_runtime_binary,
+    ai_runtime_dir,
+    read_ai_runtime_build,
+    sha256_artifact,
+    sha256_file,
+    verify_ai_runtime,
+    verify_fingerprint,
+)
 
 APP = ROOT / "apps/desktop/src-tauri/target/release/bundle/macos/CoScience.app"
 SIDECAR = ROOT / "dist-sidecar/coscience-sidecar/coscience-sidecar"
+DIST_AI_RUNTIME = ai_runtime_binary(ROOT)
 LOGS = ROOT / "artifacts" / "logs"
 REAL_PAPER = ROOT / "fixtures/open-papers/P2_generic_feedback_children.pdf"
 
@@ -29,6 +39,181 @@ def free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+def ai_runtime_self_check(binary: pathlib.Path) -> dict:
+    """Runs `--self-check` with a scrubbed environment: no key, no network."""
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(binary.parent), "NO_PROXY": "127.0.0.1,localhost"}
+    try:
+        process = subprocess.run([str(binary), "--self-check"], capture_output=True, text=True, env=env, timeout=60)
+    except OSError as error:
+        return {"ok": False, "reason": str(error)[:300]}
+    payload: dict = {}
+    try:
+        payload = json.loads(process.stdout.strip().splitlines()[-1]) if process.stdout.strip() else {}
+    except ValueError:
+        payload = {}
+    return {"ok": process.returncode == 0 and payload.get("protocol_version") == 1, "exit_code": process.returncode, "payload": payload, "stderr": process.stderr.strip()[:300]}
+
+
+def codesign_authority(path: pathlib.Path) -> str | None:
+    process = subprocess.run(["codesign", "-dv", "--verbose=4", str(path)], capture_output=True, text=True)
+    output = f"{process.stdout}\n{process.stderr}"
+    for line in output.splitlines():
+        if line.startswith("Authority="):
+            return line.split("=", 1)[1].strip()
+    return None
+
+
+def nested_runtime_signing_check(binary: pathlib.Path, app: pathlib.Path) -> dict:
+    """The nested runtime must carry the same non-adhoc authority as the app."""
+    if sys.platform != "darwin":
+        return {"ok": True, "skipped": "非 macOS"}
+    if not binary.is_file():
+        return {"ok": False, "problem": "缺少内嵌 AI runtime"}
+    verified = subprocess.run(["codesign", "--verify", "--strict", str(binary)], capture_output=True, text=True)
+    authority = codesign_authority(binary)
+    app_authority = codesign_authority(app)
+    ok = (
+        verified.returncode == 0
+        and bool(authority)
+        and authority.lower() != "adhoc"
+        and bool(app_authority)
+        and authority == app_authority
+    )
+    return {
+        "ok": ok,
+        "verified": verified.returncode == 0,
+        "authority": authority,
+        "app_authority": app_authority,
+        "stderr": verified.stderr.strip()[-300:],
+    }
+
+
+def wait_ai_health(port: int, timeout: float = 15.0) -> dict | None:
+    import urllib.request
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as response:
+                body = json.loads(response.read())
+                if response.status == 200 and body.get("protocol_version") == 1:
+                    return body
+        except Exception:  # noqa: BLE001
+            time.sleep(0.2)
+    return None
+
+
+def ai_runtime_loopback_check(binary: pathlib.Path, data_dir: pathlib.Path) -> dict:
+    """Starts the real runtime and exercises health + admin config + redaction."""
+    import urllib.error
+    import urllib.request
+
+    port = free_port()
+    token = "bundle-verify-ai-token"
+    admin = "bundle-verify-ai-admin-token"
+    canary_key = "sk-bundle-verify-canary"
+    canary_header = "bundle-verify-header-canary"
+    log = data_dir / "ai-runtime.log"
+    result: dict = {}
+    process = None
+    with log.open("wb") as handle:
+        process = subprocess.Popen(
+            [str(binary)],
+            env={
+                "COSCIENCE_AI_PORT": str(port),
+                "COSCIENCE_AI_TOKEN": token,
+                "COSCIENCE_AI_ADMIN_TOKEN": admin,
+                "COSCIENCE_AI_LOG": "info",
+                "PATH": "/usr/bin:/bin",
+                "HOME": str(data_dir),
+                "NO_PROXY": "127.0.0.1,localhost",
+            },
+            stdout=handle,
+            stderr=handle,
+            start_new_session=True,
+        )
+    try:
+        health = wait_ai_health(port)
+        result["health"] = health is not None
+        result["protocol_version"] = (health or {}).get("protocol_version")
+        if health is None:
+            return result
+
+        config = {
+            "protocol_version": 1,
+            "provider_profile_id": "bundle-verify",
+            "protocol": "openai-chat",
+            "base_url": "http://127.0.0.1:9/v1",
+            "model": "bundle-verify-model",
+            "models": [
+                {
+                    "id": "bundle-verify-model",
+                    "display_name": "Bundle Verify",
+                    "context_window": 128000,
+                    "max_output_tokens": 4096,
+                    "reasoning": False,
+                    "supports_tools": True,
+                    "supports_strict_schema": False,
+                    "input": ["text"],
+                }
+            ],
+            "api_key": canary_key,
+            "headers": {"X-Canary": canary_header},
+            "reasoning_effort": "",
+            "timeouts": {"request_ms": 5000, "idle_timeout_ms": 5000, "max_retries": 0, "max_retry_delay_ms": 100},
+            "previous_revision": None,
+        }
+
+        def call(method: str, path: str, headers: dict[str, str], body: dict | None = None) -> tuple[int, dict]:
+            data = json.dumps(body).encode() if body is not None else None
+            request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method)
+            for name, value in headers.items():
+                request.add_header(name, value)
+            if data is not None:
+                request.add_header("Content-Type", "application/json")
+            try:
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    return response.status, json.loads(response.read() or b"{}")
+            except urllib.error.HTTPError as error:
+                try:
+                    return error.code, json.loads(error.read() or b"{}")
+                except ValueError:
+                    return error.code, {}
+
+        status, installed = call("PUT", "/v1/config", {"X-CoScience-AI-Admin-Token": admin}, config)
+        result["config_installed"] = status == 200 and bool(installed.get("revision"))
+        result["revision"] = installed.get("revision")
+        status, public = call("GET", "/v1/config", {"X-CoScience-AI-Admin-Token": admin})
+        text = json.dumps(public, ensure_ascii=False)
+        result["config_redacted"] = (
+            status == 200
+            and canary_key not in text
+            and canary_header not in text
+            and public.get("headers", {}).get("X-Canary") == "[redacted]"
+            and public.get("key_configured") is True
+        )
+        unauthenticated, _ = call("GET", "/v1/config", {"X-CoScience-AI-Token": token})
+        result["admin_token_enforced"] = unauthenticated == 403
+    finally:
+        if process is not None:
+            try:
+                os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=5)
+                result["stopped"] = True
+            except subprocess.TimeoutExpired:
+                result["stopped"] = False
+                try:
+                    os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+    result["log_clean"] = not any(needle in log.read_text(encoding="utf-8", errors="replace") for needle in (canary_key, canary_header)) if log.exists() else False
+    result["ok"] = all(result.get(key) is True for key in ("health", "config_installed", "config_redacted", "admin_token_enforced", "stopped", "log_clean"))
+    return result
 
 
 def wait_ready(port: int, timeout: float = 45.0) -> bool:
@@ -122,18 +307,45 @@ def run_workflow(port: int, token: str, results: dict) -> None:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--skip-app", action="store_true", help="只验证 dist 产物 + 双 sidecar 工作流（无需 .app 打包）")
+    parser.add_argument("--skip-provenance", action="store_true", help="跳过构建记录校验（仅用于未运行完整发布流水线的包内 smoke）")
+    args = parser.parse_args()
     LOGS.mkdir(parents=True, exist_ok=True)
     app_sidecar = APP / "Contents/Resources/coscience-sidecar/coscience-sidecar"
+    app_ai_runtime = APP / "Contents/Resources/coscience-ai-runtime" / DIST_AI_RUNTIME.name
     gui = APP / "Contents/MacOS/coscience-desktop"
     checks: list[dict] = []
-    checks.append({"check": "app_exists", "ok": APP.is_dir(), "path": str(APP.relative_to(ROOT))})
-    checks.append({"check": "gui_binary", "ok": gui.exists(), "sha256": sha256_file(gui) if gui.exists() else None})
-    checks.append({"check": "bundled_sidecar", "ok": app_sidecar.exists(), "sha256": sha256_artifact(app_sidecar.parent) if app_sidecar.exists() else None})
+    if not args.skip_app:
+        checks.append({"check": "app_exists", "ok": APP.is_dir(), "path": str(APP.relative_to(ROOT))})
+        checks.append({"check": "gui_binary", "ok": gui.exists(), "sha256": sha256_file(gui) if gui.exists() else None})
+        checks.append({"check": "bundled_sidecar", "ok": app_sidecar.exists(), "sha256": sha256_artifact(app_sidecar.parent) if app_sidecar.exists() else None})
+        checks.append({"check": "bundled_ai_runtime", "ok": app_ai_runtime.exists(), "path": str(app_ai_runtime.relative_to(ROOT)) if app_ai_runtime.exists() else None})
     checks.append({"check": "dist_sidecar", "ok": SIDECAR.exists(), "sha256": sha256_artifact(SIDECAR.parent) if SIDECAR.exists() else None})
+    checks.append({"check": "dist_ai_runtime", "ok": DIST_AI_RUNTIME.exists(), "sha256": sha256_artifact(ai_runtime_dir(ROOT)) if ai_runtime_dir(ROOT).is_dir() else None})
     checks.append({"check": "real_paper_fixture", "ok": REAL_PAPER.exists(), "path": str(REAL_PAPER.relative_to(ROOT))})
 
-    provenance_problems = verify_fingerprint(ROOT)
-    checks.append({"check": "source_fingerprint", "ok": not provenance_problems, "problems": provenance_problems})
+    if args.skip_provenance:
+        provenance_problems = []
+        checks.append(
+            {
+                "check": "source_fingerprint",
+                "ok": True,
+                "skipped": True,
+                "mode": "skipped",
+                "note": "未校验构建记录：--skip-provenance（需要 scripts/build_release.py 完整运行才有记录）",
+            }
+        )
+    else:
+        provenance_problems = verify_ai_runtime(ROOT) if args.skip_app else verify_fingerprint(ROOT)
+        checks.append(
+            {
+                "check": "source_fingerprint",
+                "ok": not provenance_problems,
+                "problems": provenance_problems,
+                "mode": "ai-runtime-only" if args.skip_app else "full",
+            }
+        )
     provenance = json.loads((ROOT / "artifacts/build-provenance.json").read_text()) if (ROOT / "artifacts/build-provenance.json").exists() else {}
     model_record = provenance.get("model_assets")
     model_ok = True
@@ -151,14 +363,52 @@ def main() -> int:
 
     bundled_sha = sha256_artifact(app_sidecar.parent) if app_sidecar.exists() else None
     dist_sha = sha256_artifact(SIDECAR.parent) if SIDECAR.exists() else None
-    checks.append(
-        {
-            "check": "sidecar_identity",
-            "ok": bool(bundled_sha and dist_sha and bundled_sha == dist_sha),
-            "bundled_sha256": bundled_sha,
-            "dist_sha256": dist_sha,
-        }
-    )
+    if not args.skip_app:
+        checks.append(
+            {
+                "check": "sidecar_identity",
+                "ok": bool(bundled_sha and dist_sha and bundled_sha == dist_sha),
+                "bundled_sha256": bundled_sha,
+                "dist_sha256": dist_sha,
+            }
+        )
+
+    runtime_sha = sha256_artifact(ai_runtime_dir(ROOT)) if ai_runtime_dir(ROOT).is_dir() else None
+    bundled_runtime_sha = sha256_artifact(app_ai_runtime.parent) if app_ai_runtime.exists() else None
+    runtime_build = read_ai_runtime_build(ROOT) or {}
+    if not args.skip_app:
+        checks.append(
+            {
+                "check": "ai_runtime_identity",
+                "ok": bool(runtime_sha and bundled_runtime_sha and runtime_sha == bundled_runtime_sha),
+                "bundled_sha256": bundled_runtime_sha,
+                "dist_sha256": runtime_sha,
+            }
+        )
+    runtime_binary = DIST_AI_RUNTIME if args.skip_app else (app_ai_runtime if app_ai_runtime.exists() else DIST_AI_RUNTIME)
+    self_check = ai_runtime_self_check(runtime_binary) if runtime_binary.exists() else {"ok": False, "reason": "runtime 缺失"}
+    checks.append({"check": "ai_runtime_self_check", "ok": self_check.get("ok") is True, "detail": self_check, "binary": str(runtime_binary.relative_to(ROOT)) if runtime_binary.exists() else None})
+    runtime_probe: dict = {}
+    if runtime_binary.exists() and self_check.get("ok"):
+        probe_dir = pathlib.Path(tempfile.mkdtemp(prefix="coscience-runtime-probe-"))
+        try:
+            runtime_probe = ai_runtime_loopback_check(runtime_binary, probe_dir)
+        finally:
+            if runtime_probe.get("ok"):
+                shutil.rmtree(probe_dir, ignore_errors=True)
+    checks.append({"check": "ai_runtime_loopback", "ok": runtime_probe.get("ok") is True, "detail": runtime_probe})
+    if args.skip_app:
+        checks.append(
+            {
+                "check": "ai_runtime_nested_signing",
+                "ok": True,
+                "skipped": True,
+                "note": "--skip-app：未验证 .app 内嵌 runtime 的签名 authority",
+            }
+        )
+    else:
+        nested_signing = nested_runtime_signing_check(runtime_binary, APP)
+        checks.append({"check": "ai_runtime_nested_signing", "ok": nested_signing.get("ok") is True, "detail": nested_signing})
 
     workflow: dict = {}
     ready = False
@@ -166,18 +416,34 @@ def main() -> int:
     process = None
     stdout_path = LOGS / "bundle-sidecar.stdout.log"
     stderr_path = LOGS / "bundle-sidecar.stderr.log"
-    if app_sidecar.exists() and REAL_PAPER.exists() and bundled_sha == dist_sha and not provenance_problems:
+    # The workflow runs whenever the packaged sidecar matches dist; provenance
+    # is reported as its own check so an unrecorded build still exercises the
+    # runtime + Python package smoke instead of silently skipping it.
+    packaged_ok = app_sidecar.exists() and bundled_sha == dist_sha
+    workflow_sidecar = app_sidecar if packaged_ok else (SIDECAR if args.skip_app else app_sidecar)
+    if workflow_sidecar.exists() and REAL_PAPER.exists() and (packaged_ok or args.skip_app):
         data_dir = pathlib.Path(tempfile.mkdtemp(prefix="coscience-bundle-verify-"))
         port = free_port()
+        ai_port = free_port()
         token = "bundle-verify-token"
+        ai_token = "bundle-verify-ai-token"
+        revision = runtime_probe.get("revision") or "cfg_bundle_verify"
         with stdout_path.open("wb") as out, stderr_path.open("wb") as err:
             process = subprocess.Popen(
-                [str(app_sidecar), "--port", str(port), "--data-dir", str(data_dir)],
+                [str(workflow_sidecar), "--port", str(port), "--data-dir", str(data_dir)],
                 env={
                     "COSCIENCE_TOKEN": token,
                     "COSCIENCE_DATA_DIR": str(data_dir),
                     "COSCIENCE_LOG_DIR": str(data_dir / "logs"),
                     "COSCIENCE_VECTOR_SEARCH": "1",
+                    "COSCIENCE_AI_BASE_URL": f"http://127.0.0.1:{ai_port}",
+                    "COSCIENCE_AI_TOKEN": ai_token,
+                    "COSCIENCE_AI_CONFIG_REVISION": revision,
+                    "COSCIENCE_LLM_PROVIDER": "bundle-verify",
+                    "COSCIENCE_LLM_PROTOCOL": "openai-chat",
+                    "COSCIENCE_LLM_MODEL": "bundle-verify-model",
+                    "COSCIENCE_LLM_BASE_URL": "http://127.0.0.1:9/v1",
+                    "COSCIENCE_LLM_REASONING_EFFORT": "",
                     "PATH": "/usr/bin:/bin",
                     "NO_PROXY": "127.0.0.1,localhost",
                 },
@@ -222,13 +488,25 @@ def main() -> int:
     if data_dir is not None and workflow_ok:
         shutil.rmtree(data_dir, ignore_errors=True)
     report = {
-        "app": str(APP.relative_to(ROOT)),
-        "app_size_bytes": sum(path.stat().st_size for path in APP.rglob("*") if path.is_file()) if APP.is_dir() else 0,
+        "app": str(APP.relative_to(ROOT)) if not args.skip_app else None,
+        "skip_app": args.skip_app,
+        "skip_provenance": args.skip_provenance,
+        "app_size_bytes": sum(path.stat().st_size for path in APP.rglob("*") if path.is_file()) if (APP.is_dir() and not args.skip_app) else 0,
         "source_fingerprint": json.loads((ROOT / "artifacts/build-provenance.json").read_text())["source"]["fingerprint"]
         if (ROOT / "artifacts/build-provenance.json").exists()
         else None,
         "bundled_sidecar_sha256": bundled_sha,
         "dist_sidecar_sha256": dist_sha,
+        "bundled_ai_runtime_sha256": bundled_runtime_sha,
+        "dist_ai_runtime_sha256": runtime_sha,
+        "ai_runtime": {
+            "version": runtime_build.get("runtime_version"),
+            "protocol_version": runtime_build.get("protocol_version"),
+            "target": runtime_build.get("target"),
+            "binary_sha256": runtime_build.get("sha256"),
+            "unsigned_sha256": runtime_build.get("unsigned_sha256"),
+            "signing": runtime_build.get("signing"),
+        },
         "checks": checks,
         "workflow": workflow,
         "logs": {
@@ -237,7 +515,13 @@ def main() -> int:
             "temp_data_dir": str(data_dir) if data_dir is not None and not workflow_ok else None,
         },
         "status": "passed" if all(check["ok"] for check in checks if check["check"] != "signed") else "failed",
-        "limitations": ["未进行 Apple Developer 分发签名与公证", "未生成 DMG", "未在干净机器上安装验证"],
+        "limitations": [
+            "未进行 Apple Developer 分发签名与公证",
+            "未生成 DMG",
+            "未在干净机器上安装验证",
+        ]
+        + (["--skip-app：未验证 .app bundle 与内置 runtime"] if args.skip_app else [])
+        + (["--skip-provenance：构建记录未校验"] if args.skip_provenance else []),
     }
     out = ROOT / "artifacts" / "bundle-verification.json"
     out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
