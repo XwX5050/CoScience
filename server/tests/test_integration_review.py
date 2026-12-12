@@ -177,12 +177,19 @@ def test_cross_project_evidence_rejected(client: httpx.Client, reviewed: dict[st
 def test_model_cannot_inject_quote_or_page(client: httpx.Client, reviewed: dict[str, Any]) -> None:
     message = _ask(client, reviewed["project"]["id"], "P4 的延迟迁移结果如何？", scope={"fault": "fake_quote"})
     content = message["content"]
-    assert message["status"] == "complete", content
+    # The model tries to author quote/page fields. The strict L2 contract rejects
+    # the whole answer before it is published, so no fabricated citation (and no
+    # raw protocol field) can ever reach the message or the evidence links.
+    assert message["status"] == "failed", content
+    assert content["answer_status"] == "failed"
     assert "模型编造的引文" not in content["text"]
+    assert content.get("cited_evidence_ids") == []
+    error_blocks = [block for block in content["blocks"] if block["type"] == "error"]
+    assert error_blocks, content
+    assert error_blocks[-1]["code"] == "MODEL_SCHEMA_VIOLATION"
     for block in content["blocks"]:
         assert block.get("page") is None
         assert block.get("quote") is None
-    assert content.get("violations"), "expected a recorded violation for model-authored quote/page"
 
 
 def test_understanding_diagnosis_finds_real_omission(client: httpx.Client, reviewed: dict[str, Any]) -> None:

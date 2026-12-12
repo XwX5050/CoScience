@@ -132,19 +132,26 @@ async def put_provider_settings(request: Request, payload: dict[str, Any]) -> di
             reasoning_effort=payload.get("reasoning_effort"),
             config_revision=payload.get("config_revision"),
         )
-    await _refresh_runtime(request)
+    await _sync_runtime(request)
     log("settings.provider_updated", mode=settings.mode, base_url_host=saved["base_url"].split("/")[2])
     return await get_settings_view(request)
 
 
-async def _refresh_runtime(request: Request) -> None:
-    """Update the cached runtime snapshot from the runtime's own health view."""
+async def _sync_runtime(request: Request) -> None:
+    """Apply a mode/runtime change to the installed client and its snapshot.
+
+    Every settings entry point funnels through here so a mock/live/replay
+    switch replaces ``app.state.ai_client`` and ``gateway.ai_client`` together;
+    a same-mode change only refreshes health/capabilities.
+    """
+    sync = getattr(request.app.state, "sync_ai_runtime", None)
+    if sync is not None:
+        request.app.state.ai_runtime = await sync()
+        return
     gateway = getattr(request.app.state, "gateway", None)
     refresh = getattr(gateway, "refresh_runtime", None)
-    if refresh is None:
-        return
-    snapshot = await refresh()
-    request.app.state.ai_runtime = snapshot
+    if refresh is not None:
+        request.app.state.ai_runtime = await refresh()
 
 
 @router.put("/settings")
@@ -162,5 +169,6 @@ async def put_settings(request: Request, payload: dict[str, Any]) -> dict[str, A
         validate_mode(mode)
     with db_for(request).session() as session:
         saved = save_runtime_settings(session, settings, mode=mode, base_url=base_url, model=model)
+    await _sync_runtime(request)
     log("settings.updated", mode=settings.mode, base_url_host=saved.get("base_url", "").split("/")[2] if saved.get("base_url") else "")
     return await get_settings_view(request)

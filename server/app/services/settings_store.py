@@ -132,7 +132,10 @@ def load_runtime_settings(session: Session, settings: Settings) -> dict[str, Any
         if not isinstance(raw_meta, dict) or raw_meta != meta:
             meta_row.value_json = meta
         if "provider_id" in meta:
+            # One authoritative provider id: the runtime profile and the legacy
+            # provider field must never disagree after a reload.
             settings.llm_provider = meta["provider_id"]
+            settings.ai_runtime_provider_profile_id = meta["provider_id"]
         if "protocol" in meta:
             settings.llm_protocol = meta["protocol"]
         if "reasoning_effort" in meta:
@@ -272,6 +275,7 @@ def save_provider_runtime(
         update={
             "mode": validated_mode,
             "llm_provider": provider_id.strip(),
+            "ai_runtime_provider_profile_id": provider_id.strip(),
             "llm_protocol": protocol,
             "llm_base_url": validated_base_url,
             "llm_model": validated_model,
@@ -302,6 +306,7 @@ def save_provider_runtime(
 
     settings.mode = validated_mode
     settings.llm_provider = provider_id.strip()
+    settings.ai_runtime_provider_profile_id = provider_id.strip()
     settings.llm_protocol = protocol
     settings.llm_base_url = validated_base_url
     settings.llm_model = validated_model

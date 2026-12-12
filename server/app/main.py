@@ -47,6 +47,7 @@ from .observability import TRACE_ID, configure, log
 from .parsing import pool as parse_pool
 from .parsing.pool import shutdown_pool
 from .security import HandshakeMiddleware, write_handshake
+from .services.evidence import FORBIDDEN_MODEL_FIELDS
 from .services.projects import bootstrap as bootstrap_service
 from .services.tasks import TaskRunner
 
@@ -70,13 +71,38 @@ def _request_trace(request: Request) -> str | None:
     return getattr(request.state, "trace_id", None) or TRACE_ID.get()
 
 
+def _missing_default(schema: dict[str, Any]) -> Any:
+    """A type-appropriate empty value, only for a truly missing field.
+
+    Enum values are never invented to make an invalid answer pass: a missing
+    required enum is filled with its first member only when the builder omitted
+    the field entirely, while a non-None invalid value is always left for L2 to
+    reject.
+    """
+    if isinstance(schema.get("enum"), list) and schema["enum"]:
+        return schema["enum"][0]
+    kind = schema.get("type")
+    if kind == "array":
+        return []
+    if kind == "object":
+        return {}
+    if kind == "string":
+        return ""
+    if kind == "boolean":
+        return False
+    if kind in {"number", "integer"}:
+        return 0
+    return None
+
+
 def _conform(value: Any, schema: dict[str, Any] | None) -> Any:
     """Shape a Mock payload like the contract schema the runtime would follow.
 
-    Mock builders still carry a legacy ``schema_version`` and extra keys; the
-    contract schema is strict, so the offline runtime presents the same shape a
-    real model is constrained to. A required field the builder omits gets its
-    type's empty default; fault values still flow through to validation.
+    Mock builders still carry harmless legacy keys (``schema_version`` and
+    aggregate fields); they are adapted away so the offline runtime matches a
+    real model's tool arguments. Two things are never adapted: a model-authored
+    citation field (``quote``/``page``/``url`` …) is kept so L2 rejects it, and
+    a non-None invalid value (bad enum/alias/number) is kept for validation.
     """
     if not isinstance(schema, dict):
         return value
@@ -84,27 +110,32 @@ def _conform(value: Any, schema: dict[str, Any] | None) -> Any:
         return value
     kind = schema.get("type")
     if kind == "object" or isinstance(schema.get("properties"), dict):
-        source = value if isinstance(value, dict) else {}
+        if not isinstance(value, dict):
+            # A non-None wrong shape is a model error, not something this
+            # adapter may reshape into a valid object.
+            return value
+        source = value
         properties = schema.get("properties") or {}
         required = schema.get("required") or []
         result: dict[str, Any] = {}
         for key, prop in properties.items():
-            if key in source:
+            if key in source and source[key] is not None:
                 result[key] = _conform(source[key], prop)
             elif key in required:
-                result[key] = _conform(None, prop)
+                result[key] = _missing_default(prop)
+        for key, item in source.items():
+            if key not in properties and key in FORBIDDEN_MODEL_FIELDS:
+                # A fabricated citation field must reach L2 validation instead
+                # of disappearing in this adapter.
+                result[key] = item
         return result
     if kind == "array":
+        if not isinstance(value, list):
+            return value
         items = schema.get("items") or {}
-        return [_conform(item, items) for item in value] if isinstance(value, list) else []
-    if kind == "string" and value is None:
-        return ""
-    if kind == "number" and value is None:
-        return 0
-    if kind == "boolean" and value is None:
-        return False
-    if kind == "object" and value is None:
-        return {}
+        return [_conform(item, items) for item in value]
+    if value is None:
+        return _missing_default(schema)
     return value
 
 
@@ -165,24 +196,58 @@ class MockAiRuntimeClient(FakeAiRuntimeClient):
         )
         self.settings = settings
 
+    async def health(self) -> dict[str, Any]:
+        # The offline runtime reports the live settings, so a provider
+        # hot-apply is visible in /settings and /ready without a restart.
+        health = dict(self._health)
+        health["revision"] = self.settings.ai_runtime_config_revision or None
+        health["model"] = self.settings.llm_model
+        return health
+
     def _build(self, request: AiRequest, fault: str | None) -> dict[str, Any]:
         if self.mode == "replay":
-            path = self.settings.data_dir / "replay" / f"{request.stage}.json"
-            if path.exists():
-                loaded = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    return loaded
-                if isinstance(loaded, str):
-                    try:
-                        parsed = json.loads(loaded)
-                    except ValueError:
-                        parsed = None
-                    return parsed if isinstance(parsed, dict) else {"text": loaded}
-                return {"value": loaded}
+            return self._replay(request)
         try:
             return mock_responses.build(request.stage, _mock_payload(request), fault)
         except mock_responses.UnknownMockStage as exc:
             raise AiRuntimeError("INVALID_REQUEST", detail={"reason": "unknown_mock_stage"}, request_attempted=True) from exc
+
+    def _replay(self, request: AiRequest) -> dict[str, Any]:
+        """Replay is a fixed-input authority: a missing or malformed fixture fails."""
+        path = self.settings.data_dir / "replay" / f"{request.stage}.json"
+        if not path.exists():
+            raise AiRuntimeError(
+                "INTERNAL",
+                message=f"缺少回放 fixture: {path.name}",
+                detail={"reason": "missing_replay_fixture"},
+                request_attempted=False,
+            )
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise AiRuntimeError(
+                "INTERNAL",
+                message=f"回放 fixture 不是合法 JSON: {path.name}",
+                detail={"reason": "invalid_replay_fixture"},
+                request_attempted=False,
+            ) from exc
+        if isinstance(loaded, dict):
+            return loaded
+        if isinstance(loaded, str):
+            try:
+                parsed = json.loads(loaded)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                return parsed
+            if request.mode == "text":
+                return {"text": loaded}
+        raise AiRuntimeError(
+            "INTERNAL",
+            message=f"回放 fixture 形状不正确: {path.name}",
+            detail={"reason": "invalid_replay_fixture"},
+            request_attempted=False,
+        )
 
     async def generate(
         self,
@@ -224,6 +289,16 @@ class MockAiRuntimeClient(FakeAiRuntimeClient):
             )
         data = self._build(request, fault)
         usage_input = max(1, len(canonical_text(request)) // 4)
+        if fault == "invalid_json" and request.mode in {"structured", "agent"}:
+            # The runtime's structured/agent modes never hand malformed text to
+            # Python: the provider's tool-call validation fails first.
+            raise AiRuntimeError(
+                "INVALID_JSON",
+                message="模型没有返回合法 JSON。",
+                detail={"reason": "mock_invalid_json"},
+                request_attempted=True,
+                attempts=1,
+            )
         if request.mode == "text":
             text = str(data.get("text") or "")
             if fault == "empty_text":
@@ -376,6 +451,39 @@ async def _reconcile_startup_calls(db: Database, client: Any, *, revision: str) 
     return reconciled
 
 
+def _runtime_client_matches(settings: Settings, client: Any) -> bool:
+    """True when *client* is the one this mode/runtime configuration requires."""
+    if client is None:
+        return False
+    if settings.mode == "live":
+        return (
+            isinstance(client, HttpAiRuntimeClient)
+            and client.base_url == settings.ai_runtime_base_url.rstrip("/")
+            and client.token == settings.ai_runtime_token
+        )
+    return isinstance(client, MockAiRuntimeClient) and client.mode == settings.mode
+
+
+async def _ensure_runtime_client(
+    app: FastAPI,
+    settings: Settings,
+    gateway: ModelGateway,
+) -> dict[str, Any]:
+    """Keep the installed runtime client in step with the active settings.
+
+    A mode or runtime-address change installs a new client atomically; a
+    same-mode call only refreshes the health/capability snapshot. The old
+    client is closed by the gateway once its in-flight requests finish.
+    """
+    if _runtime_client_matches(settings, gateway.ai_client):
+        snapshot = await gateway.refresh_runtime()
+    else:
+        snapshot = await gateway.replace_runtime(build_ai_client(settings))
+        app.state.ai_client = gateway.ai_client
+    app.state.ai_runtime = snapshot
+    return snapshot
+
+
 def create_app(settings: Settings | None = None, *, token: str | None = None) -> FastAPI:
     settings = settings or get_settings()
     settings.ensure_dirs()
@@ -450,7 +558,10 @@ def create_app(settings: Settings | None = None, *, token: str | None = None) ->
                 await runner.stop()
             finally:
                 with contextlib.suppress(Exception):
-                    await ai_client.close()
+                    # A settings switch may have replaced the startup client.
+                    current_client = gateway.ai_client
+                    if current_client is not None:
+                        await current_client.close()
                 with contextlib.suppress(Exception):
                     shutdown_pool()
                 with contextlib.suppress(Exception):
@@ -472,6 +583,11 @@ def create_app(settings: Settings | None = None, *, token: str | None = None) ->
     app.state.runner = runner
     app.state.token = handshake_token
     app.state.bg_tasks = bg_tasks
+
+    async def sync_ai_runtime() -> dict[str, Any]:
+        return await _ensure_runtime_client(app, settings, gateway)
+
+    app.state.sync_ai_runtime = sync_ai_runtime
 
     app.add_middleware(HandshakeMiddleware, settings=settings, token=handshake_token)
 
@@ -596,8 +712,8 @@ def create_app(settings: Settings | None = None, *, token: str | None = None) ->
             raise CoScienceError("DISK_FULL", message="数据目录不可写。")
         # A runtime outage is reported as a degraded snapshot, never as a
         # failed readiness probe: the desktop can still browse offline data.
-        snapshot = await gateway.refresh_runtime()
-        app.state.ai_runtime = snapshot
+        # This also reconciles a mode/runtime change made outside the HTTP API.
+        snapshot = await _ensure_runtime_client(app, settings, gateway)
         return {
             "status": "ready" if snapshot.get("status") == "ready" else "degraded",
             "mode": settings.mode,

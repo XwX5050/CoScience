@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import hashlib
+import inspect
 import json
 import time
 import traceback
@@ -145,6 +146,33 @@ def _terminal_missing_output(exc: CoScienceError, attempts: int, *, text_mode: b
 
 def _as_aware(value: dt.datetime) -> dt.datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=dt.UTC)
+
+
+class _RuntimeHandle:
+    """One installed runtime client with its in-flight request count.
+
+    A settings switch replaces the handle synchronously. Requests that already
+    captured the previous handle keep using that client and its settings
+    snapshot; the old client is closed once its last request returns, so a
+    swap can never cut an in-flight stream or mix two configurations.
+    """
+
+    def __init__(self, client: Any) -> None:
+        self.client = client
+        self.in_flight = 0
+        self.retired = False
+
+
+async def _close_runtime(client: Any) -> None:
+    close = getattr(client, "close", None)
+    if close is None:
+        return
+    try:
+        result = close()
+        if inspect.isawaitable(result):
+            await result
+    except BaseException:  # noqa: BLE001 - retiring a client must never fail a request
+        return
 
 
 class _ProvisionalChannels:
@@ -276,7 +304,7 @@ class ModelGateway:
         self.settings = settings
         self.db = db
         self.token = token
-        self.ai_client = ai_client
+        self._handle: _RuntimeHandle | None = _RuntimeHandle(ai_client) if ai_client is not None else None
         self.semaphore = asyncio.Semaphore(max(1, settings.llm_max_concurrency))
         self.replay_adapter = ReplayAdapter(settings.data_dir / "replay")
         # Capabilities decide the one provisional channel a chat request may
@@ -285,6 +313,31 @@ class ModelGateway:
         self.limits: dict[str, Any] = {}
         self._capabilities_loaded = False
         self._capabilities_revision = ""
+
+    @property
+    def ai_client(self) -> Any | None:
+        return self._handle.client if self._handle is not None else None
+
+    async def replace_runtime(self, client: Any) -> dict[str, Any]:
+        """Install a runtime client atomically and retire the previous one.
+
+        The assignment is synchronous, so no request can observe a half-swapped
+        gateway. In-flight calls keep the client they captured; the old client
+        is closed when its last request returns.
+        """
+        previous = self._handle
+        self._handle = _RuntimeHandle(client)
+        self.capabilities = {}
+        self.limits = {}
+        self._capabilities_loaded = False
+        self._capabilities_revision = ""
+        if previous is not None and previous.client is not client:
+            previous.retired = True
+            if previous.in_flight == 0:
+                await _close_runtime(previous.client)
+        if client is None:
+            return runtime_snapshot(self.settings, status="unavailable")
+        return await self.refresh_runtime()
 
     def apply_runtime_health(self, health: dict[str, Any] | None) -> None:
         capabilities = (health or {}).get("capabilities")
@@ -1200,12 +1253,7 @@ class ModelGateway:
             else contract.reasoning
         )
         max_tokens = max(1, min(contract.max_tokens, settings.llm_max_output_tokens))
-        provider_mode = "mock" if isinstance(self.ai_client, FakeAiRuntimeClient) else "live"
-        if isinstance(self.ai_client, FakeAiRuntimeClient):
-            provider_mode = self.ai_client.mode if self.ai_client.mode in {"mock", "replay"} else "live"
-        provider = (
-            str(getattr(settings, "ai_runtime_provider_profile_id", "") or settings.llm_provider or "ai-runtime")
-        )
+        provider = str(settings.ai_runtime_provider_profile_id or settings.llm_provider or "ai-runtime")
         config_revision = str(getattr(settings, "ai_runtime_config_revision", "") or "")
         request_id = f"air_{uuid.uuid4().hex}"
 
@@ -1235,8 +1283,20 @@ class ModelGateway:
             # structured payload it needs through metadata instead.
             metadata["chat_text_payload"] = payload
 
+        # Capture the current runtime only after the last capability probe:
+        # from here to ``in_flight += 1`` there is no await, so the client and
+        # the settings snapshot it serves cannot change under this request.
+        handle = self._handle
+        if handle is None or handle.client is None:
+            raise CoScienceError("SIDECAR_UNAVAILABLE", message="本地 AI runtime 尚未配置。", retryable=True)
+        client = handle.client
+        provider_mode = "mock" if isinstance(client, FakeAiRuntimeClient) else "live"
+        if isinstance(client, FakeAiRuntimeClient):
+            provider_mode = client.mode if client.mode in {"mock", "replay"} else "live"
+
         acquired = False
         try:
+            handle.in_flight += 1
             await acquire_with_cancel(self.semaphore, cancel_event)
             acquired = True
             if cancel_event is not None and cancel_event.is_set():
@@ -1297,7 +1357,7 @@ class ModelGateway:
             )
             started = time.monotonic()
             try:
-                result = await self.ai_client.generate(
+                result = await client.generate(
                     ai_request,
                     deadline_at=deadline_at,
                     cancel_event=cancel_event,
@@ -1457,8 +1517,11 @@ class ModelGateway:
             }
             return data
         finally:
+            handle.in_flight -= 1
             if acquired:
                 self.semaphore.release()
+            if handle.retired and handle.in_flight == 0:
+                await _close_runtime(client)
 
     def _validated_result(
         self,

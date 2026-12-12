@@ -7,6 +7,10 @@ effort, config revision) and reports the runtime's own health snapshot.
 
 from __future__ import annotations
 
+import asyncio
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import httpx
@@ -146,15 +150,46 @@ async def test_provider_hot_apply_rejects_invalid_values_without_mutation(tmp_pa
 
 
 async def test_provider_hot_apply_works_without_any_key(tmp_path) -> None:
-    settings = _runtime_settings(tmp_path, mode="mock")
+    from app.ai.client import HttpAiRuntimeClient
+    from app.main import MockAiRuntimeClient
+
+    runtime = _FakeRuntimeServer()
+    settings = _runtime_settings(tmp_path, mode="mock", ai_runtime_base_url=runtime.url)
     app = create_app(settings, token="review-token")
+    with app.state.db.session() as session:
+        session.add(Project(id="p1", name="项目"))
 
     async with _http(app) as http:
         response = await http.put("/api/v1/settings/provider", json=_provider_payload())
         view = await http.get("/api/v1/settings")
 
-    assert response.status_code == 200, response.text
-    assert settings.llm_api_key == ""
+        assert response.status_code == 200, response.text
+        assert settings.llm_api_key == ""
+        assert isinstance(app.state.ai_client, HttpAiRuntimeClient)
+        assert app.state.gateway.ai_client is app.state.ai_client
+        live = await app.state.gateway.complete_structured(
+            "query_rewrite", {"question": "feedback"}, alias_map={}, project_id="p1"
+        )
+        assert live["keywords"] == ["live", "runtime"]
+        assert runtime.requests and runtime.requests[-1]["stage"] == "query_rewrite"
+
+        served_before = len(runtime.requests)
+        offline_payload = {
+            **_provider_payload(),
+            "mode": "mock",
+            "base_url": "http://127.0.0.1:8765/mock/v1",
+            "model": "coscience-mock-1",
+        }
+        back = await http.put("/api/v1/settings/provider", json=offline_payload)
+        assert back.status_code == 200, back.text
+        assert isinstance(app.state.ai_client, MockAiRuntimeClient)
+        text = await app.state.gateway.complete_text_contract("chat_text", {"question": "你好"}, project_id="p1")
+        assert text["text"]
+        assert len(runtime.requests) == served_before
+        view = await http.get("/api/v1/settings")
+        assert view.json()["ai_runtime"]["revision"] == offline_payload["config_revision"]
+    runtime.close()
+
     body = view.json()
     assert body["key_configured"] is True  # the offline runtime reports a key
     assert body["ai_runtime"]["status"] == "ready"
@@ -362,3 +397,434 @@ async def test_startup_reconciliation_adopts_known_outcomes(tmp_path) -> None:
     assert running is not None and running.state == "intent"
     # A call from another runtime revision cannot be reconciled by this runtime.
     assert old is not None and old.state == "intent"
+
+
+# ---------------------------------------------------------------------------
+# mode switches replace the runtime client atomically
+# ---------------------------------------------------------------------------
+
+
+class _FakeRuntimeHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _json(self, status: int, payload: dict[str, Any]) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/health":
+            self._json(
+                200,
+                {
+                    "status": "ready",
+                    "protocol_version": 1,
+                    "revision": "cfg_live",
+                    "model": "live-model",
+                    "key_configured": True,
+                    "capabilities": {"tools": True, "strict_json_schema": False},
+                    "limits": {"context_window": 8000, "max_output_tokens": 2000},
+                },
+            )
+            return
+        self._json(404, {"error": {"code": "REQUEST_NOT_FOUND"}})
+
+    def do_POST(self) -> None:  # noqa: N802
+        if self.path != "/v1/generate":
+            self._json(404, {"error": {"code": "REQUEST_NOT_FOUND"}})
+            return
+        length = int(self.headers.get("content-length", "0"))
+        body = json.loads(self.rfile.read(length))
+        self.server.requests.append(body)
+        tool = ((body.get("tools") or [{}])[0] or {}).get("name") or "submit_keywords"
+        self._json(
+            200,
+            {
+                "protocol_version": 1,
+                "request_id": body.get("request_id"),
+                "ok": True,
+                "result": {
+                    "kind": "structured",
+                    "arguments": {"keywords": ["live", "runtime"]},
+                    "text": None,
+                    "degraded": None,
+                    "json_valid": None,
+                    "stop_reason": "toolUse",
+                    "tool_name": tool,
+                    "tool_calls": 1,
+                    "agent_steps": 0,
+                },
+                "usage": {"input": 5, "output": 2, "total_tokens": 7},
+                "model": "live-model",
+                "provider": "provider-live",
+                "provider_request_id": "req_live",
+                "provider_status": 200,
+                "request_attempted": True,
+                "attempts": 1,
+                "agent_steps": 0,
+                "latency_ms": 3,
+            },
+        )
+
+    def log_message(self, *_args: Any) -> None:
+        pass
+
+
+class _FakeRuntimeServer:
+    def __init__(self) -> None:
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeRuntimeHandler)
+        self.server.daemon_threads = True
+        self.server.requests = []
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    @property
+    def requests(self) -> list[dict[str, Any]]:
+        return self.server.requests
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+
+def _runtime_settings_for_switch(tmp_path, runtime_url: str, *, mode: str = "mock") -> Settings:
+    return Settings(
+        mode=mode,
+        data_dir=tmp_path / "data",
+        log_dir=tmp_path / "logs",
+        llm_model="deepseek-v4.1-flash",
+        llm_base_url="https://provider.example/v1",
+        ai_runtime_base_url=runtime_url,
+        ai_runtime_token="runtime-token",
+    )
+
+
+async def test_mode_switch_rebuilds_the_client_and_generates_both_ways(tmp_path) -> None:
+    from app.ai.client import FakeAiRuntimeClient, HttpAiRuntimeClient
+
+    runtime = _FakeRuntimeServer()
+    settings = _runtime_settings_for_switch(tmp_path, runtime.url, mode="mock")
+    app = create_app(settings, token="review-token")
+    with app.state.db.session() as session:
+        session.add(Project(id="p1", name="项目"))
+    old_mock = app.state.ai_client
+    assert isinstance(old_mock, FakeAiRuntimeClient)
+
+    async with _http(app) as http:
+        live = await http.put("/api/v1/settings", json={"mode": "live"})
+        assert live.status_code == 200, live.text
+        assert settings.mode == "live"
+        assert isinstance(app.state.ai_client, HttpAiRuntimeClient)
+        assert app.state.gateway.ai_client is app.state.ai_client
+        assert old_mock.closed is True
+
+        result = await app.state.gateway.complete_structured(
+            "query_rewrite",
+            {"question": "feedback"},
+            alias_map={},
+            project_id="p1",
+        )
+        assert result["keywords"] == ["live", "runtime"]
+        assert result["_meta"]["provider_mode"] == "live"
+        assert runtime.requests and runtime.requests[-1]["stage"] == "query_rewrite"
+
+        served_before = len(runtime.requests)
+        old_http = app.state.ai_client
+        mock = await http.put("/api/v1/settings", json={"mode": "mock"})
+        assert mock.status_code == 200, mock.text
+        assert settings.mode == "mock"
+        assert isinstance(app.state.ai_client, FakeAiRuntimeClient)
+        assert not isinstance(app.state.ai_client, HttpAiRuntimeClient)
+        assert app.state.gateway.ai_client is app.state.ai_client
+        assert old_http._closed is True
+
+        offline = await app.state.gateway.complete_text_contract(
+            "chat_text",
+            {"question": "你好"},
+            project_id="p1",
+        )
+        assert offline["text"]
+        assert offline["_meta"]["provider_mode"] == "mock"
+        assert len(runtime.requests) == served_before
+    runtime.close()
+
+
+async def test_provider_switch_syncs_the_authoritative_provider_id(tmp_path) -> None:
+    from app.services.settings_store import load_runtime_settings
+
+    runtime = _FakeRuntimeServer()
+    settings = _runtime_settings_for_switch(tmp_path, runtime.url, mode="mock").model_copy(
+        update={"ai_runtime_provider_profile_id": "provider-old", "ai_runtime_config_revision": "cfg_old"}
+    )
+    app = create_app(settings, token="review-token")
+    with app.state.db.session() as session:
+        session.add(Project(id="p1", name="项目"))
+    payload = {**_provider_payload(), "mode": "mock", "config_revision": "cfg_new", "provider_id": "provider-new"}
+
+    async with _http(app) as http:
+        response = await http.put("/api/v1/settings/provider", json=payload)
+
+    assert response.status_code == 200, response.text
+    assert settings.llm_provider == "provider-new"
+    assert settings.ai_runtime_provider_profile_id == "provider-new"
+    assert settings.ai_runtime_config_revision == "cfg_new"
+
+    await app.state.gateway.complete_structured(
+        "query_rewrite",
+        {"question": "feedback"},
+        alias_map={},
+        project_id="p1",
+    )
+    request = app.state.ai_client.requests[-1]
+    assert request.provider_profile_id == "provider-new"
+    assert request.config_revision == "cfg_new"
+    assert not (request.provider_profile_id == "provider-old" and request.config_revision == "cfg_new")
+
+    with app.state.db.session() as session:
+        reloaded = Settings(mode="mock", data_dir=tmp_path / "reload", log_dir=tmp_path / "logs")
+        load_runtime_settings(session, reloaded)
+    assert reloaded.llm_provider == "provider-new"
+    assert reloaded.ai_runtime_provider_profile_id == "provider-new"
+    assert reloaded.ai_runtime_config_revision == "cfg_new"
+    runtime.close()
+
+
+class _BlockingClient:
+    """A runtime client whose only request blocks until the test releases it."""
+
+    def __init__(self, keywords: list[str], revision: str) -> None:
+        self.keywords = keywords
+        self.revision = revision
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.closed = False
+        self.request: Any = None
+
+    async def health(self) -> dict[str, Any]:
+        return {"status": "ready", "revision": self.revision, "capabilities": {"tools": True}}
+
+    async def close(self) -> None:
+        self.closed = True
+
+    async def generate(self, request: Any, **_kwargs: Any) -> Any:
+        self.request = request
+        self.started.set()
+        await self.release.wait()
+        return fake_structured_result({"keywords": self.keywords}, tool_name="submit_keywords")
+
+
+async def test_inflight_request_keeps_its_client_and_settings(tmp_path) -> None:
+    from app.llm.gateway import ModelGateway
+
+    settings = _runtime_settings_for_switch(tmp_path, "http://127.0.0.1:9", mode="mock").model_copy(
+        update={"ai_runtime_provider_profile_id": "provider-old", "ai_runtime_config_revision": "cfg_old"}
+    )
+    db = Database(settings)
+    db.migrate()
+    with db.session() as session:
+        session.add(Project(id="p1", name="项目"))
+    first = _BlockingClient(["old", "keywords"], "cfg_old")
+    second = _BlockingClient(["new", "keywords"], "cfg_new")
+    gateway = ModelGateway(settings, db, "token", ai_client=first)
+    try:
+        task = asyncio.create_task(
+            gateway.complete_structured("query_rewrite", {"question": "q"}, alias_map={}, project_id="p1")
+        )
+        await asyncio.wait_for(first.started.wait(), timeout=2)
+        settings.ai_runtime_provider_profile_id = "provider-new"
+        settings.ai_runtime_config_revision = "cfg_new"
+        await gateway.replace_runtime(second)
+        assert first.request.provider_profile_id == "provider-old"
+        assert first.request.config_revision == "cfg_old"
+        assert first.closed is False
+        first.release.set()
+        data = await asyncio.wait_for(task, timeout=2)
+        assert data["keywords"] == ["old", "keywords"]
+        assert first.closed is True
+        assert gateway.ai_client is second
+    finally:
+        db.dispose()
+
+
+# ---------------------------------------------------------------------------
+# offline runtime: replay authority and mock conformance
+# ---------------------------------------------------------------------------
+
+
+def _offline_runtime(tmp_path, mode: str = "mock") -> tuple[Settings, Database, Any]:
+    from app.ai.client import FakeAiRuntimeClient
+    from app.main import MockAiRuntimeClient
+
+    settings = Settings(
+        mode=mode,
+        data_dir=tmp_path / "data",
+        log_dir=tmp_path / "logs",
+        llm_model="offline-model",
+    )
+    db = Database(settings)
+    db.migrate()
+    with db.session() as session:
+        session.add(Project(id="p1", name="项目"))
+    runtime = MockAiRuntimeClient(settings)
+    assert isinstance(runtime, FakeAiRuntimeClient)
+    return settings, db, runtime
+
+
+async def test_replay_missing_fixture_fails_instead_of_falling_back(tmp_path) -> None:
+    from app.llm.gateway import ModelGateway
+
+    settings, db, runtime = _offline_runtime(tmp_path, mode="replay")
+    gateway = ModelGateway(settings, db, "token", ai_client=runtime)
+    try:
+        with pytest.raises(CoScienceError) as caught:
+            await gateway.complete_structured(
+                "query_rewrite", {"question": "feedback"}, alias_map={}, project_id="p1"
+            )
+    finally:
+        db.dispose()
+    assert caught.value.code == "INTERNAL_ERROR"
+    assert not (settings.data_dir / "replay" / "query_rewrite.json").exists()
+
+
+async def test_replay_uses_a_valid_fixture_and_rejects_a_bad_shape(tmp_path) -> None:
+    from app.llm.gateway import ModelGateway
+
+    settings, db, runtime = _offline_runtime(tmp_path, mode="replay")
+    replay = settings.data_dir / "replay"
+    replay.mkdir(parents=True, exist_ok=True)
+    gateway = ModelGateway(settings, db, "token", ai_client=runtime)
+    try:
+        (replay / "query_rewrite.json").write_text('{"keywords": ["replay", "answer"]}', encoding="utf-8")
+        data = await gateway.complete_structured(
+            "query_rewrite", {"question": "feedback"}, alias_map={}, project_id="p1"
+        )
+        assert data["keywords"] == ["replay", "answer"]
+
+        (replay / "query_rewrite.json").write_text("[1, 2, 3]", encoding="utf-8")
+        with pytest.raises(CoScienceError) as caught:
+            await gateway.complete_structured(
+                "query_rewrite", {"question": "feedback"}, alias_map={}, project_id="p1"
+            )
+        assert caught.value.code == "INTERNAL_ERROR"
+    finally:
+        db.dispose()
+
+
+def test_mock_paper_card_and_matrix_fixtures_use_contract_enums() -> None:
+    from app.ai.contracts import MATRIX_COMPARABILITY, STATEMENT_TYPES
+    from app.llm import mock_responses
+
+    card = mock_responses.paper_card(
+        {
+            "document_id": "doc1",
+            "paper_no": "P1",
+            "title": "P1",
+            "evidence": [{"alias": "E1", "text": "96 名参与者。"}],
+        }
+    )
+    assert len(card["summary_sentences"]) == 5
+    for sentence in card["summary_sentences"]:
+        assert sentence["statement_type"] in STATEMENT_TYPES
+        assert isinstance(sentence["verification_note"], str)
+
+    matrix = mock_responses.matrix(
+        {
+            "documents": [
+                {
+                    "document_id": "doc1",
+                    "paper_no": "P1",
+                    "evidence": [{"alias": "E1", "text": "结论一。", "source": "text"}],
+                },
+                {
+                    "document_id": "doc2",
+                    "paper_no": "P2",
+                    "evidence": [{"alias": "E2", "text": "结论二。", "source": "text"}],
+                },
+            ],
+            "dimensions": [
+                {"key": "main_conclusion", "label": "主要结论", "source": "text"},
+                {"key": "theory_method", "label": "理论与方法", "source": "text"},
+            ],
+        }
+    )
+    assert matrix["groups"], "the new matrix diff contract requires groups"
+    assert matrix["groups"] == matrix["difference_groups"]
+    for group in matrix["groups"]:
+        assert group["comparability"] in MATRIX_COMPARABILITY
+        assert group["relation"] == "genuine_difference"
+
+
+async def test_mock_fake_quote_is_rejected_by_l2(tmp_path) -> None:
+    from app.llm.gateway import ModelGateway
+
+    settings, db, runtime = _offline_runtime(tmp_path)
+    gateway = ModelGateway(settings, db, "token", ai_client=runtime)
+    payload = {
+        "question": "q",
+        "evidence": [{"alias": "E1", "document_id": "doc1", "text": "证据原文。"}],
+    }
+    try:
+        with pytest.raises(CoScienceError) as caught:
+            await gateway.run_agent(
+                "chat",
+                payload,
+                alias_map={"E1": "ev1"},
+                project_id="p1",
+                stream=True,
+                fault="fake_quote",
+            )
+    finally:
+        db.dispose()
+    assert caught.value.code == "MODEL_SCHEMA_VIOLATION"
+    violations = caught.value.detail.get("violations") or []
+    rejected = {field for item in violations for field in item.get("fields", [])}
+    assert {"quote", "page"} <= rejected
+
+
+async def test_mock_normal_answer_adapts_harmless_legacy_fields(tmp_path) -> None:
+    from app.llm.gateway import ModelGateway
+
+    settings, db, runtime = _offline_runtime(tmp_path)
+    gateway = ModelGateway(settings, db, "token", ai_client=runtime)
+    payload = {
+        "question": "q",
+        "evidence": [{"alias": "E1", "document_id": "doc1", "text": "证据原文。"}],
+    }
+    try:
+        data = await gateway.run_agent(
+            "chat",
+            payload,
+            alias_map={"E1": "ev1"},
+            project_id="p1",
+            stream=True,
+        )
+    finally:
+        db.dispose()
+    assert data["answer_status"] == "answered"
+    assert data["statements"] and data["statements"][0]["verification_note"] == ""
+    assert "schema_version" not in data and "used_document_ids" not in data
+
+
+async def test_mock_invalid_json_fault_is_a_runtime_error(tmp_path) -> None:
+    from app.llm.gateway import ModelGateway
+
+    settings, db, runtime = _offline_runtime(tmp_path)
+    gateway = ModelGateway(settings, db, "token", ai_client=runtime)
+    try:
+        with pytest.raises(CoScienceError) as caught:
+            await gateway.complete_structured(
+                "query_rewrite",
+                {"question": "feedback"},
+                alias_map={},
+                project_id="p1",
+                fault="invalid_json",
+            )
+    finally:
+        db.dispose()
+    assert caught.value.code == "MODEL_SCHEMA_VIOLATION"
+    assert caught.value.detail["reason"] == "invalid_json"
