@@ -1,0 +1,270 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { TaskDetail } from "../src/api/types";
+import { TasksPage } from "../src/features/tasks/TasksPage";
+import { TaskStatusBar } from "../src/features/workspace/TaskStatusBar";
+
+const apiMock = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
+
+vi.mock("../src/api/client", () => ({ api: apiMock }));
+vi.mock("../src/features/workspace/WorkspaceLayout", () => ({
+  useWorkspace: () => ({
+    project: { id: "prj_test", documents: [] },
+    refetch: () => {},
+  }),
+}));
+
+const TASK_ID = "task_1234567890";
+
+function listItem(overrides: Partial<{ state: string; units_completed: number; error_code: string | null }> = {}) {
+  return {
+    id: TASK_ID,
+    kind: "literature_review",
+    state: "partial",
+    units_completed: 4,
+    units_total: 6,
+    error_code: "MODEL_OUTPUT_TRUNCATED",
+    created_at: "2026-12-12T08:00:00Z",
+    ...overrides,
+  };
+}
+
+function taskDetail(overrides: Partial<TaskDetail> = {}): TaskDetail {
+  return {
+    id: TASK_ID,
+    project_id: "prj_test",
+    kind: "literature_review",
+    state: "partial",
+    provider_mode: "mock",
+    units_total: 6,
+    units_completed: 4,
+    error_code: "MODEL_OUTPUT_TRUNCATED",
+    error_message: "部分论文或阶段未完成；部分结果不计为完整成功。",
+    deadline_at: null,
+    created_at: "2026-12-12T08:00:00Z",
+    finished_at: "2026-12-12T08:10:00Z",
+    steps: [
+      {
+        id: "step_parse_1",
+        stage: "parse",
+        stage_label: "本地解析",
+        document_id: "doc_1",
+        paper_no: "P1",
+        state: "succeeded",
+        attempt: 1,
+        error_code: null,
+        error_message: null,
+        started_at: "2026-12-12T08:00:00Z",
+        finished_at: "2026-12-12T08:00:10Z",
+        detail: { reused: true },
+      },
+      {
+        id: "step_card_1",
+        stage: "card",
+        stage_label: "单篇精读",
+        document_id: "doc_1",
+        paper_no: "P1",
+        state: "failed",
+        attempt: 2,
+        error_code: "MODEL_OUTPUT_TRUNCATED",
+        error_message: "模型在输出最终回答前耗尽了输出预算。",
+        started_at: "2026-12-12T08:00:10Z",
+        finished_at: "2026-12-12T08:01:10Z",
+        detail: {
+          stage: "paper_card",
+          group_key: "summary",
+          finish_reason: "length",
+          attempts: 2,
+          reason: "tool_not_called",
+          provider_status: 504,
+          provider_message: "raw provider payload sk-live-secret",
+          api_key: "sk-live-secret",
+          headers: { authorization: "Bearer sk-live-secret" },
+          raw: { error: "payload" },
+        },
+      },
+      {
+        id: "step_matrix_1",
+        stage: "matrix",
+        stage_label: "观点矩阵",
+        document_id: null,
+        paper_no: null,
+        state: "succeeded",
+        attempt: 1,
+        error_code: null,
+        error_message: null,
+        started_at: "2026-12-12T08:01:10Z",
+        finished_at: "2026-12-12T08:02:10Z",
+        detail: {},
+      },
+      {
+        id: "step_card_2",
+        stage: "card",
+        stage_label: "单篇精读",
+        document_id: "doc_2",
+        paper_no: "P2",
+        state: "failed",
+        attempt: 1,
+        error_code: "MODEL_TIMEOUT",
+        error_message: "模型响应超时，可对该阶段单独重试。",
+        started_at: "2026-12-12T08:02:10Z",
+        finished_at: "2026-12-12T08:03:10Z",
+        detail: { provider_status: 504 },
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function renderPage(initial = "/p/prj_test/tasks") {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  const view = render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={[initial]} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <TasksPage />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  return { ...view, client };
+}
+
+function renderStatusBar() {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <TaskStatusBar projectId="prj_test" />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+beforeEach(() => {
+  apiMock.get.mockReset();
+  apiMock.post.mockReset();
+});
+
+describe("TasksPage actionable failures", () => {
+  it("shows the failed stage, paper, existing Chinese message, safe detail and recovery action", async () => {
+    apiMock.get.mockImplementation((path: string) => {
+      if (path === "/api/v1/tasks?project_id=prj_test") return Promise.resolve({ items: [listItem()] });
+      if (path === `/api/v1/tasks/${TASK_ID}`) return Promise.resolve(taskDetail());
+      return Promise.reject(new Error(`未 mock 的 GET：${path}`));
+    });
+    apiMock.post.mockResolvedValue({ task_id: TASK_ID, state: "pending" });
+
+    renderPage();
+    await userEvent.click(await screen.findByRole("button", { name: "查看原因" }));
+
+    const outcome = await screen.findByRole("region", { name: "任务结果" });
+    expect(within(outcome).getByText("部分完成")).toBeVisible();
+    expect(within(outcome).getByText("已完成 4/6 项")).toBeVisible();
+    expect(within(outcome).getByText(/已保留 本地解析 · 论文 P1/)).toBeVisible();
+    expect(within(outcome).getAllByText(/只重跑失败或未完成阶段/).length).toBeGreaterThan(0);
+
+    const failure = screen.getByRole("region", { name: "失败阶段与恢复动作" });
+    const card = within(failure).getByRole("article", { name: "单篇精读 · 论文 P1 失败" });
+    expect(within(card).getByText("论文 P1")).toBeVisible();
+    expect(within(card).getByText("模型在输出最终回答前耗尽了输出预算。")).toBeVisible();
+    expect(within(card).getByText("模型输出被截断")).toBeVisible();
+    expect(within(card).getByText(/降低思考强度或增大输出预算/)).toBeVisible();
+    expect(within(card).getByText("技术错误码与详情")).toBeVisible();
+    expect(within(card).getByText("MODEL_OUTPUT_TRUNCATED")).toBeInTheDocument();
+    const details = card.querySelector("details");
+    expect(details).not.toHaveAttribute("open");
+    await userEvent.click(within(card).getByText("技术错误码与详情"));
+    expect(details).toHaveAttribute("open");
+    expect(within(card).getByText("模型停止原因")).toBeVisible();
+    expect(within(card).getByText("length")).toBeVisible();
+    expect(within(card).getByText("尝试次数")).toBeVisible();
+    expect(within(card).getByText("2")).toBeVisible();
+
+    expect(document.body.textContent).not.toContain("sk-live-secret");
+    expect(document.body.textContent).not.toContain("provider_message");
+    expect(document.body.textContent).not.toContain("authorization");
+    expect(within(card).queryByText("本地解析")).not.toBeInTheDocument();
+
+    await userEvent.click(within(outcome).getByRole("button", { name: /从检查点恢复（保留已完成阶段）/ }));
+    await waitFor(() => expect(apiMock.post).toHaveBeenCalledWith(`/api/v1/tasks/${TASK_ID}/resume`, {}));
+  });
+
+  it("keeps completed stages visible and explains failed states without successful results", async () => {
+    const failed = taskDetail({
+      state: "failed",
+      units_completed: 0,
+      error_code: "DEADLINE_EXCEEDED",
+      error_message: "本轮时间预算已耗尽，未能产出任何论文卡片或矩阵。",
+      steps: [
+        {
+          id: "step_matrix_1",
+          stage: "matrix",
+          stage_label: "观点矩阵",
+          document_id: null,
+          paper_no: null,
+          state: "failed",
+          attempt: 1,
+          error_code: "DEADLINE_EXCEEDED",
+          error_message: "超出本轮时间预算。",
+          started_at: "2026-12-12T08:00:00Z",
+          finished_at: "2026-12-12T08:00:10Z",
+          detail: {},
+        },
+      ],
+    });
+    apiMock.get.mockImplementation((path: string) => {
+      if (path === "/api/v1/tasks?project_id=prj_test") {
+        return Promise.resolve({ items: [listItem({ state: "failed", units_completed: 0, error_code: "DEADLINE_EXCEEDED" })] });
+      }
+      if (path === `/api/v1/tasks/${TASK_ID}`) return Promise.resolve(failed);
+      return Promise.reject(new Error(`未 mock 的 GET：${path}`));
+    });
+
+    renderPage();
+    await userEvent.click(await screen.findByRole("button", { name: "查看原因" }));
+
+    const outcome = await screen.findByRole("region", { name: "任务结果" });
+    expect(within(outcome).getAllByText("失败").length).toBeGreaterThan(0);
+    expect(within(outcome).getByText(/本轮没有可复用的已完成阶段/)).toBeVisible();
+    expect(within(outcome).getByText(/减少论文数量或调高任务时间预算/)).toBeVisible();
+
+    const card = screen.getByRole("article", { name: "观点矩阵 失败" });
+    expect(within(card).getByText("项目级阶段")).toBeVisible();
+    expect(within(card).getByText("超出本轮时间预算。")).toBeVisible();
+    expect(within(card).getByText("DEADLINE_EXCEEDED")).toBeInTheDocument();
+  });
+});
+
+describe("TaskStatusBar actionable status copy", () => {
+  it("explains partial results, keeps the real progress and links to recovery", async () => {
+    apiMock.get.mockResolvedValue({ items: [listItem()] });
+    renderStatusBar();
+
+    expect(await screen.findByText("部分完成：已保留 4/6 项")).toBeVisible();
+    expect(screen.getByText("模型输出被截断")).toBeVisible();
+    expect(screen.getByText(/可降低思考强度后重试/)).toBeVisible();
+    expect(screen.getByRole("link", { name: "查看原因与恢复" })).toBeInTheDocument();
+    expect(screen.getAllByTitle("错误码：MODEL_OUTPUT_TRUNCATED").length).toBeGreaterThan(0);
+    expect(document.querySelector(".progress span")).toHaveStyle({ width: "67%" });
+  });
+
+  it("uses failure wording and next-step guidance for auth failures without raw codes", async () => {
+    apiMock.get.mockResolvedValue({
+      items: [listItem({ state: "failed", units_completed: 0, error_code: "MODEL_AUTH_FAILED" })],
+    });
+    renderStatusBar();
+
+    expect(await screen.findByText("生成失败：本轮尚未保留完成结果")).toBeVisible();
+    expect(screen.getByText("模型鉴权失败")).toBeVisible();
+    expect(screen.getByText(/检查模型密钥后重试/)).toBeVisible();
+    expect(screen.getByRole("link", { name: "查看原因与恢复" })).toBeInTheDocument();
+    expect(document.querySelector(".progress span")).toHaveStyle({ width: "0%" });
+    expect(screen.queryByText("MODEL_AUTH_FAILED")).not.toBeInTheDocument();
+  });
+});
