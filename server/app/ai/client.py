@@ -18,7 +18,18 @@ from typing import Any, Literal, Protocol
 import httpx
 
 from ..services.sse import SSEDecoder
-from .errors import AiRuntimeError, AiUsage, http_status_error, is_unknown_outcome, transport_error
+from .errors import (
+    MAX_COST_USD,
+    SQLITE_MAX_INT,
+    AiRuntimeError,
+    AiUsage,
+    http_status_error,
+    is_unknown_outcome,
+    sqlite_safe_cost,
+    sqlite_safe_int,
+    sqlite_safe_status,
+    transport_error,
+)
 
 PROTOCOL_VERSION = 1
 _CANCEL_GRACE_SECONDS = 2.0
@@ -135,14 +146,12 @@ class AiResult:
             model=str(payload.get("model") or request.model),
             provider=str(payload.get("provider") or request.provider_profile_id),
             provider_request_id=str(payload.get("provider_request_id") or "") or None,
-            provider_status=provider_status
-            if isinstance(provider_status, int) and not isinstance(provider_status, bool)
-            else None,
+            provider_status=sqlite_safe_status(provider_status),
             request_attempted=bool(requests) if isinstance(requests, bool) else True,
-            attempts=_int_or_zero(payload.get("attempts")),
-            agent_steps=_int_or_zero(payload.get("agent_steps") or result.get("agent_steps")),
-            latency_ms=_int_or_zero(payload.get("latency_ms")),
-            tool_calls=_int_or_zero(result.get("tool_calls")),
+            attempts=sqlite_safe_int(payload.get("attempts")),
+            agent_steps=sqlite_safe_int(payload.get("agent_steps") or result.get("agent_steps")),
+            latency_ms=sqlite_safe_int(payload.get("latency_ms")),
+            tool_calls=sqlite_safe_int(result.get("tool_calls")),
             reconciled=reconciled,
         )
 
@@ -164,16 +173,6 @@ class AiRuntimeClient(Protocol):
     async def model_limits(self) -> dict[str, Any]: ...
 
     async def close(self) -> None: ...
-
-
-def _int_or_zero(value: Any) -> int:
-    if isinstance(value, bool):
-        return 0
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return 0
-    return max(0, parsed)
 
 
 def _error_from_payload(
@@ -199,10 +198,10 @@ def _error_from_payload(
         retryable=bool(error.get("retryable")),
         detail=detail if isinstance(detail, dict) else {},
         request_attempted=bool(error.get("request_attempted", request_attempted)),
-        provider_status=status if isinstance(status, int) and not isinstance(status, bool) else None,
+        provider_status=sqlite_safe_status(status),
         usage=AiUsage.from_payload(usage_payload) if isinstance(usage_payload, dict) else None,
-        attempts=_int_or_zero(attempts),
-        latency_ms=_int_or_zero(latency),
+        attempts=sqlite_safe_int(attempts),
+        latency_ms=sqlite_safe_int(latency),
     )
 
 
@@ -781,6 +780,8 @@ def fake_text_result(
 
 
 __all__ = [
+    "MAX_COST_USD",
+    "SQLITE_MAX_INT",
     "AiRequest",
     "AiResult",
     "AiRuntimeClient",
@@ -793,4 +794,7 @@ __all__ = [
     "fake_structured_result",
     "fake_text_result",
     "is_unknown_outcome",
+    "sqlite_safe_cost",
+    "sqlite_safe_int",
+    "sqlite_safe_status",
 ]

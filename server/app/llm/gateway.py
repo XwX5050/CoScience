@@ -25,7 +25,14 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
-from ..ai.client import AiRequest, FakeAiRuntimeClient, is_unknown_outcome
+from ..ai.client import (
+    AiRequest,
+    FakeAiRuntimeClient,
+    is_unknown_outcome,
+    sqlite_safe_cost,
+    sqlite_safe_int,
+    sqlite_safe_status,
+)
 from ..ai.contracts import (
     REASONING_FROM_SETTINGS,
     ContractContext,
@@ -1432,18 +1439,69 @@ class ModelGateway:
         with self.db.session() as session:
             session.add(ModelCall(id=call_id, model_id=settings.llm_model, state="intent", **fields))
 
-    def _finish_call(self, call_id: str, **fields: Any) -> None:
-        # Ledger bookkeeping is observability, not part of the model result.
-        # A locked/closed SQLite handle must never replace the original error
-        # or turn an already-produced response into a failure.
+    _LEDGER_INT_FIELDS = (
+        "tokens_in",
+        "tokens_out",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "reasoning_tokens",
+        "attempt_count",
+        "agent_steps",
+        "latency_ms",
+    )
+    _TERMINAL_CALL_STATES = frozenset({"succeeded", "failed", "cancelled", "unknown"})
+
+    def _normalized_ledger_fields(self, fields: dict[str, Any]) -> dict[str, Any]:
+        """Keep every ledger numeric finite and SQLite signed-64 safe.
+
+        A malformed runtime envelope must never make a completed generation
+        look like it is still ``intent`` (SQLite raises on out-of-range ints
+        and the whole row update is rolled back).
+        """
+        normalized = dict(fields)
+        for key in self._LEDGER_INT_FIELDS:
+            if key in normalized:
+                normalized[key] = sqlite_safe_int(normalized[key])
+        if "cost_usd" in normalized:
+            normalized["cost_usd"] = sqlite_safe_cost(normalized["cost_usd"])
+        if "provider_status" in normalized:
+            normalized["provider_status"] = sqlite_safe_status(normalized["provider_status"])
+        if "request_attempted" in normalized:
+            normalized["request_attempted"] = bool(normalized["request_attempted"])
+        if normalized.get("state") == "intent":
+            # Finishing a call must always be terminal.
+            normalized["state"] = "unknown"
+        return normalized
+
+    def _update_call_once(self, call_id: str, fields: dict[str, Any]) -> bool | None:
+        """Apply one ledger update.
+
+        ``True`` = updated, ``False`` = the session opened but the write
+        failed (a terminal fallback is worth trying), ``None`` = no ledger
+        session could be created at all (a fallback cannot succeed).
+        """
         try:
-            with self.db.session() as session:
+            sessions = self.db.session()
+        except Exception as exc:
+            try:
+                log(
+                    "model.ledger_update_failed",
+                    level="error",
+                    call_id=call_id,
+                    error=f"{type(exc).__name__}: {exc}"[:300],
+                )
+            except Exception:
+                pass
+            return None
+        try:
+            with sessions as session:
                 row = session.get(ModelCall, call_id)
                 if row is None:
-                    return
+                    return True
                 for key, value in fields.items():
                     setattr(row, key, value)
-                row.finished_at = dt.datetime.now(dt.UTC)
+                row.finished_at = fields.get("finished_at") or dt.datetime.now(dt.UTC)
+            return True
         except Exception as exc:
             try:
                 log(
@@ -1455,6 +1513,34 @@ class ModelGateway:
             except Exception:
                 # Logging is also best-effort; it must not resurrect the
                 # failure this method exists to swallow.
+                pass
+            return False
+
+    def _finish_call(self, call_id: str, **fields: Any) -> None:
+        # Ledger bookkeeping is observability, not part of the model result.
+        # A locked/closed SQLite handle or a malformed numeric must never
+        # replace the original error or turn an already-produced response into
+        # a failure. If the full update fails, retry a minimal terminal state
+        # so a completed/failed generation cannot be left as ``intent``.
+        normalized = self._normalized_ledger_fields(dict(fields))
+        outcome = self._update_call_once(call_id, normalized)
+        if outcome is not False:
+            return
+        state = normalized.get("state")
+        fallback: dict[str, Any] = {
+            "state": state if state in self._TERMINAL_CALL_STATES else "unknown",
+        }
+        if normalized.get("error_code"):
+            fallback["error_code"] = normalized["error_code"]
+        if self._update_call_once(call_id, fallback):
+            try:
+                log(
+                    "model.ledger_terminal_fallback",
+                    level="warning",
+                    call_id=call_id,
+                    state=fallback["state"],
+                )
+            except Exception:
                 pass
 
 

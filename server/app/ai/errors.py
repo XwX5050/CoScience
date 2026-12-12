@@ -116,7 +116,8 @@ _SECRET_MARKERS: tuple[str, ...] = (
 _MAX_VIOLATIONS = 8
 _MAX_DETAIL_BYTES = 4096
 _MAX_COUNTER = 1_000_000
-_MAX_COST_USD = 1_000_000.0
+SQLITE_MAX_INT = 2**63 - 1
+MAX_COST_USD = 1_000_000.0
 _MAX_STATUS = 599
 
 # Key-aware credential lookup: remove separators and lowercase, so ``apiKey``,
@@ -150,6 +151,43 @@ _CREDENTIAL_ASSIGNMENT = re.compile(
 )
 
 
+def sqlite_safe_int(value: Any, *, maximum: int = SQLITE_MAX_INT) -> int:
+    """Non-negative integer that SQLite can always store; invalid/oversized -> 0."""
+    if isinstance(value, bool):
+        return 0
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if parsed < 0 or parsed > maximum:
+        return 0
+    return parsed
+
+
+def sqlite_safe_status(value: Any) -> int | None:
+    """Only a real HTTP status may reach the provider_status column."""
+    if isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if 100 <= parsed <= _MAX_STATUS else None
+
+
+def sqlite_safe_cost(value: Any) -> float | None:
+    """Finite, non-negative, bounded cost; anything else is NULL."""
+    if isinstance(value, bool):
+        return None
+    try:
+        cost = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if cost != cost or cost < 0 or cost > MAX_COST_USD:
+        return None
+    return cost
+
+
 @dataclass(frozen=True)
 class AiUsage:
     """Aggregated usage of one top-level runtime request (all attempts)."""
@@ -167,26 +205,19 @@ class AiUsage:
         if not isinstance(payload, dict):
             return cls()
 
-        def _int(key: str) -> int:
-            value = payload.get(key)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                return 0
-            return value
-
-        cost = payload.get("cost_usd")
-        if isinstance(cost, bool) or not isinstance(cost, (int, float)) or cost < 0:
-            cost = None
-        total = _int("total_tokens")
+        input_tokens = sqlite_safe_int(payload.get("input"))
+        output_tokens = sqlite_safe_int(payload.get("output"))
+        total = sqlite_safe_int(payload.get("total_tokens"))
         if not total:
-            total = _int("input") + _int("output")
+            total = min(input_tokens + output_tokens, SQLITE_MAX_INT)
         return cls(
-            input=_int("input"),
-            output=_int("output"),
-            cache_read=_int("cache_read"),
-            cache_write=_int("cache_write"),
-            reasoning=_int("reasoning"),
+            input=input_tokens,
+            output=output_tokens,
+            cache_read=sqlite_safe_int(payload.get("cache_read")),
+            cache_write=sqlite_safe_int(payload.get("cache_write")),
+            reasoning=sqlite_safe_int(payload.get("reasoning")),
             total_tokens=total,
-            cost_usd=float(cost) if cost is not None else None,
+            cost_usd=sqlite_safe_cost(payload.get("cost_usd")),
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -429,21 +460,11 @@ def _bounded_int(value: Any, *, maximum: int = _MAX_COUNTER) -> int:
 
 
 def _safe_provider_status(value: Any) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value if 100 <= value <= _MAX_STATUS else None
+    return sqlite_safe_status(value)
 
 
 def _safe_cost(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        cost = float(value)
-    except (OverflowError, ValueError):
-        return None
-    if cost != cost or cost < 0 or cost > _MAX_COST_USD:
-        return None
-    return cost
+    return sqlite_safe_cost(value)
 
 
 def _safe_usage(usage: Any) -> dict[str, Any]:

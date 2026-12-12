@@ -5,11 +5,13 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import json
+import math
 from collections.abc import Callable
 from typing import Any
 
 import httpx
 import pytest
+from sqlalchemy import event
 
 from app.ai.client import (
     AiResult,
@@ -28,6 +30,108 @@ from app.llm.gateway import ModelGateway
 from app.models import Base, ModelCall, Project
 
 CHAT_ARGUMENTS = {"answer_status": "answered", "statements": [], "uncertainties": []}
+SQLITE_MAX_INT = 2**63 - 1
+HUGE = 2**63
+
+
+def _set_path(payload: dict[str, Any], path: tuple[str, ...], value: Any) -> None:
+    target = payload
+    for key in path[:-1]:
+        child = target.get(key)
+        if not isinstance(child, dict):
+            child = {}
+            target[key] = child
+        target = child
+    target[path[-1]] = value
+
+
+def _http_success_envelope(request_id: str, path: tuple[str, ...] | None, value: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "protocol_version": 1,
+        "request_id": request_id,
+        "ok": True,
+        "result": {
+            "kind": "structured",
+            "arguments": {"keywords": ["反馈", "学习"]},
+            "text": None,
+            "degraded": None,
+            "stop_reason": "toolUse",
+            "tool_name": "submit_keywords",
+            "tool_calls": 1,
+            "agent_steps": 0,
+        },
+        "usage": {
+            "input": 10,
+            "output": 4,
+            "cache_read": 2,
+            "cache_write": 1,
+            "reasoning": 3,
+            "total_tokens": 17,
+            "cost_usd": 0.0001,
+        },
+        "model": "served-model",
+        "provider": "provider-deepseek",
+        "provider_request_id": "req_http",
+        "provider_status": 200,
+        "request_attempted": True,
+        "attempts": 1,
+        "agent_steps": 0,
+        "latency_ms": 12,
+        "config_revision": "cfg_7_a1b2",
+        "finish_reason": "toolUse",
+    }
+    if path is not None:
+        _set_path(payload, path, value)
+    return payload
+
+
+def _http_failure_envelope(request_id: str, path: tuple[str, ...] | None, value: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "protocol_version": 1,
+        "request_id": request_id,
+        "ok": False,
+        "error": {
+            "code": "RATE_LIMITED",
+            "message": "限流",
+            "retryable": True,
+            "detail": {"provider_status": 429, "retry_after_ms": 1000},
+            "request_attempted": True,
+            "provider_status": 429,
+            "usage": {
+                "input": 8,
+                "output": 0,
+                "cache_read": 1,
+                "cache_write": 0,
+                "reasoning": 0,
+                "total_tokens": 9,
+                "cost_usd": 0.0002,
+            },
+            "attempts": 2,
+            "latency_ms": 50,
+        },
+    }
+    if path is not None:
+        _set_path(payload, path, value)
+    return payload
+
+
+def _assert_safe_ledger_numbers(row: ModelCall) -> None:
+    for column in (
+        "tokens_in",
+        "tokens_out",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "reasoning_tokens",
+        "attempt_count",
+        "agent_steps",
+        "latency_ms",
+    ):
+        value = getattr(row, column)
+        assert isinstance(value, int) and 0 <= value <= SQLITE_MAX_INT
+    if row.cost_usd is not None:
+        assert math.isfinite(row.cost_usd) and 0 <= row.cost_usd <= 1_000_000
+    if row.provider_status is not None:
+        assert 100 <= row.provider_status <= 599
 
 
 class ScriptedFake(FakeAiRuntimeClient):
@@ -519,3 +623,153 @@ async def test_semaphore_is_released_after_failure(tmp_path) -> None:
     with pytest.raises(CoScienceError):
         await query_rewrite_call(gateway)
     assert gateway.semaphore._value == initial
+
+
+SUCCESS_NUMERIC_PATHS = [
+    ("usage.input", ("usage", "input")),
+    ("usage.output", ("usage", "output")),
+    ("usage.cache_read", ("usage", "cache_read")),
+    ("usage.cache_write", ("usage", "cache_write")),
+    ("usage.reasoning", ("usage", "reasoning")),
+    ("usage.total_tokens", ("usage", "total_tokens")),
+    ("usage.cost_usd", ("usage", "cost_usd")),
+    ("provider_status", ("provider_status",)),
+    ("attempts", ("attempts",)),
+    ("agent_steps", ("agent_steps",)),
+    ("latency_ms", ("latency_ms",)),
+]
+
+FAILURE_NUMERIC_PATHS = [
+    ("error.usage.input", ("error", "usage", "input")),
+    ("error.usage.output", ("error", "usage", "output")),
+    ("error.usage.cache_read", ("error", "usage", "cache_read")),
+    ("error.usage.cache_write", ("error", "usage", "cache_write")),
+    ("error.usage.reasoning", ("error", "usage", "reasoning")),
+    ("error.usage.total_tokens", ("error", "usage", "total_tokens")),
+    ("error.usage.cost_usd", ("error", "usage", "cost_usd")),
+    ("error.provider_status", ("error", "provider_status")),
+    ("error.attempts", ("error", "attempts")),
+    ("error.latency_ms", ("error", "latency_ms")),
+]
+
+
+@pytest.mark.parametrize(("label", "path"), SUCCESS_NUMERIC_PATHS, ids=[item[0] for item in SUCCESS_NUMERIC_PATHS])
+async def test_http_facade_normalizes_huge_success_numerics(tmp_path, label: str, path: tuple[str, ...]) -> None:
+    settings, db = make_env(tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        return httpx.Response(200, json=_http_success_envelope(body["request_id"], path, HUGE))
+
+    http_client = HttpAiRuntimeClient("http://127.0.0.1:9999", "token", transport=httpx.MockTransport(handler))
+    gateway = ModelGateway(settings, db, "token", ai_client=http_client)
+    data = await query_rewrite_call(gateway)
+    assert data["keywords"] == ["反馈", "学习"]
+    row = model_calls(db)[0]
+    assert row.state == "succeeded"
+    assert row.finished_at is not None
+    _assert_safe_ledger_numbers(row)
+    await http_client.close()
+
+
+@pytest.mark.parametrize(("label", "path"), FAILURE_NUMERIC_PATHS, ids=[item[0] for item in FAILURE_NUMERIC_PATHS])
+async def test_http_facade_normalizes_huge_failure_numerics(tmp_path, label: str, path: tuple[str, ...]) -> None:
+    settings, db = make_env(tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        return httpx.Response(200, json=_http_failure_envelope(body["request_id"], path, HUGE))
+
+    http_client = HttpAiRuntimeClient("http://127.0.0.1:9999", "token", transport=httpx.MockTransport(handler))
+    gateway = ModelGateway(settings, db, "token", ai_client=http_client)
+    with pytest.raises(CoScienceError) as caught:
+        await query_rewrite_call(gateway)
+    assert caught.value.code == "MODEL_RATE_LIMITED"
+    row = model_calls(db)[0]
+    assert row.state in {"failed", "unknown"}
+    assert row.finished_at is not None
+    _assert_safe_ledger_numbers(row)
+    await http_client.close()
+
+
+async def test_finish_bookkeeping_failure_keeps_the_generation_result(tmp_path, monkeypatch) -> None:
+    settings, db = make_env(tmp_path)
+    fake = ScriptedFake(
+        lambda request: fake_structured_result({"keywords": ["反馈", "学习"]}, tool_name="submit_keywords")
+    )
+    gateway = make_gateway(settings, db, fake)
+    real = gateway._update_call_once
+    calls: list[dict[str, Any]] = []
+
+    def flaky(call_id: str, fields: dict[str, Any]) -> bool:
+        calls.append(dict(fields))
+        if len(calls) == 1:
+            return False
+        return real(call_id, fields)
+
+    monkeypatch.setattr(gateway, "_update_call_once", flaky)
+    data = await query_rewrite_call(gateway)
+    assert data["keywords"] == ["反馈", "学习"]
+    row = model_calls(db)[0]
+    assert row.state == "succeeded"
+    assert row.finished_at is not None
+    assert len(calls) == 2
+    assert calls[1] == {"state": "succeeded"}
+
+
+async def test_finish_bookkeeping_failure_does_not_mask_the_runtime_error(tmp_path, monkeypatch) -> None:
+    settings, db = make_env(tmp_path)
+    fake = ScriptedFake(
+        lambda request: AiRuntimeError(
+            "RATE_LIMITED",
+            retryable=True,
+            request_attempted=True,
+            provider_status=429,
+            attempts=2,
+            latency_ms=1800,
+        )
+    )
+    gateway = make_gateway(settings, db, fake)
+    real = gateway._update_call_once
+    calls: list[dict[str, Any]] = []
+
+    def flaky(call_id: str, fields: dict[str, Any]) -> bool:
+        calls.append(dict(fields))
+        if len(calls) == 1:
+            return False
+        return real(call_id, fields)
+
+    monkeypatch.setattr(gateway, "_update_call_once", flaky)
+    with pytest.raises(CoScienceError) as caught:
+        await query_rewrite_call(gateway)
+    assert caught.value.code == "MODEL_RATE_LIMITED"
+    row = model_calls(db)[0]
+    assert row.state == "failed"
+    assert row.finished_at is not None
+    assert calls[1]["state"] == "failed"
+    assert calls[1]["error_code"] == "MODEL_RATE_LIMITED"
+
+
+async def test_real_ledger_write_error_falls_back_to_terminal_state(tmp_path) -> None:
+    settings, db = make_env(tmp_path)
+    fake = ScriptedFake(
+        lambda request: fake_structured_result({"keywords": ["反馈", "学习"]}, tool_name="submit_keywords")
+    )
+    gateway = make_gateway(settings, db, fake)
+    raised = {"once": False}
+
+    def fail_once(conn, cursor, statement, parameters, context, executemany):  # type: ignore[no-untyped-def]
+        if statement.lstrip().upper().startswith("UPDATE MODEL_CALLS") and not raised["once"]:
+            raised["once"] = True
+            raise RuntimeError("simulated ledger write failure")
+
+    event.listen(db.engine, "before_cursor_execute", fail_once)
+    try:
+        data = await query_rewrite_call(gateway)
+    finally:
+        event.remove(db.engine, "before_cursor_execute", fail_once)
+    assert raised["once"] is True
+    assert data["keywords"] == ["反馈", "学习"]
+    row = model_calls(db)[0]
+    assert row.state == "succeeded"
+    assert row.finished_at is not None
