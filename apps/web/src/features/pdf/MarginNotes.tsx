@@ -1,13 +1,8 @@
 import { memo, useEffect, useRef, useState, type FormEvent, type MouseEvent, type KeyboardEvent } from "react";
 import { api } from "../../api/client";
 import type { Annotation } from "../../api/types";
+import { FURNITURE_BLOCK_TYPES, readerBlockType, type ReaderBlock } from "./readingOrder";
 import "./margin-notes.css";
-
-interface ReaderBlock {
-  id: string;
-  text: string;
-  section: string | null;
-}
 
 interface ReaderAnnotation extends Annotation {
   locator?: { block_id?: string; evidence_ids?: string[] };
@@ -39,6 +34,40 @@ type PopoverElement = HTMLElement & {
   showPopover: (options?: { source: HTMLElement }) => void;
   hidePopover: () => void;
 };
+
+function isPlaceholder(type: string | null, text: string): boolean {
+  return (type === "table" || type === "equation") && !text.trim();
+}
+
+function blockContent(block: ReaderBlock, type: string | null) {
+  switch (type) {
+    case "heading":
+      return <h3 className="reader-subheading" data-block-type="heading">{block.text}</h3>;
+    case "table":
+      return <pre className="reader-table" data-block-type="table">{block.text}</pre>;
+    case "table_caption":
+    case "table_footnote":
+    case "figure_caption":
+    case "figure_footnote":
+      return <p className="reader-paragraph reader-caption" data-block-type={type}>{block.text}</p>;
+    case "equation":
+      return <pre className="reader-equation" data-block-type="equation">{block.text}</pre>;
+    case "code":
+      return <pre className="reader-code" data-block-type="code">{block.text}</pre>;
+    case "aside":
+      return <p className="reader-paragraph reader-aside" data-block-type="aside">{block.text}</p>;
+    case "footnote":
+      return <p className="reader-paragraph reader-footnote" data-block-type="footnote">{block.text}</p>;
+    case "list":
+      return <p className="reader-paragraph reader-list" data-block-type="list">{block.text}</p>;
+    case "reference":
+      return <p className="reader-paragraph reader-reference" data-block-type="reference">{block.text}</p>;
+    case "body":
+      return <p className="reader-paragraph" data-block-type="body">{block.text}</p>;
+    default:
+      return <p className="reader-paragraph">{block.text}</p>;
+  }
+}
 
 export const MarginNotes = memo(function MarginNotes({ paperId, pageIndex, blocks, annotations, evidenceByBlock, onCreated, heading }: Props) {
   const [notes, setNotes] = useState<ReaderAnnotation[]>(annotations);
@@ -135,49 +164,79 @@ export const MarginNotes = memo(function MarginNotes({ paperId, pageIndex, block
     }
   };
 
+  const visibleBlocks = blocks.filter((block) => {
+    const type = readerBlockType(block);
+    return type === null || !FURNITURE_BLOCK_TYPES.has(type);
+  });
+  const headingSections = new Set<string>();
+  let previousSection: string | null | undefined;
+
   return (
     <div className="reader-blocks">
-      {blocks.map((block, index) => {
+      {visibleBlocks.map((block, index) => {
+        const type = readerBlockType(block);
+        const structured = type !== null;
+        const isHeading = type === "heading";
+        const placeholder = isPlaceholder(type, block.text);
         const blockNotes = notes.filter((note) => noteBlock(note) === block.id);
         const editing = editingBlock === block.id;
         const headingText = heading === null ? null : heading ?? block.section ?? "正文";
+        const section = block.section ?? "";
         const showHeading =
           headingText !== null &&
-          (index === 0 || (heading === undefined && blocks[index - 1].section !== block.section));
+          (heading !== undefined
+            ? index === 0
+            : !placeholder &&
+              !isHeading &&
+              (index === 0 || previousSection !== block.section) &&
+              !(structured && headingSections.has(section)));
+        previousSection = block.section;
+        if (structured && isHeading && section) headingSections.add(section);
         return (
           <section className="reader-section" key={block.id}>
             {showHeading ? <h2>{headingText}</h2> : null}
-            <div
-              className={`paragraph-block${blockNotes.length ? " has-notes" : ""}${editing ? " is-editing" : ""}`}
-              data-paragraph-key={block.id}
-              tabIndex={0}
-              onContextMenu={(event) => openMenu(event, block.id)}
-              onKeyDown={(event) => openMenuWithKeyboard(event, block.id)}
-            >
-              <p className="reader-paragraph">{block.text}</p>
-              <div className="paragraph-notes" aria-label="段旁批注">
-                {blockNotes.map((note) => (
-                  <article className="margin-note" key={note.id} data-note-id={note.id}>
-                    <div className="margin-note-head">
-                      <span className="annotation-marker" aria-label={`笔记 ${noteNumber(note)}`}>{noteNumber(note)}</span>
-                      <span className="margin-note-label">批注</span>
-                    </div>
-                    <p>{note.comment}</p>
-                  </article>
-                ))}
-                {editing ? (
-                  <form className="margin-note-form" onSubmit={(event) => void save(event)}>
-                    <label htmlFor={`note-input-${block.id}`}>添加批注</label>
-                    <textarea id={`note-input-${block.id}`} value={draft} required autoFocus placeholder="写下对这段内容的理解…" onChange={(event) => setDraft(event.target.value)} />
-                    {error ? <span className="error-block" role="alert">{error}</span> : null}
-                    <div>
-                      <button className="btn btn-ghost btn-sm" type="button" onClick={() => { setEditingBlock(null); setDraft(""); setError(null); }}>取消</button>
-                      <button className="btn btn-primary btn-sm" type="submit" disabled={saving || !draft.trim()}>{saving ? "保存中…" : "保存"}</button>
-                    </div>
-                  </form>
-                ) : null}
+            {placeholder ? (
+              <div
+                className="reader-block-placeholder"
+                data-placeholder-key={block.id}
+                data-block-type={type ?? undefined}
+                aria-disabled="true"
+              >
+                {type === "equation" ? "公式未能识别" : "表格未能提取文本"}
               </div>
-            </div>
+            ) : (
+              <div
+                className={`paragraph-block${blockNotes.length ? " has-notes" : ""}${editing ? " is-editing" : ""}`}
+                data-paragraph-key={block.id}
+                tabIndex={0}
+                onContextMenu={(event) => openMenu(event, block.id)}
+                onKeyDown={(event) => openMenuWithKeyboard(event, block.id)}
+              >
+                {blockContent(block, type)}
+                <div className="paragraph-notes" aria-label="段旁批注">
+                  {blockNotes.map((note) => (
+                    <article className="margin-note" key={note.id} data-note-id={note.id}>
+                      <div className="margin-note-head">
+                        <span className="annotation-marker" aria-label={`笔记 ${noteNumber(note)}`}>{noteNumber(note)}</span>
+                        <span className="margin-note-label">批注</span>
+                      </div>
+                      <p>{note.comment}</p>
+                    </article>
+                  ))}
+                  {editing ? (
+                    <form className="margin-note-form" onSubmit={(event) => void save(event)}>
+                      <label htmlFor={`note-input-${block.id}`}>添加批注</label>
+                      <textarea id={`note-input-${block.id}`} value={draft} required autoFocus placeholder="写下对这段内容的理解…" onChange={(event) => setDraft(event.target.value)} />
+                      {error ? <span className="error-block" role="alert">{error}</span> : null}
+                      <div>
+                        <button className="btn btn-ghost btn-sm" type="button" onClick={() => { setEditingBlock(null); setDraft(""); setError(null); }}>取消</button>
+                        <button className="btn btn-primary btn-sm" type="submit" disabled={saving || !draft.trim()}>{saving ? "保存中…" : "保存"}</button>
+                      </div>
+                    </form>
+                  ) : null}
+                </div>
+              </div>
+            )}
           </section>
         );
       })}
