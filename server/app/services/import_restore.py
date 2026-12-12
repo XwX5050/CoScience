@@ -1195,6 +1195,7 @@ def _insert_validated(
                 block_no=block_no,
                 reading_order=block_no,
                 kind="text",
+                block_type=None,
                 bbox_json=item["bbox"],
                 char_start=0,
                 char_end=0,

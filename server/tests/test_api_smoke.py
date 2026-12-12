@@ -6,6 +6,7 @@ import pathlib
 
 import httpx
 
+from app.parsing.block_semantics import BLOCK_TYPES
 from tests.conftest import import_corpus, wait_task
 
 
@@ -76,7 +77,8 @@ def test_import_parse_and_geometry(client: httpx.Client, project: dict, corpus: 
     for block in payload["blocks"]:
         assert len(block["bbox"]) == 4
         assert all(0.0 <= v <= 1.0 for v in block["bbox"])
-    assert payload["text_source"] == "mineru_hybrid"
+        assert block["block_type"] in BLOCK_TYPES
+    assert payload["text_source"] == "mineru_native"
 
     ranged = client.get(f"/api/v1/documents/{document['document_id']}/file", headers={"Range": "bytes=0-99"})
     assert ranged.status_code == 206

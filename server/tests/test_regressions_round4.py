@@ -107,7 +107,12 @@ def test_reparse_updates_current_evidence_location_and_keeps_revision(client, li
     with db.session() as session:
         document = session.get(Document, document_id)
         parsed = parse_pdf_file(document.stored_path)
-    block = next(b for page in parsed["pages"] for b in page["blocks"] if b["text"].strip())
+    block = next(
+        b
+        for page in parsed["pages"]
+        for b in page["blocks"]
+        if b["indexed"] and b["text"].strip()
+    )
     x0, y0, x1, y1 = block["bbox"]
     block["bbox"] = [min(x0 + 0.01, 0.95), min(y0 + 0.01, 0.95), min(x1 + 0.01, 0.99), min(y1 + 0.01, 0.99)]
     with db.session() as session:
@@ -381,40 +386,44 @@ def test_not_reported_with_search_hits_is_flagged(client, live_server, corpus) -
     assert any(check.hit_count > 0 for check in checks)
 
 
-def test_unexpected_turn_exception_marks_failed(client, live_server, corpus) -> None:
+def test_unexpected_turn_exception_marks_failed(client, live_server, corpus, monkeypatch) -> None:
     from tests.conftest import wait_task
 
     project_id, docs = _project_docs(client, corpus, "异常兜底", 1)
     analyze = client.post(f"/api/v1/projects/{project_id}/analyze", json={"document_ids": docs}).json()
     wait_task(client, analyze["task_id"])
     gateway = live_server["app"].state.gateway
+    calls: list[tuple[tuple, dict]] = []
 
     async def explode(*args, **kwargs):  # type: ignore[no-untyped-def]
+        calls.append((args, kwargs))
         raise RuntimeError("boom")
 
-    original = gateway.complete_json
-    gateway.complete_json = explode  # type: ignore[assignment]
-    try:
-        conversation = client.post("/api/v1/conversations", json={"global": True, "project_id": project_id}).json()
-        turn = client.post(
-            f"/api/v1/conversations/{conversation['id']}/turns",
-            json={"question": "P1 的结论？", "project_id": project_id, "scope": {}},
-        ).json()
-        import time
+    # Chat now runs on the AI-runtime agent contract; an unexpected exception
+    # escaping ``run_agent`` must still fail the turn instead of leaving it
+    # streaming. ``monkeypatch`` restores the gateway after the test.
+    monkeypatch.setattr(gateway, "run_agent", explode)
 
-        deadline = time.time() + 20
-        message = None
-        while time.time() < deadline:
-            items = client.get(f"/api/v1/conversations/{conversation['id']}/messages?limit=100").json()["items"]
-            message = next((item for item in items if item["run_id"] == turn["run_id"] and item["role"] == "assistant"), None)
-            if message and message["status"] != "streaming":
-                break
-            time.sleep(0.15)
-        assert message and message["status"] == "failed", message
-        turn_row = client.get(f"/api/v1/conversations/{conversation['id']}/turns?status=failed").json()["items"]
-        assert any(item["id"] == turn["turn_id"] for item in turn_row)
-    finally:
-        gateway.complete_json = original  # type: ignore[assignment]
+    conversation = client.post("/api/v1/conversations", json={"global": True, "project_id": project_id}).json()
+    turn = client.post(
+        f"/api/v1/conversations/{conversation['id']}/turns",
+        json={"question": "P1 的结论？", "project_id": project_id, "scope": {}},
+    ).json()
+    import time
+
+    deadline = time.time() + 20
+    message = None
+    while time.time() < deadline:
+        items = client.get(f"/api/v1/conversations/{conversation['id']}/messages?limit=100").json()["items"]
+        message = next((item for item in items if item["run_id"] == turn["run_id"] and item["role"] == "assistant"), None)
+        if message and message["status"] != "streaming":
+            break
+        time.sleep(0.15)
+    assert calls, "chat must exercise the run_agent contract"
+    assert calls[0][0] and calls[0][0][0] in {"chat", "understanding"}, calls[0][0]
+    assert message and message["status"] == "failed", message
+    turn_row = client.get(f"/api/v1/conversations/{conversation['id']}/turns?status=failed").json()["items"]
+    assert any(item["id"] == turn["turn_id"] for item in turn_row)
 
 
 def test_real_two_column_paper_search_keeps_columns_separate(client) -> None:
