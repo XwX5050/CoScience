@@ -158,6 +158,53 @@ def _routing_size(routing: dict[str, Any]) -> int:
     return len(json.dumps(routing, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
+def test_rotated_routing_persists_ocr_parse_mode(runtime) -> None:
+    db, settings = runtime
+    project_id = _project(db)
+    document_id = _document(db, project_id)
+    routing = {
+        "version": "tiered-1",
+        "probe_version": "probe-1",
+        "mineru_version": "4.2.3",
+        "adapter_version": PARSER_VERSION,
+        "document_route": "rotated",
+        "counts": {"native": 0, "structured": 0, "ocr": 0, "standard": 0, "rotated": 1, "unavailable": 0},
+        "page_routes": ["rotated"],
+        "chunks": [{"id": "c0", "pages": [0], "tier": "standard", "parse_mode": "ocr", "duration_ms": 1200}],
+        "pages": [
+            {
+                "page_index": 0,
+                "route": "rotated",
+                "reasons": ["rotated_document"],
+                "chunk_id": "c0",
+                "tables": 0,
+                "equations": 0,
+                "escalated_to": None,
+                "arbitration": None,
+            }
+        ],
+        "warnings": {},
+        "truncated": False,
+    }
+
+    stored = _routing_for(document_id, db, settings, _parsed(routing=routing))
+    assert stored["document_route"] == "rotated"
+    assert stored["chunks"] == [
+        {"id": "c0", "pages": [0], "tier": "standard", "parse_mode": "ocr", "duration_ms": 1200}
+    ]
+    assert stored["pages"] == [
+        {
+            "page_index": 0,
+            "route": "rotated",
+            "reasons": ["rotated_document"],
+            "chunk_id": "c0",
+            "tables": 0,
+            "equations": 0,
+        }
+    ]
+    assert stored["truncated"] is False
+
+
 def test_parse_artifact_records_routing_metadata(runtime) -> None:
     db, settings = runtime
     project_id = _project(db)

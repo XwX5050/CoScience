@@ -340,21 +340,30 @@ def test_parser_version_has_one_source_and_checkpoint_identity_is_unchanged(runt
         assert f"-{PARSER_MAJOR}-0-0-" in evidence.id
 
 
-def test_reparse_across_version_bump_preserves_history_and_human_decisions(runtime) -> None:
+@pytest.mark.parametrize(
+    ("old_parser_name", "old_version", "old_major", "old_text_source"),
+    [
+        ("mineru", "4.2.3-adapter-3", 2, "mineru_hybrid"),
+        ("pdfplumber", "1.2", 1, "text_layer"),
+    ],
+    ids=["mineru-adapter-3", "pdfplumber-legacy"],
+)
+def test_reparse_across_version_bump_preserves_history_and_human_decisions(
+    runtime, old_parser_name: str, old_version: str, old_major: int, old_text_source: str
+) -> None:
     db, settings = runtime
     project_id = _project(db)
     document_id = _document(db, project_id)
-    old_version = "4.2.3-adapter-3"
     alpha, beta = "Alpha quote stays.", "Beta quote disappears."
-    alpha_id = build_evidence_id(project_id, document_id, 0, 0, alpha, parser_major=2)
-    beta_id = build_evidence_id(project_id, document_id, 0, 1, beta, parser_major=2)
+    alpha_id = build_evidence_id(project_id, document_id, 0, 0, alpha, parser_major=old_major)
+    beta_id = build_evidence_id(project_id, document_id, 0, 1, beta, parser_major=old_major)
 
     with db.session() as session:
         session.add(
             ParseRun(
                 id="pr_old",
                 document_id=document_id,
-                parser_name="mineru",
+                parser_name=old_parser_name,
                 parser_version=old_version,
                 quality="good",
                 text_layer_ratio=1.0,
@@ -372,7 +381,7 @@ def test_reparse_across_version_bump_preserves_history_and_human_decisions(runti
                 height=792.0,
                 rotation=0,
                 text=f"{alpha}\n{beta}",
-                text_source="mineru_hybrid",
+                text_source=old_text_source,
             )
         )
         session.flush()
@@ -485,7 +494,7 @@ def test_reparse_across_version_bump_preserves_history_and_human_decisions(runti
 
     with db.session() as session:
         before = documents_query.page_payload(session, document_id, 0)
-        assert before["text_source"] == "mineru_hybrid", "the old parse stays readable before the reparse"
+        assert before["text_source"] == old_text_source, "the old parse stays readable before the reparse"
 
     new_alpha, new_gamma = "Alpha quote stays.", "Gamma quote is new."
     parsed = _page_payload([new_alpha, new_gamma], ["body", "body"])
@@ -507,8 +516,18 @@ def test_reparse_across_version_bump_preserves_history_and_human_decisions(runti
         assert old_beta.superseded_by is None
 
         # Old run, page and artifact rows are retained; only current flags move.
-        assert session.get(ParseRun, "pr_old") is not None
-        assert session.get(Page, "pg_old") is not None
+        old_run = session.get(ParseRun, "pr_old")
+        assert old_run is not None
+        assert old_run.parser_name == old_parser_name
+        assert old_run.parser_version == old_version
+        old_page = session.get(Page, "pg_old")
+        assert old_page is not None and old_page.text_source == old_text_source
+        old_blocks = session.execute(
+            select(Block).where(Block.document_id == document_id, Block.id.in_(["blk_old_alpha", "blk_old_beta"]))
+        ).scalars().all()
+        assert len(old_blocks) == 2
+        assert {block.block_type for block in old_blocks} == {None}
+        assert all(block.char_start is not None and block.char_end is not None for block in old_blocks)
         old_artifact = session.get(Artifact, "art_old")
         assert old_artifact is not None
         assert old_artifact.is_current is False
@@ -518,11 +537,20 @@ def test_reparse_across_version_bump_preserves_history_and_human_decisions(runti
 
         runs = session.execute(select(ParseRun).where(ParseRun.document_id == document_id)).scalars().all()
         assert {run.parser_version for run in runs} == {old_version, PARSER_VERSION}
+        new_run = next(run for run in runs if run.parser_version == PARSER_VERSION)
+        assert new_run.parser_name == "mineru"
+        assert old_alpha.id.startswith("EV-") and f"-{old_major}-0-" in old_alpha.id
+        assert old_beta.id.startswith("EV-") and f"-{old_major}-0-" in old_beta.id
         new_evidence = session.execute(
             select(Evidence).where(Evidence.document_id == document_id, Evidence.state == "active")
         ).scalars().all()
         assert {row.quote_raw for row in new_evidence} == {new_alpha, new_gamma}
         assert all(f"-{PARSER_MAJOR}-0-" in row.id for row in new_evidence)
+        assert all(row.parser_version == PARSER_VERSION for row in new_evidence)
+        new_blocks = session.execute(
+            select(Block).where(Block.document_id == document_id, Block.block_type.is_not(None))
+        ).scalars().all()
+        assert {block.block_type for block in new_blocks} == {"body"}
 
         document = session.get(Document, document_id)
         assert document is not None and document.status == "parsed"
