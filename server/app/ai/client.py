@@ -166,6 +166,7 @@ class AiRuntimeClient(Protocol):
         on_text_delta: Callable[[str], bool | None] | None = None,
         on_tool_delta: Callable[[str], None] | None = None,
         on_reset: Callable[[], None] | None = None,
+        on_start: Callable[[dict[str, Any]], None] | None = None,
     ) -> AiResult: ...
 
     async def health(self) -> dict[str, Any]: ...
@@ -283,6 +284,7 @@ class HttpAiRuntimeClient:
         on_text_delta: Callable[[str], bool | None] | None = None,
         on_tool_delta: Callable[[str], None] | None = None,
         on_reset: Callable[[], None] | None = None,
+        on_start: Callable[[dict[str, Any]], None] | None = None,
     ) -> AiResult:
         if self._closed:
             raise transport_error(request_attempted=False)
@@ -301,6 +303,7 @@ class HttpAiRuntimeClient:
             "on_text_delta": on_text_delta,
             "on_tool_delta": on_tool_delta,
             "on_reset": on_reset,
+            "on_start": on_start,
         }
         if cancel_event is None:
             return await self._generate_once(request, callbacks)
@@ -400,6 +403,7 @@ class HttpAiRuntimeClient:
         on_text_delta = callbacks.get("on_text_delta")
         on_tool_delta = callbacks.get("on_tool_delta")
         on_reset = callbacks.get("on_reset")
+        on_start = callbacks.get("on_start")
         decoder = SSEDecoder()
         terminal: AiResult | None = None
         error: AiRuntimeError | None = None
@@ -428,6 +432,10 @@ class HttpAiRuntimeClient:
                     data = _event_data(frame.data)
                     if event == "start":
                         degraded = str(data.get("degraded") or "") or degraded
+                        if on_start is not None:
+                            # ``effective_mode`` is authoritative for the whole
+                            # request: the runtime decides it before any delta.
+                            on_start(data)
                     elif event == "text_delta":
                         delta = str(data.get("delta") or "")
                         text_parts.append(delta)
@@ -551,6 +559,37 @@ class HttpAiRuntimeClient:
             request_attempted=True,
         )
 
+    # -- startup reconciliation -----------------------------------------
+    async def reconcile(self, request_id: str) -> dict[str, Any]:
+        """Read ``GET /v1/requests/{id}`` for a request whose outcome is unknown.
+
+        Used once at startup for ledger intents that were dispatched by a
+        previous process. It never re-sends generation; any transport/HTTP
+        failure is raised as ``AiRuntimeError`` so the caller keeps ``unknown``.
+        """
+        if not self.token:
+            raise AiRuntimeError(
+                "SIDECAR_UNAVAILABLE",
+                message="本地 AI runtime 未配置请求令牌。",
+                detail={},
+                request_attempted=False,
+            )
+        try:
+            async with asyncio.timeout(_RECONCILE_TIMEOUT_SECONDS):
+                response = await self._http().get(
+                    f"/v1/requests/{request_id}",
+                    headers=self._headers(),
+                    timeout=httpx.Timeout(connect=2.0, write=2.0, read=2.0, pool=2.0),
+                )
+        except (httpx.HTTPError, TimeoutError) as exc:
+            raise transport_error(request_attempted=False) from exc
+        if response.status_code >= 400:
+            raise http_status_error(response.status_code, _body_or_none(response))
+        payload = _decode_body(response.content)
+        if not payload:
+            raise AiRuntimeError("INTERNAL", detail={"reason": "reconcile_envelope"}, request_attempted=False)
+        return payload
+
     # -- health ----------------------------------------------------------
     async def health(self) -> dict[str, Any]:
         try:
@@ -615,6 +654,7 @@ class FakeScript:
     tool_deltas: tuple[str, ...] = ()
     resets: int = 0
     on_generate: Callable[[AiRequest], None] | None = None
+    start: dict[str, Any] | None = None
 
 
 class FakeAiRuntimeClient:
@@ -650,6 +690,7 @@ class FakeAiRuntimeClient:
         tool_deltas: Iterable[str] = (),
         resets: int = 0,
         on_generate: Callable[[AiRequest], None] | None = None,
+        start: Mapping[str, Any] | None = None,
     ) -> None:
         self._scripts[request_id] = FakeScript(
             result=result,
@@ -658,6 +699,7 @@ class FakeAiRuntimeClient:
             tool_deltas=tuple(tool_deltas),
             resets=resets,
             on_generate=on_generate,
+            start=dict(start) if start is not None else None,
         )
 
     async def generate(
@@ -669,6 +711,7 @@ class FakeAiRuntimeClient:
         on_text_delta: Callable[[str], bool | None] | None = None,
         on_tool_delta: Callable[[str], None] | None = None,
         on_reset: Callable[[], None] | None = None,
+        on_start: Callable[[dict[str, Any]], None] | None = None,
     ) -> AiResult:
         self.requests.append(request)
         if cancel_event is not None and cancel_event.is_set():
@@ -689,6 +732,9 @@ class FakeAiRuntimeClient:
             if cancel_event is not None and cancel_event.is_set():
                 raise AiRuntimeError("ABORTED", detail={"cancel_reason": "user"}, request_attempted=True)
             raise AiRuntimeError("INTERNAL", detail={"reason": "fake_missing_script"}, request_attempted=True)
+        start_event = script.start if script.start is not None else self._synthesized_start(request)
+        if on_start is not None and start_event is not None:
+            on_start(dict(start_event))
         for _ in range(script.resets):
             if on_reset is not None:
                 on_reset()
@@ -703,6 +749,23 @@ class FakeAiRuntimeClient:
         if script.result is not None:
             return script.result
         raise AiRuntimeError("INTERNAL", detail={"reason": "fake_empty_script"}, request_attempted=True)
+
+    def _synthesized_start(self, request: AiRequest) -> dict[str, Any]:
+        """Mirror the runtime's own precheck for scripts that omit ``start``."""
+        capabilities = self._health.get("capabilities")
+        capabilities = capabilities if isinstance(capabilities, dict) else {}
+        tools = capabilities.get("tools", True) is not False
+        effective = "json_text" if request.mode in {"structured", "agent"} and not tools else request.mode
+        return {
+            "request_id": request.request_id,
+            "stage": request.stage,
+            "mode": request.mode,
+            "effective_mode": effective,
+            "degraded": "json_text" if effective == "json_text" and request.mode != "json_text" else None,
+            "model": request.model,
+            "provider": request.provider_profile_id,
+            "config_revision": request.config_revision,
+        }
 
     async def cancel(self, request_id: str, *, reason: str = "user") -> dict[str, Any]:
         self.cancellations.append((request_id, reason))

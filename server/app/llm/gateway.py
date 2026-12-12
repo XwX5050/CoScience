@@ -147,6 +147,105 @@ def _as_aware(value: dt.datetime) -> dt.datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=dt.UTC)
 
 
+class _ProvisionalChannels:
+    """Bind exactly one provisional channel for a streaming answer.
+
+    ``start.effective_mode`` is authoritative: the runtime decides it before
+    the first delta, and the gateway switches the channel when ``start``
+    arrives. The cached runtime capability only pre-selects the channel until
+    then, so neither path depends on a stale health snapshot. ``text_delta``
+    and ``tool_call_delta`` can never both feed the provisional answer: a
+    tool-path preamble stays invisible, and the degraded JSON path keeps
+    streaming even though it has no tool call to extract.
+    """
+
+    def __init__(
+        self,
+        mode: str,
+        *,
+        on_text: Callable[[str], bool | None] | None,
+        on_tool: Callable[[str], None] | None,
+        on_reset: Callable[[], None] | None,
+    ) -> None:
+        self.mode = mode
+        self._on_text = on_text
+        self._on_tool = on_tool
+        self._on_reset = on_reset
+        self.fed: str | None = None
+
+    def begin(self, start: dict[str, Any]) -> None:
+        """Adopt the runtime's effective mode; it precedes every delta."""
+        mode = start.get("effective_mode") if isinstance(start, dict) else None
+        if mode in {"agent", "json_text", "text"}:
+            self.mode = str(mode)
+        self.fed = None
+
+    def text(self, delta: str) -> bool | None:
+        if self.mode not in {"json_text", "text"} or self._on_text is None:
+            return None
+        self.fed = "text"
+        return self._on_text(delta)
+
+    def tool(self, delta: str) -> None:
+        if self.mode != "agent" or self._on_tool is None:
+            return
+        self.fed = "tool"
+        self._on_tool(delta)
+
+    def reset(self) -> None:
+        self.fed = None
+        if self._on_reset is not None:
+            self._on_reset()
+
+
+def runtime_snapshot(
+    settings: Settings,
+    health: dict[str, Any] | None = None,
+    *,
+    status: str | None = None,
+) -> dict[str, Any]:
+    """The public, secret-free runtime view returned by settings/readiness."""
+    capabilities = health.get("capabilities") if isinstance(health, dict) else None
+    capabilities = capabilities if isinstance(capabilities, dict) else {}
+    if status is None:
+        status = "ready" if isinstance(health, dict) and health.get("status") == "ready" else "degraded"
+    return {
+        "status": status,
+        "revision": str((health or {}).get("revision") or settings.ai_runtime_config_revision or ""),
+        "model": str((health or {}).get("model") or settings.llm_model or ""),
+        "key_configured": bool((health or {}).get("key_configured")),
+        "tools": bool(capabilities.get("tools")),
+        "strict_json_schema": bool(capabilities.get("strict_json_schema")),
+    }
+
+
+def _user_content(stage: str, payload: dict[str, Any]) -> str:
+    """The model-facing user turn for one contract request.
+
+    Ordinary conversation is written as natural text; every evidence stage
+    keeps the canonical ``{task, payload}`` envelope so aliases, document ids
+    and group keys stay machine-readable.
+    """
+    if stage != "chat_text":
+        return canonical({"task": stage, "payload": payload})
+    question = str(payload.get("question") or "").strip()
+    summary = str(payload.get("conversation_summary") or "").strip()
+    project = payload.get("project") if isinstance(payload.get("project"), dict) else {}
+    parts: list[str] = []
+    if summary:
+        parts.append(f"最近对话：\n{summary}")
+    if project:
+        state = "已有本地文献" if project.get("has_documents") else "还没有本地文献"
+        direction = str(project.get("research_direction") or "").strip()
+        line = f"当前项目状态：{state}"
+        if direction:
+            line += f"；研究方向：{direction}"
+        parts.append(line)
+    if question:
+        parts.append(f"用户刚刚说：{question}")
+    return "\n\n".join(parts) or canonical({"task": stage, "payload": payload})
+
+
 def _failure_state(code: str, request_attempted: bool) -> str:
     if code == "CANCELLED":
         return "cancelled"
@@ -180,6 +279,59 @@ class ModelGateway:
         self.ai_client = ai_client
         self.semaphore = asyncio.Semaphore(max(1, settings.llm_max_concurrency))
         self.replay_adapter = ReplayAdapter(settings.data_dir / "replay")
+        # Capabilities decide the one provisional channel a chat request may
+        # use; they are refreshed from the runtime's health view.
+        self.capabilities: dict[str, Any] = {}
+        self.limits: dict[str, Any] = {}
+        self._capabilities_loaded = False
+        self._capabilities_revision = ""
+
+    def apply_runtime_health(self, health: dict[str, Any] | None) -> None:
+        capabilities = (health or {}).get("capabilities")
+        self.capabilities = dict(capabilities) if isinstance(capabilities, dict) else {}
+        limits = (health or {}).get("limits")
+        self.limits = dict(limits) if isinstance(limits, dict) else {}
+        self._capabilities_loaded = True
+        self._capabilities_revision = str((health or {}).get("revision") or "")
+
+    async def refresh_runtime(self) -> dict[str, Any]:
+        """Probe the runtime and return the public snapshot for settings/ready."""
+        if self.ai_client is None:
+            return runtime_snapshot(self.settings, status="unavailable")
+        try:
+            health = await self.ai_client.health()
+        except AiRuntimeError:
+            self.capabilities = {}
+            self._capabilities_loaded = True
+            self._capabilities_revision = ""
+            return runtime_snapshot(self.settings, status="degraded")
+        self.apply_runtime_health(health)
+        return runtime_snapshot(self.settings, health)
+
+    async def _ensure_capabilities(self) -> None:
+        """Load capabilities once, and again after the runtime revision moves."""
+        revision = self.settings.ai_runtime_config_revision
+        if self.ai_client is None:
+            return
+        if self._capabilities_loaded and self._capabilities_revision == revision:
+            return
+        try:
+            health = await self.ai_client.health()
+        except Exception:  # noqa: BLE001 - a probe must never fail a generation
+            self._capabilities_loaded = True
+            self.capabilities = {}
+            self._capabilities_revision = revision
+            return
+        self.apply_runtime_health(health)
+        if not self._capabilities_revision:
+            # Health may not name a revision (mock/replay); keep the loaded
+            # flag but re-probe when the settings revision changes.
+            self._capabilities_revision = revision
+
+    def _provisional_mode(self, contract: GenerationContract) -> str:
+        if contract.mode != "agent":
+            return contract.mode
+        return "json_text" if self.capabilities.get("tools") is False else "agent"
 
     # -- routing ---------------------------------------------------------
     def resolve_target(self, settings: Settings | None = None) -> tuple[str, str]:
@@ -814,6 +966,7 @@ class ModelGateway:
         group_key: str = "",
         deadline_at: dt.datetime | None = None,
         cancel_event: asyncio.Event | None = None,
+        fault: str | None = None,
         on_text_delta: Callable[[str], bool | None] | None = None,
         on_tool_delta: Callable[[str], None] | None = None,
         on_reset: Callable[[], None] | None = None,
@@ -833,6 +986,7 @@ class ModelGateway:
             group_key=group_key,
             deadline_at=deadline_at,
             cancel_event=cancel_event,
+            fault=fault,
             on_text_delta=on_text_delta,
             on_tool_delta=on_tool_delta,
             on_reset=on_reset,
@@ -855,6 +1009,7 @@ class ModelGateway:
         group_key: str = "",
         deadline_at: dt.datetime | None = None,
         cancel_event: asyncio.Event | None = None,
+        fault: str | None = None,
         on_text_delta: Callable[[str], bool | None] | None = None,
         on_tool_delta: Callable[[str], None] | None = None,
         on_reset: Callable[[], None] | None = None,
@@ -874,6 +1029,7 @@ class ModelGateway:
             group_key=group_key,
             deadline_at=deadline_at,
             cancel_event=cancel_event,
+            fault=fault,
             on_text_delta=on_text_delta,
             on_tool_delta=on_tool_delta,
             on_reset=on_reset,
@@ -895,6 +1051,7 @@ class ModelGateway:
         group_key: str = "",
         deadline_at: dt.datetime | None = None,
         cancel_event: asyncio.Event | None = None,
+        fault: str | None = None,
         on_text_delta: Callable[[str], bool | None] | None = None,
         on_tool_delta: Callable[[str], None] | None = None,
         on_reset: Callable[[], None] | None = None,
@@ -916,6 +1073,7 @@ class ModelGateway:
             group_key=group_key,
             deadline_at=deadline_at,
             cancel_event=cancel_event,
+            fault=fault,
             on_text_delta=on_text_delta,
             on_tool_delta=on_tool_delta,
             on_reset=on_reset,
@@ -988,6 +1146,7 @@ class ModelGateway:
         group_key: str,
         deadline_at: dt.datetime | None,
         cancel_event: asyncio.Event | None,
+        fault: str | None,
         on_text_delta: Callable[[str], bool | None] | None,
         on_tool_delta: Callable[[str], None] | None,
         on_reset: Callable[[], None] | None,
@@ -1023,7 +1182,7 @@ class ModelGateway:
                 retryable=False,
             )
         system_prompt = contract.system_prompt(contract_context) + (("\n" + extra_system) if extra_system else "")
-        messages = [{"role": "user", "content": canonical({"task": contract.stage, "payload": payload})}]
+        messages = [{"role": "user", "content": _user_content(contract.stage, payload)}]
         prompt_hash = hashlib.sha256((system_prompt + canonical(messages)).encode("utf-8")).hexdigest()
         request_hash = hashlib.sha256(canonical(messages).encode("utf-8")).hexdigest()
 
@@ -1056,6 +1215,25 @@ class ModelGateway:
             raise CoScienceError("CANCELLED")
         timeout_ms, deadline_limited = self._contract_timeout(deadline_at, contract.timeout_seconds)
         self._enforce_deadline(contract.stage, project_id, deadline_at)
+
+        channels: _ProvisionalChannels | None = None
+        if contract.mode in {"agent", "text", "json_text"} and (on_text_delta or on_tool_delta or on_reset):
+            await self._ensure_capabilities()
+            channels = _ProvisionalChannels(
+                self._provisional_mode(contract),
+                on_text=on_text_delta,
+                on_tool=on_tool_delta,
+                on_reset=on_reset,
+            )
+
+        metadata: dict[str, Any] = {"group_key": contract_context.group_key, "trace_id": run_id or ""}
+        if fault:
+            # Mock/replay fault injection only; the live runtime ignores it.
+            metadata["fault"] = fault
+        if contract.stage == "chat_text":
+            # The user turn is natural text, so the mock/replay runtime gets the
+            # structured payload it needs through metadata instead.
+            metadata["chat_text_payload"] = payload
 
         acquired = False
         try:
@@ -1092,7 +1270,7 @@ class ModelGateway:
                     if contract.mode == "agent"
                     else None
                 ),
-                metadata={"group_key": contract_context.group_key, "trace_id": run_id or ""},
+                metadata=metadata,
                 stream=bool(stream) if contract.mode in {"agent", "text", "json_text"} else False,
             )
 
@@ -1123,9 +1301,10 @@ class ModelGateway:
                     ai_request,
                     deadline_at=deadline_at,
                     cancel_event=cancel_event,
-                    on_text_delta=on_text_delta,
-                    on_tool_delta=on_tool_delta,
-                    on_reset=on_reset,
+                    on_text_delta=channels.text if channels is not None else None,
+                    on_tool_delta=channels.tool if channels is not None else None,
+                    on_reset=channels.reset if channels is not None else None,
+                    on_start=channels.begin if channels is not None else None,
                 )
             except AiRuntimeError as exc:
                 mapped = map_runtime_error(exc, deadline_limited=deadline_limited)

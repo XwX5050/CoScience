@@ -17,7 +17,6 @@ from ..errors import CoScienceError
 from ..ids import new_id
 from ..llm.gateway import ModelGateway
 from ..llm.smalltalk import is_smalltalk_question
-from ..llm.streaming import StatementTextStream
 from ..models import (
     Conversation,
     Document,
@@ -37,6 +36,7 @@ from .evidence import AliasMap, citation_direction_warning, clean_and_validate
 from .numeric import rationale, verify_numbers
 from .query_rewrite import rewrite_question
 from .retrieval import search_rrf
+from .streaming_text import StatementTextStream
 from .vector_index import vector_rank
 
 
@@ -873,17 +873,35 @@ async def _run_turn(db: Database, gateway: ModelGateway, settings: Settings, tur
             label="正在生成回答 · 引用核验中",
         )
     try:
-        raw = await gateway.complete_json(
-            stage=stage,
-            payload=payload,
-            alias_map=alias_map.as_dict(),
-            project_id=project_id,
-            run_id=turn.run_id,
-            fault=fault,
-            cancel_event=cancel_event,
-            on_text_delta=provisional.feed if provisional is not None else None,
-            on_text_reset=provisional.reset if provisional is not None else None,
-        )
+        if kind == "understanding":
+            raw = await gateway.run_agent(
+                "understanding",
+                payload,
+                alias_map=alias_map.as_dict(),
+                project_id=project_id,
+                stream=False,
+                run_id=turn.run_id,
+                fault=fault,
+                cancel_event=cancel_event,
+            )
+        else:
+            # The gateway binds exactly one provisional channel from the
+            # runtime's effective mode: tool arguments for the tool path, plain
+            # JSON text when the provider has no tool support. Both callbacks
+            # are offered; the gateway never feeds both.
+            raw = await gateway.run_agent(
+                "chat",
+                payload,
+                alias_map=alias_map.as_dict(),
+                project_id=project_id,
+                stream=True,
+                run_id=turn.run_id,
+                fault=fault,
+                cancel_event=cancel_event,
+                on_tool_delta=provisional.feed if provisional is not None else None,
+                on_text_delta=provisional.feed if provisional is not None else None,
+                on_reset=provisional.reset if provisional is not None else None,
+            )
     except CoScienceError as exc:
         prefix = provisional.text if provisional is not None else ""
         if provisional is not None:
@@ -1277,15 +1295,15 @@ async def _run_smalltalk_turn(
         label="正在生成回答",
     )
     try:
-        raw = await gateway.complete_text(
-            stage="chat_text",
-            payload=payload,
+        raw = await gateway.complete_text_contract(
+            "chat_text",
+            payload,
             project_id=project_id or "",
             run_id=run_id,
             fault=fault,
             cancel_event=cancel_event,
             on_text_delta=provisional.feed,
-            on_text_reset=provisional.reset,
+            on_reset=provisional.reset,
         )
     except CoScienceError as exc:
         prefix = provisional.text

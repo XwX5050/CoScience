@@ -167,19 +167,28 @@ def test_model_request_rejected_is_defined_by_errors_catalog_alone() -> None:
 
 
 def test_provider_rejection_keeps_model_request_rejected_mapping() -> None:
+    from app.ai.errors import AiRuntimeError, map_runtime_error
     from app.errors import ERROR_CATALOG
-    from app.llm.transport import provider_error
 
     status, message, retryable = ERROR_CATALOG["MODEL_REQUEST_REJECTED"]
     assert status == 422
     assert retryable is False
     assert message
 
-    error = provider_error(400, '{"error": {"message": "Invalid request"}}', "openai-chat")
+    error = map_runtime_error(
+        AiRuntimeError(
+            "PROVIDER_REJECTED",
+            detail={"provider_message": "Invalid request"},
+            request_attempted=True,
+            provider_status=400,
+        )
+    )
     assert error.code == "MODEL_REQUEST_REJECTED"
     assert error.http_status == 422
     assert error.retryable is False
-    assert "Invalid request" in error.message
+    assert error.detail["runtime_code"] == "PROVIDER_REJECTED"
+    # Provider text is never echoed into the user-visible problem.
+    assert "Invalid request" not in error.message
 
 
 # ---------------------------------------------------------------------------

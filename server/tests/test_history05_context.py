@@ -51,14 +51,23 @@ class _Gateway:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
 
-    async def complete_json(self, **kwargs: Any) -> dict[str, Any]:
-        self.calls.append(kwargs)
-        if kwargs["stage"] == "query_rewrite":
+    def _record(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> str:
+        stage = contract if isinstance(contract, str) else contract.stage
+        self.calls.append({"stage": stage, "payload": payload, **kwargs})
+        return stage
+
+    async def complete_structured(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        stage = self._record(contract, payload, **kwargs)
+        if stage == "query_rewrite":
             return {"keywords": ["feedback"], "_meta": {"model_call_id": "mc_rewrite", "provider_mode": "mock"}}
+        raise AssertionError(f"unexpected structured stage: {stage}")
+
+    async def run_agent(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        self._record(contract, payload, **kwargs)
         return {"statements": [], "_meta": {"model_call_id": "mc_chat", "provider_mode": "mock"}}
 
-    async def complete_text(self, **kwargs: Any) -> dict[str, Any]:
-        self.calls.append(kwargs)
+    async def complete_text_contract(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        self._record(contract, payload, **kwargs)
         return {
             "text": "你好！我是 CoScience。",
             "_meta": {"model_call_id": "mc_smalltalk", "provider_mode": "mock"},
@@ -349,8 +358,9 @@ async def test_query_rewrite_includes_bounded_history() -> None:
         def __init__(self) -> None:
             self.kwargs: dict[str, Any] = {}
 
-        async def complete_json(self, **kwargs: Any) -> dict[str, Any]:
-            self.kwargs = kwargs
+        async def complete_structured(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+            self.contract = contract
+            self.kwargs = {"payload": payload, **kwargs}
             return {"keywords": ["feedback", "scaffold"], "_meta": {"model_call_id": "mc_rewrite"}}
 
     gateway = RecordingRewriteGateway()

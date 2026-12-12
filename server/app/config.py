@@ -55,6 +55,15 @@ class Settings(BaseSettings):
     llm_stream_enabled: bool = True
     llm_stream_max_bytes: int = 8 * 1024 * 1024
 
+    # Local AI runtime wiring. Only the loopback base URL, request token and
+    # non-secret provider metadata live here; provider keys stay in the OS
+    # keychain and are injected into the runtime by the desktop shell.
+    ai_runtime_base_url: str = ""
+    ai_runtime_token: str = ""
+    ai_runtime_config_revision: str = ""
+    ai_runtime_provider_profile_id: str = ""
+    ai_runtime_required: bool = True
+
     vector_search: bool = False
     embedding_model_dir: pathlib.Path | None = None
     embedding_model: str = "BAAI/bge-small-zh-v1.5"
@@ -111,8 +120,29 @@ class Settings(BaseSettings):
         return "/mock/" in url or url.endswith("/mock") or url.endswith("/mock/v1")
 
     @property
+    def ai_runtime_is_mock(self) -> bool:
+        url = (self.ai_runtime_base_url or "").strip().rstrip("/").lower()
+        return "/mock/" in url or url.endswith("/mock") or url.endswith("/mock/v1")
+
+    @property
+    def ai_runtime_configured(self) -> bool:
+        """The loopback runtime can be addressed and names a model."""
+        return bool(
+            self.ai_runtime_base_url.strip()
+            and self.ai_runtime_token.strip()
+            and self.llm_model.strip()
+            and not self.ai_runtime_is_mock
+        )
+
+    @property
     def live_configured(self) -> bool:
-        return bool(self.llm_api_key and self.llm_base_url and self.llm_model and not self.is_mock_endpoint)
+        """Whether a live model can be called with the current wiring.
+
+        New contract calls only need the local AI runtime. While the legacy
+        adapter path still serves the stages that have not migrated, a
+        key-based configuration is also accepted so those stages keep working.
+        """
+        return bool(self.ai_runtime_configured or (self.llm_api_key and self.llm_base_url and self.llm_model and not self.is_mock_endpoint))
 
 
 @lru_cache

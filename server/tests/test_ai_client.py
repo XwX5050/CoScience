@@ -752,3 +752,157 @@ def test_ai_usage_from_payload_is_tolerant() -> None:
     assert usage.cache_read == 3
     assert usage.total_tokens == 0
     assert usage.cost_usd == 0.0
+
+
+async def test_stream_reports_start_before_any_delta() -> None:
+    chunks = [
+        sse(
+            "start",
+            {
+                "request_id": "air_custom_1",
+                "stage": "chat",
+                "mode": "agent",
+                "effective_mode": "json_text",
+                "degraded": "json_text",
+                "model": "m",
+                "provider": "p",
+                "config_revision": "cfg_1",
+            },
+        ),
+        sse("text_delta", {"request_id": "air_custom_1", "delta": '{"answer_status"'}),
+        sse(
+            "done",
+            {
+                "request_id": "air_custom_1",
+                "ok": True,
+                "result": {"kind": "text", "text": '{"answer_status":"answered"}', "stop_reason": "stop"},
+                "usage": {"input": 3, "output": 2, "total_tokens": 5},
+                "model": "m",
+                "provider": "p",
+                "request_attempted": True,
+                "attempts": 1,
+                "latency_ms": 5,
+            },
+        ),
+    ]
+    routes = Routes()
+    routes.generator = lambda request: httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, stream=ChunkStream(chunks)
+    )
+    client = client_for(routes)
+    order: list[tuple[str, str]] = []
+    result = await client.generate(
+        make_request(request_id="air_custom_1", stage="chat", mode="agent", stream=True),
+        deadline_at=None,
+        cancel_event=None,
+        on_start=lambda data: order.append(("start", str(data.get("effective_mode")))),
+        on_text_delta=lambda delta: order.append(("text", delta)) or True,
+        on_tool_delta=lambda delta: order.append(("tool", delta)),
+    )
+    assert order[0] == ("start", "json_text")
+    assert order[1] == ("text", '{"answer_status"')
+    assert all(kind != "tool" for kind, _ in order)
+    assert result.degraded == "json_text"
+    await client.close()
+
+
+async def test_error_as_first_event_never_reports_start() -> None:
+    chunks = [
+        sse(
+            "error",
+            {
+                "request_id": "air_custom_1",
+                "ok": False,
+                "error": {
+                    "code": "STRICT_SCHEMA_UNSUPPORTED",
+                    "message": "不支持",
+                    "retryable": False,
+                    "detail": {},
+                    "request_attempted": False,
+                    "provider_status": None,
+                    "attempts": 0,
+                    "latency_ms": 0,
+                },
+            },
+        )
+    ]
+    routes = Routes()
+    routes.generator = lambda request: httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, stream=ChunkStream(chunks)
+    )
+    client = client_for(routes)
+    starts: list[dict[str, object]] = []
+    with pytest.raises(AiRuntimeError):
+        await client.generate(
+            make_request(stream=True, mode="agent"),
+            deadline_at=None,
+            cancel_event=None,
+            on_start=starts.append,
+        )
+    assert starts == []
+    await client.close()
+
+
+async def test_fake_client_reports_the_effective_mode_from_start() -> None:
+    fake = FakeAiRuntimeClient()
+    fake.queue(
+        "air_custom_1",
+        start={"effective_mode": "json_text", "degraded": "json_text"},
+        text_deltas=['{"answer_status":"answered"}'],
+        result=fake_text_result('{"answer_status":"answered"}'),
+    )
+    starts: list[dict[str, object]] = []
+    texts: list[str] = []
+    await fake.generate(
+        make_request(mode="agent", stream=True),
+        deadline_at=None,
+        cancel_event=None,
+        on_start=starts.append,
+        on_text_delta=lambda delta: texts.append(delta) or True,
+    )
+    assert starts[0]["effective_mode"] == "json_text"
+    assert texts == ['{"answer_status":"answered"}']
+
+
+async def test_fake_client_synthesizes_start_from_its_capabilities() -> None:
+    with_tools = FakeAiRuntimeClient()
+    with_tools.queue("air_custom_1", result=fake_structured_result({"keywords": ["a", "b"]}, tool_name="submit_keywords"))
+    starts: list[dict[str, object]] = []
+    await with_tools.generate(make_request(mode="agent"), deadline_at=None, cancel_event=None, on_start=starts.append)
+    assert starts[0]["effective_mode"] == "agent"
+
+    without_tools = FakeAiRuntimeClient(health={"status": "ready", "capabilities": {"tools": False}})
+    without_tools.queue("air_custom_1", result=fake_text_result('{"keywords":["a","b"]}'))
+    starts = []
+    await without_tools.generate(make_request(mode="agent"), deadline_at=None, cancel_event=None, on_start=starts.append)
+    assert starts[0]["effective_mode"] == "json_text"
+    assert starts[0]["degraded"] == "json_text"
+
+
+async def test_reconcile_reads_the_request_state_without_regenerating() -> None:
+    routes = Routes()
+    routes.reconcile = lambda request: httpx.Response(
+        200,
+        json={
+            "state": "completed",
+            "result": {"kind": "structured", "arguments": {"keywords": ["a", "b"]}},
+            "usage": {"input": 4, "output": 2, "total_tokens": 6},
+            "request_attempted": True,
+        },
+    )
+    client = client_for(routes)
+    payload = await client.reconcile("air_custom_1")
+    assert payload["state"] == "completed"
+    assert [call[1] for call in routes.calls] == ["/v1/requests/air_custom_1"]
+    assert routes.generate_calls == []
+    await client.close()
+
+
+async def test_reconcile_without_a_token_never_connects() -> None:
+    routes = Routes()
+    client = HttpAiRuntimeClient(BASE, "", transport=httpx.MockTransport(routes))
+    with pytest.raises(AiRuntimeError) as caught:
+        await client.reconcile("air_custom_1")
+    assert caught.value.code == "SIDECAR_UNAVAILABLE"
+    assert routes.calls == []
+    await client.close()

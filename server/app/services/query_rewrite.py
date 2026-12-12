@@ -49,19 +49,14 @@ async def rewrite_question(
     if history:
         payload["conversation_summary"] = history[:MAX_CONTEXT_CHARS]
     try:
-        data = await gateway.complete_json(
-            stage="query_rewrite",
-            payload=payload,
+        data = await gateway.complete_structured(
+            "query_rewrite",
+            payload,
             alias_map={},
             project_id=project_id,
             run_id=run_id,
             deadline_at=deadline_at,
             cancel_event=cancel_event,
-            extra_system=(
-                "只输出 JSON {\"keywords\": [...]}，2-6 个简短检索关键词或短语。"
-                "不得包含答案、数字（用户问题中没有的数字）、页码、Evidence ID 或解释。"
-                "可以把中文研究问题中的通用词翻译成英文检索词。"
-            ),
         )
         meta = data.pop("_meta", {})
         raw = data.get("keywords")

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import datetime as dt
+import json
 import os
 import secrets
 import tempfile
@@ -16,14 +18,31 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy import select
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from .ai.client import (
+    PROTOCOL_VERSION,
+    AiRequest,
+    AiResult,
+    AiRuntimeError,
+    AiUsage,
+    FakeAiRuntimeClient,
+    HttpAiRuntimeClient,
+    fake_structured_result,
+    fake_text_result,
+    sqlite_safe_int,
+    sqlite_safe_status,
+)
+from .ai.errors import map_runtime_error
 from .api.mock_stub import router as mock_router
 from .api.v1.router import api_router
 from .config import Settings, get_settings
 from .db import Database, ensure_fts
 from .errors import CoScienceError, catalog_for_frontend
-from .llm.gateway import ModelGateway
+from .llm import mock_responses
+from .llm.gateway import ModelGateway, runtime_snapshot
+from .models import ModelCall
 from .observability import TRACE_ID, configure, log
 from .parsing import pool as parse_pool
 from .parsing.pool import shutdown_pool
@@ -51,6 +70,312 @@ def _request_trace(request: Request) -> str | None:
     return getattr(request.state, "trace_id", None) or TRACE_ID.get()
 
 
+def _conform(value: Any, schema: dict[str, Any] | None) -> Any:
+    """Shape a Mock payload like the contract schema the runtime would follow.
+
+    Mock builders still carry a legacy ``schema_version`` and extra keys; the
+    contract schema is strict, so the offline runtime presents the same shape a
+    real model is constrained to. A required field the builder omits gets its
+    type's empty default; fault values still flow through to validation.
+    """
+    if not isinstance(schema, dict):
+        return value
+    if isinstance(schema.get("enum"), list):
+        return value
+    kind = schema.get("type")
+    if kind == "object" or isinstance(schema.get("properties"), dict):
+        source = value if isinstance(value, dict) else {}
+        properties = schema.get("properties") or {}
+        required = schema.get("required") or []
+        result: dict[str, Any] = {}
+        for key, prop in properties.items():
+            if key in source:
+                result[key] = _conform(source[key], prop)
+            elif key in required:
+                result[key] = _conform(None, prop)
+        return result
+    if kind == "array":
+        items = schema.get("items") or {}
+        return [_conform(item, items) for item in value] if isinstance(value, list) else []
+    if kind == "string" and value is None:
+        return ""
+    if kind == "number" and value is None:
+        return 0
+    if kind == "boolean" and value is None:
+        return False
+    if kind == "object" and value is None:
+        return {}
+    return value
+
+
+def _mock_payload(request: AiRequest) -> dict[str, Any]:
+    for message in request.messages:
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+        try:
+            parsed = json.loads(content)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict) and isinstance(parsed.get("payload"), dict):
+            return parsed["payload"]
+    payload = request.metadata.get("chat_text_payload")
+    return payload if isinstance(payload, dict) else {}
+
+
+async def _sleep_with_cancel(seconds: float, cancel_event: asyncio.Event | None) -> None:
+    try:
+        if cancel_event is None:
+            await asyncio.sleep(seconds)
+            return
+        await asyncio.wait_for(cancel_event.wait(), timeout=seconds)
+    except TimeoutError:
+        return
+    raise AiRuntimeError("ABORTED", detail={"cancel_reason": "user"}, request_attempted=True)
+
+
+class MockAiRuntimeClient(FakeAiRuntimeClient):
+    """Offline runtime for mock/replay (design §9.6).
+
+    It returns the same ``AiResult``/``AiRuntimeError`` shapes as the HTTP
+    client, backed by the deterministic Mock builders or replay fixtures, so
+    unit tests, E2E and benchmarks keep working without a runtime process or a
+    key. It is never selected in a live deployment.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        super().__init__(
+            mode=settings.mode,
+            health={
+                "status": "ready",
+                "protocol_version": PROTOCOL_VERSION,
+                "revision": settings.ai_runtime_config_revision or None,
+                "model": settings.llm_model,
+                "key_configured": True,
+                "capabilities": {
+                    "tools": True,
+                    "strict_json_schema": False,
+                    "reasoning": True,
+                    "streaming": True,
+                    "agent": True,
+                    "max_concurrency": settings.llm_max_concurrency,
+                },
+                "limits": {"context_window": 128000, "max_output_tokens": settings.llm_max_output_tokens},
+            },
+        )
+        self.settings = settings
+
+    def _build(self, request: AiRequest, fault: str | None) -> dict[str, Any]:
+        if self.mode == "replay":
+            path = self.settings.data_dir / "replay" / f"{request.stage}.json"
+            if path.exists():
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    return loaded
+                if isinstance(loaded, str):
+                    try:
+                        parsed = json.loads(loaded)
+                    except ValueError:
+                        parsed = None
+                    return parsed if isinstance(parsed, dict) else {"text": loaded}
+                return {"value": loaded}
+        try:
+            return mock_responses.build(request.stage, _mock_payload(request), fault)
+        except mock_responses.UnknownMockStage as exc:
+            raise AiRuntimeError("INVALID_REQUEST", detail={"reason": "unknown_mock_stage"}, request_attempted=True) from exc
+
+    async def generate(
+        self,
+        request: AiRequest,
+        *,
+        deadline_at: dt.datetime | None,
+        cancel_event: asyncio.Event | None,
+        on_text_delta: Any = None,
+        on_tool_delta: Any = None,
+        on_reset: Any = None,
+        on_start: Any = None,
+    ) -> AiResult:
+        self.requests.append(request)
+        if cancel_event is not None and cancel_event.is_set():
+            raise AiRuntimeError("ABORTED", detail={"cancel_reason": "user"}, request_attempted=False)
+        fault = str(request.metadata.get("fault") or "")
+        if fault == "timeout":
+            await _sleep_with_cancel(3.0, cancel_event)
+            raise AiRuntimeError("TIMEOUT", detail={}, request_attempted=True, attempts=1)
+        if fault == "delay2x":
+            await _sleep_with_cancel(0.5, cancel_event)
+        if fault == "429":
+            raise AiRuntimeError("RATE_LIMITED", detail={"retry_after_ms": 1000}, request_attempted=True, provider_status=429)
+        if fault == "auth":
+            raise AiRuntimeError("AUTH_FAILED", detail={}, request_attempted=False, provider_status=401)
+
+        if on_start is not None:
+            on_start(
+                {
+                    "request_id": request.request_id,
+                    "stage": request.stage,
+                    "mode": request.mode,
+                    "effective_mode": request.mode,
+                    "degraded": None,
+                    "model": self.settings.llm_model,
+                    "provider": self.settings.llm_provider or "local-mock",
+                    "config_revision": self.settings.ai_runtime_config_revision,
+                }
+            )
+        data = self._build(request, fault)
+        usage_input = max(1, len(canonical_text(request)) // 4)
+        if request.mode == "text":
+            text = str(data.get("text") or "")
+            if fault == "empty_text":
+                text = ""
+            if on_text_delta is not None and text:
+                on_text_delta(text)
+            return fake_text_result(
+                text,
+                model=self.settings.llm_model,
+                provider=self.settings.llm_provider or "local-mock",
+                usage=_mock_usage(usage_input, len(text)),
+            )
+
+        schema = request.json_schema
+        if schema is None and request.tools:
+            schema = request.tools[0].get("parameters")
+        arguments = _conform(data, schema if isinstance(schema, dict) else None)
+        if request.mode == "json_text":
+            text = (
+                "这里是模型输出但不是 JSON {{{"
+                if fault == "invalid_json"
+                else json.dumps(arguments, ensure_ascii=False)
+            )
+            if on_text_delta is not None:
+                on_text_delta(text)
+            return dataclasses.replace(
+                fake_text_result(
+                    text,
+                    model=self.settings.llm_model,
+                    provider=self.settings.llm_provider or "local-mock",
+                    usage=_mock_usage(usage_input, len(text)),
+                ),
+                degraded="json_text",
+                json_valid=fault != "invalid_json",
+            )
+
+        tool_name = (request.agent or {}).get("finish_tool") or (request.tools[0]["name"] if request.tools else None)
+        if on_tool_delta is not None:
+            on_tool_delta(json.dumps(arguments, ensure_ascii=False))
+        return fake_structured_result(
+            arguments,
+            tool_name=str(tool_name or ""),
+            model=self.settings.llm_model,
+            provider=self.settings.llm_provider or "local-mock",
+            usage=_mock_usage(usage_input, len(json.dumps(arguments, ensure_ascii=False))),
+            agent_steps=1 if request.mode == "agent" else 0,
+        )
+
+
+def canonical_text(request: AiRequest) -> str:
+    return json.dumps([message.get("content") or "" for message in request.messages], ensure_ascii=False)
+
+
+def _mock_usage(usage_input: int, output_chars: int) -> AiUsage:
+    return AiUsage(input=usage_input, output=max(1, output_chars // 4), total_tokens=usage_input + max(1, output_chars // 4))
+
+
+def build_ai_client(settings: Settings) -> FakeAiRuntimeClient | HttpAiRuntimeClient:
+    """Select the one runtime for this process: live HTTP, or the offline fake."""
+    if settings.mode in {"mock", "replay"}:
+        return MockAiRuntimeClient(settings)
+    return HttpAiRuntimeClient(settings.ai_runtime_base_url, settings.ai_runtime_token)
+
+
+
+
+def _reconciled_ledger_fields(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Translate one runtime request-state into a terminal ledger update."""
+    state = str(payload.get("state") or "")
+    usage = AiUsage.from_payload(payload.get("usage"))
+    common: dict[str, Any] = {
+        "tokens_in": sqlite_safe_int(usage.input),
+        "tokens_out": sqlite_safe_int(usage.output),
+        "cache_read_tokens": sqlite_safe_int(usage.cache_read),
+        "cache_write_tokens": sqlite_safe_int(usage.cache_write),
+        "reasoning_tokens": sqlite_safe_int(usage.reasoning),
+        "cost_usd": usage.cost_usd,
+        "provider_status": sqlite_safe_status(payload.get("provider_status")),
+        "attempt_count": sqlite_safe_int(payload.get("attempts")),
+        "finished_at": dt.datetime.now(dt.UTC),
+    }
+    provider_request_id = payload.get("provider_request_id")
+    if isinstance(provider_request_id, str) and provider_request_id:
+        common["provider_request_id"] = provider_request_id[:120]
+    if state == "completed":
+        result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+        model = payload.get("model")
+        return {
+            **common,
+            "state": "succeeded",
+            "request_attempted": True,
+            "stop_reason": str(result.get("stop_reason") or payload.get("finish_reason") or "")[:20],
+            "agent_steps": sqlite_safe_int(result.get("agent_steps") or payload.get("agent_steps")),
+            **({"model_id": str(model)[:120]} if isinstance(model, str) and model else {}),
+        }
+    if state == "completed_no_payload":
+        return {**common, "state": "unknown", "error_code": "SIDECAR_UNAVAILABLE", "request_attempted": True}
+    if state == "cancelled":
+        return {**common, "state": "cancelled", "error_code": "CANCELLED", "request_attempted": True}
+    if state == "failed":
+        error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+        mapped = map_runtime_error(
+            AiRuntimeError(
+                str(error.get("code") or "INTERNAL"),
+                detail=error.get("detail") if isinstance(error.get("detail"), dict) else {},
+                request_attempted=True,
+                provider_status=sqlite_safe_status(error.get("provider_status")),
+            )
+        )
+        attempted = error.get("request_attempted", payload.get("request_attempted", True))
+        return {**common, "state": "failed", "error_code": mapped.code, "request_attempted": bool(attempted)}
+    return None
+
+
+async def _reconcile_startup_calls(db: Database, client: Any, *, revision: str) -> int:
+    """Best-effort GET reconciliation for intents from a previous process.
+
+    Runs before ``TaskRunner.recover()`` so a request the runtime still knows
+    about can be adopted instead of being marked ``unknown``. A missing or
+    expired state leaves the row untouched for the normal recovery.
+    """
+    reconcile = getattr(client, "reconcile", None)
+    if reconcile is None or not revision:
+        return 0
+    with db.session() as session:
+        rows = (
+            session.execute(select(ModelCall).where(ModelCall.state == "intent").order_by(ModelCall.id)).scalars().all()
+        )
+        calls = [
+            (row.id, row.ai_request_id)
+            for row in rows
+            if row.ai_request_id and row.config_revision == revision
+        ]
+    reconciled = 0
+    for call_id, request_id in calls:
+        try:
+            payload = await reconcile(request_id)
+        except Exception:  # noqa: BLE001 - reconciliation is best effort
+            continue
+        fields = _reconciled_ledger_fields(payload)
+        if not fields:
+            continue
+        with db.session() as session:
+            row = session.get(ModelCall, call_id)
+            if row is None or row.state != "intent":
+                continue
+            for key, value in fields.items():
+                setattr(row, key, value)
+        reconciled += 1
+    return reconciled
+
+
 def create_app(settings: Settings | None = None, *, token: str | None = None) -> FastAPI:
     settings = settings or get_settings()
     settings.ensure_dirs()
@@ -70,7 +395,8 @@ def create_app(settings: Settings | None = None, *, token: str | None = None) ->
             "mock 模式依赖本地 /mock/v1 端点，但 mock_stub_enabled=false 已将其关闭；"
             "请启用 COSCIENCE_MOCK_STUB_ENABLED 或将 COSCIENCE_MODE 改为 live/replay。"
         )
-    gateway = ModelGateway(settings, db, handshake_token)
+    ai_client = build_ai_client(settings)
+    gateway = ModelGateway(settings, db, handshake_token, ai_client=ai_client)
     runner = TaskRunner(db, settings, gateway)
     bg_tasks: set[asyncio.Task] = set()
 
@@ -79,6 +405,16 @@ def create_app(settings: Settings | None = None, *, token: str | None = None) ->
         # A process may restart the app in place (tests, desktop reload); a pool
         # closed by the previous lifespan must be reopened before tasks parse.
         parse_pool.start_pool()
+        # Probe the runtime before recovery so a restarted sidecar reports the
+        # real AI status and the gateway knows which provisional channel chat
+        # must use. An unavailable runtime only degrades readiness.
+        snapshot = await gateway.refresh_runtime()
+        app.state.ai_runtime = snapshot
+        reconciled_calls = 0
+        if snapshot.get("status") == "ready":
+            reconciled_calls = await _reconcile_startup_calls(
+                db, ai_client, revision=str(snapshot.get("revision") or "")
+            )
         recovery = runner.recover()
         write_handshake(settings, handshake_token)
         log(
@@ -88,9 +424,11 @@ def create_app(settings: Settings | None = None, *, token: str | None = None) ->
             recovery=recovery,
             data_dir=str(settings.data_dir),
             mock_stub=settings.mock_stub_enabled,
+            ai_runtime=snapshot.get("status"),
+            reconciled_calls=reconciled_calls,
         )
         await runner.start()
-        app.state.recovery = recovery
+        app.state.recovery = {**recovery, "reconciled_ai_calls": reconciled_calls}
         try:
             yield
         finally:
@@ -111,11 +449,12 @@ def create_app(settings: Settings | None = None, *, token: str | None = None) ->
             try:
                 await runner.stop()
             finally:
-                try:
+                with contextlib.suppress(Exception):
+                    await ai_client.close()
+                with contextlib.suppress(Exception):
                     shutdown_pool()
-                finally:
-                    with contextlib.suppress(Exception):
-                        db.dispose()
+                with contextlib.suppress(Exception):
+                    db.dispose()
             log("sidecar.stopped")
 
     app = FastAPI(
@@ -128,6 +467,8 @@ def create_app(settings: Settings | None = None, *, token: str | None = None) ->
     app.state.settings = settings
     app.state.db = db
     app.state.gateway = gateway
+    app.state.ai_client = ai_client
+    app.state.ai_runtime = runtime_snapshot(settings, status="starting")
     app.state.runner = runner
     app.state.token = handshake_token
     app.state.bg_tasks = bg_tasks
@@ -253,13 +594,18 @@ def create_app(settings: Settings | None = None, *, token: str | None = None) ->
         writable = _check_writable(settings.data_dir)
         if not writable:
             raise CoScienceError("DISK_FULL", message="数据目录不可写。")
+        # A runtime outage is reported as a degraded snapshot, never as a
+        # failed readiness probe: the desktop can still browse offline data.
+        snapshot = await gateway.refresh_runtime()
+        app.state.ai_runtime = snapshot
         return {
-            "status": "ready",
+            "status": "ready" if snapshot.get("status") == "ready" else "degraded",
             "mode": settings.mode,
             "live_configured": settings.live_configured,
             "database": "ok",
             "data_dir_writable": writable,
             "schema_version": settings.schema_version,
+            "ai_runtime": snapshot,
         }
 
     @app.get("/api/v1/health", tags=["ops"])

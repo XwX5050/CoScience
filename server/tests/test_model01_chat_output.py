@@ -106,7 +106,7 @@ def _add_conversation(session: Session, project_id: str | None, conversation_id:
 
 
 class _TextGateway:
-    """Smalltalk gateway: records text calls and fails loudly on JSON stages."""
+    """Smalltalk gateway: records text calls and fails loudly on evidence stages."""
 
     def __init__(self, text: str = "你好！我是 CoScience，可以帮你阅读本地文献。", truncated: bool = False) -> None:
         self.text = text
@@ -114,8 +114,8 @@ class _TextGateway:
         self.text_calls: list[dict[str, Any]] = []
         self.json_calls: list[dict[str, Any]] = []
 
-    async def complete_text(self, **kwargs: Any) -> dict[str, Any]:
-        self.text_calls.append(kwargs)
+    async def complete_text_contract(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        self.text_calls.append({"stage": contract, "payload": payload, **kwargs})
         return {
             "text": self.text,
             "truncated": self.truncated,
@@ -123,29 +123,39 @@ class _TextGateway:
             "_meta": {"model_call_id": "mc_chat_text", "provider_mode": "mock"},
         }
 
-    async def complete_json(self, **kwargs: Any) -> dict[str, Any]:
-        self.json_calls.append(kwargs)
-        raise AssertionError(f"casual conversation must not call JSON stage {kwargs['stage']}")
+    async def complete_structured(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        self.json_calls.append({"stage": contract, "payload": payload, **kwargs})
+        raise AssertionError(f"casual conversation must not call stage {contract}")
+
+    async def run_agent(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        self.json_calls.append({"stage": contract, "payload": payload, **kwargs})
+        raise AssertionError(f"casual conversation must not call stage {contract}")
 
 
 class _EvidenceGateway:
-    """Research gateway: canned evidence-JSON stages; text calls are a bug."""
+    """Research gateway: canned evidence stages; text calls are a bug."""
 
     def __init__(self, responses: dict[str, dict[str, Any]]) -> None:
         self.responses = responses
         self.json_calls: list[dict[str, Any]] = []
         self.text_calls: list[dict[str, Any]] = []
 
-    async def complete_json(self, **kwargs: Any) -> dict[str, Any]:
-        self.json_calls.append(kwargs)
-        stage = kwargs["stage"]
+    def _canned(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        stage = contract if isinstance(contract, str) else contract.stage
+        self.json_calls.append({"stage": stage, "payload": payload, **kwargs})
         if stage not in self.responses:
             raise AssertionError(f"unexpected model stage: {stage}")
         return {**self.responses[stage], "_meta": {"model_call_id": f"mc_{stage}", "provider_mode": "mock"}}
 
-    async def complete_text(self, **kwargs: Any) -> dict[str, Any]:
-        self.text_calls.append(kwargs)
-        raise AssertionError("literature questions must stay on the evidence-JSON path")
+    async def complete_structured(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        return self._canned(contract, payload, **kwargs)
+
+    async def run_agent(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        return self._canned(contract, payload, **kwargs)
+
+    async def complete_text_contract(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        self.text_calls.append({"stage": contract, "payload": payload, **kwargs})
+        raise AssertionError("literature questions must stay on the evidence path")
 
 
 class _FailingTextGateway:
@@ -153,12 +163,15 @@ class _FailingTextGateway:
         self.error = error
         self.text_calls: list[dict[str, Any]] = []
 
-    async def complete_text(self, **kwargs: Any) -> dict[str, Any]:
-        self.text_calls.append(kwargs)
+    async def complete_text_contract(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        self.text_calls.append({"stage": contract, "payload": payload, **kwargs})
         raise self.error
 
-    async def complete_json(self, **kwargs: Any) -> dict[str, Any]:
-        raise AssertionError("smalltalk must not fall back to the evidence-JSON path")
+    async def complete_structured(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("smalltalk must not fall back to the evidence path")
+
+    async def run_agent(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("smalltalk must not fall back to the evidence path")
 
 
 class _CancellingTextGateway:
@@ -167,13 +180,16 @@ class _CancellingTextGateway:
         self.turn_id = turn_id
         self.text_calls: list[dict[str, Any]] = []
 
-    async def complete_text(self, **kwargs: Any) -> dict[str, Any]:
-        self.text_calls.append(kwargs)
+    async def complete_text_contract(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        self.text_calls.append({"stage": contract, "payload": payload, **kwargs})
         chat_service.cancel_turn(self.db, self.turn_id)
         raise CoScienceError("CANCELLED")
 
-    async def complete_json(self, **kwargs: Any) -> dict[str, Any]:
-        raise AssertionError("smalltalk must not fall back to the evidence-JSON path")
+    async def complete_structured(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("smalltalk must not fall back to the evidence path")
+
+    async def run_agent(self, contract: Any, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("smalltalk must not fall back to the evidence path")
 
 
 async def _execute(db: Database, gateway: Any, turn_id: str) -> dict[str, Any]:
