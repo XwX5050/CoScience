@@ -125,6 +125,11 @@ def ai_runtime_dir(root: pathlib.Path = ROOT) -> pathlib.Path:
 
 def ai_runtime_binary(root: pathlib.Path = ROOT) -> pathlib.Path:
     directory = ai_runtime_dir(root)
+    build = read_ai_runtime_build(root)
+    if build and build.get("artifact"):
+        recorded = directory / str(build["artifact"])
+        if recorded.is_file():
+            return recorded
     for suffix in AI_RUNTIME_SUFFIXES:
         candidate = directory / f"coscience-ai-runtime{suffix}"
         if candidate.is_file():

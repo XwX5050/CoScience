@@ -166,6 +166,9 @@ def build(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     binary = output_dir / artifact_name(resolved_target)
+    # A failed rebuild must not leave the previous manifest paired with a new
+    # binary; provenance fails closed on a missing build.json.
+    (output_dir / "build.json").unlink(missing_ok=True)
     if binary.exists():
         binary.unlink()
     run(

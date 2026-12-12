@@ -75,13 +75,16 @@ def main() -> int:
                 if (record["status"] == "passed") != (record["exit_code"] == expected):
                     problems.append(f"状态与退出码不一致: {record['run_id']}")
 
-    observed_phases = {record.get("name") for record in records}
-    missing_phases = [phase for phase in AI_RUNTIME_PHASES if phase not in observed_phases]
-    failed_phases = [
-        record.get("name")
-        for record in records
-        if record.get("name") in AI_RUNTIME_PHASES and record.get("status") != "passed"
-    ]
+    # Only the latest run of each phase counts: an earlier failed attempt that a
+    # later run superseded must not keep failing the acceptance log forever.
+    latest_ai: dict[str, dict] = {}
+    for record in records:
+        name = record.get("name")
+        if name in AI_RUNTIME_PHASES:
+            latest_ai[name] = record
+    observed_phases = set(latest_ai)
+    missing_phases = [phase for phase in AI_RUNTIME_PHASES if phase not in latest_ai]
+    failed_phases = [name for name, record in latest_ai.items() if record.get("status") != "passed"]
     if args.require_ai_runtime and missing_phases:
         problems.append(f"缺少 AI runtime 验收阶段: {', '.join(missing_phases)}")
     if failed_phases:
@@ -92,9 +95,8 @@ def main() -> int:
         build = json.loads(build_path.read_text(encoding="utf-8"))
         if build.get("protocol_version") != 1:
             problems.append("AI runtime build.json 的 protocol_version 不是 1")
-        build_records = [record for record in records if record.get("name") == "ai-runtime-build"]
-        if build_records:
-            latest_build = build_records[-1]
+        latest_build = latest_ai.get("ai-runtime-build")
+        if latest_build:
             stdout_path = ROOT / latest_build["stdout_path"]
             if stdout_path.exists():
                 text = stdout_path.read_text(encoding="utf-8", errors="ignore")

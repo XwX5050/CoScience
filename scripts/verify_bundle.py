@@ -275,6 +275,7 @@ def run_workflow(port: int, token: str, results: dict) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--skip-app", action="store_true", help="只验证 dist 产物 + 双 sidecar 工作流（无需 .app 打包）")
+    parser.add_argument("--skip-provenance", action="store_true", help="跳过构建记录校验（仅用于未运行完整发布流水线的包内 smoke）")
     args = parser.parse_args()
     LOGS.mkdir(parents=True, exist_ok=True)
     app_sidecar = APP / "Contents/Resources/coscience-sidecar/coscience-sidecar"
@@ -290,15 +291,27 @@ def main() -> int:
     checks.append({"check": "dist_ai_runtime", "ok": DIST_AI_RUNTIME.exists(), "sha256": sha256_artifact(ai_runtime_dir(ROOT)) if ai_runtime_dir(ROOT).is_dir() else None})
     checks.append({"check": "real_paper_fixture", "ok": REAL_PAPER.exists(), "path": str(REAL_PAPER.relative_to(ROOT))})
 
-    provenance_problems = verify_ai_runtime(ROOT) if args.skip_app else verify_fingerprint(ROOT)
-    checks.append(
-        {
-            "check": "source_fingerprint",
-            "ok": not provenance_problems,
-            "problems": provenance_problems,
-            "mode": "ai-runtime-only" if args.skip_app else "full",
-        }
-    )
+    if args.skip_provenance:
+        provenance_problems = []
+        checks.append(
+            {
+                "check": "source_fingerprint",
+                "ok": True,
+                "skipped": True,
+                "mode": "skipped",
+                "note": "未校验构建记录：--skip-provenance（需要 scripts/build_release.py 完整运行才有记录）",
+            }
+        )
+    else:
+        provenance_problems = verify_ai_runtime(ROOT) if args.skip_app else verify_fingerprint(ROOT)
+        checks.append(
+            {
+                "check": "source_fingerprint",
+                "ok": not provenance_problems,
+                "problems": provenance_problems,
+                "mode": "ai-runtime-only" if args.skip_app else "full",
+            }
+        )
     provenance = json.loads((ROOT / "artifacts/build-provenance.json").read_text()) if (ROOT / "artifacts/build-provenance.json").exists() else {}
     model_record = provenance.get("model_assets")
     model_ok = True
@@ -357,7 +370,10 @@ def main() -> int:
     process = None
     stdout_path = LOGS / "bundle-sidecar.stdout.log"
     stderr_path = LOGS / "bundle-sidecar.stderr.log"
-    packaged_ok = app_sidecar.exists() and bundled_sha == dist_sha and not provenance_problems
+    # The workflow runs whenever the packaged sidecar matches dist; provenance
+    # is reported as its own check so an unrecorded build still exercises the
+    # runtime + Python package smoke instead of silently skipping it.
+    packaged_ok = app_sidecar.exists() and bundled_sha == dist_sha
     workflow_sidecar = app_sidecar if packaged_ok else (SIDECAR if args.skip_app else app_sidecar)
     if workflow_sidecar.exists() and REAL_PAPER.exists() and (packaged_ok or args.skip_app):
         data_dir = pathlib.Path(tempfile.mkdtemp(prefix="coscience-bundle-verify-"))
@@ -428,6 +444,7 @@ def main() -> int:
     report = {
         "app": str(APP.relative_to(ROOT)) if not args.skip_app else None,
         "skip_app": args.skip_app,
+        "skip_provenance": args.skip_provenance,
         "app_size_bytes": sum(path.stat().st_size for path in APP.rglob("*") if path.is_file()) if (APP.is_dir() and not args.skip_app) else 0,
         "source_fingerprint": json.loads((ROOT / "artifacts/build-provenance.json").read_text())["source"]["fingerprint"]
         if (ROOT / "artifacts/build-provenance.json").exists()
@@ -455,7 +472,8 @@ def main() -> int:
             "未生成 DMG",
             "未在干净机器上安装验证",
         ]
-        + (["--skip-app：未验证 .app bundle 与内置 runtime"] if args.skip_app else []),
+        + (["--skip-app：未验证 .app bundle 与内置 runtime"] if args.skip_app else [])
+        + (["--skip-provenance：构建记录未校验"] if args.skip_provenance else []),
     }
     out = ROOT / "artifacts" / "bundle-verification.json"
     out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

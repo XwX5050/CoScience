@@ -133,7 +133,7 @@ def test_incomplete_build_record_cannot_pass_verification(tmp_path: pathlib.Path
     assert any("不完整" in problem for problem in problems)
 
 
-def test_provenance_only_and_skip_both_are_rejected_without_rewriting() -> None:
+def test_provenance_only_is_rejected_without_rewriting() -> None:
     import subprocess
     import sys
 
@@ -145,12 +145,29 @@ def test_provenance_only_and_skip_both_are_rejected_without_rewriting() -> None:
     assert result.returncode == 2
     after = provenance.read_bytes() if provenance.exists() else None
     assert after == before
+
+
+def test_skipping_stages_without_a_record_is_rejected(tmp_path: pathlib.Path) -> None:
+    import shutil
+    import subprocess
+    import sys
+
+    root = pathlib.Path(__file__).resolve().parents[2]
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for name in ("build_release.py", "provenance.py", "build_ai_runtime.py"):
+        shutil.copy(root / "scripts" / name, scripts / name)
+    (tmp_path / "package.json").write_text("{}", encoding="utf-8")
     result = subprocess.run(
-        [sys.executable, str(script), "--skip-sidecar", "--skip-app"], cwd=root, capture_output=True, text=True
+        [sys.executable, str(scripts / "build_release.py"), "--skip-sidecar", "--skip-app"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
     )
     assert result.returncode == 2
-    after = provenance.read_bytes() if provenance.exists() else None
-    assert after == before
+    assert "侧边" not in result.stderr or "跳过" in result.stderr
+    provenance = tmp_path / "artifacts" / "build-provenance.json"
+    assert not provenance.exists(), "被拒绝的跳过不得写入构建记录"
 
 
 def test_deleting_a_model_file_invalidates_provenance(tmp_path: pathlib.Path) -> None:
