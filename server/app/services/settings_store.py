@@ -123,8 +123,10 @@ def load_runtime_settings(session: Session, settings: Settings) -> dict[str, Any
             if not settings.allow_mock:
                 settings.mode = "live"
             else:
-                # Browser tests may use mock; a live-only desktop never takes this path.
-                settings.mode = mode if mode != "live" or settings.live_configured else "mock"
+                # A persisted live choice is never silently rewritten to mock.
+                # Missing runtime/key configuration must surface as a degraded
+                # runtime or SIDECAR_UNAVAILABLE, not as offline mock output.
+                settings.mode = mode
     meta_row = session.get(Setting, META_KEY)
     if meta_row is not None:
         raw_meta = meta_row.value_json

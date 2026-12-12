@@ -266,6 +266,63 @@ async def test_live_only_desktop_starts_with_real_configuration_instead_of_mock(
     assert excinfo.value.code == "MODEL_AUTH_FAILED"
 
 
+async def test_persisted_live_restart_without_config_never_falls_back_to_mock(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.ai.client import HttpAiRuntimeClient
+    from app.main import MockAiRuntimeClient
+
+    settings = Settings(
+        mode="mock",
+        allow_mock=True,
+        data_dir=tmp_path / "data",
+        log_dir=tmp_path / "logs",
+        llm_base_url="https://provider.example/v1",
+        llm_model="live-model",
+        llm_api_key="",
+        ai_runtime_base_url="",
+        ai_runtime_token="",
+    )
+    db = Database(settings)
+    db.migrate()
+    with db.session() as session:
+        session.add(
+            Setting(
+                key=KEY,
+                value_json={"mode": "live", "base_url": "https://provider.example/v1", "model": "live-model"},
+            )
+        )
+    db.dispose()
+
+    def _mock_must_not_run(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("a persisted live mode must not use the mock builder")
+
+    monkeypatch.setattr("app.main.mock_responses.build", _mock_must_not_run)
+
+    app = create_app(settings, token="review-token")
+    assert settings.mode == "live"
+    assert isinstance(app.state.ai_client, HttpAiRuntimeClient)
+    assert not isinstance(app.state.ai_client, MockAiRuntimeClient)
+
+    with app.state.db.session() as session:
+        session.add(Project(id="p1", name="项目"))
+    with pytest.raises(CoScienceError) as caught:
+        await app.state.gateway.complete_structured(
+            "query_rewrite", {"question": "feedback"}, alias_map={}, project_id="p1"
+        )
+    assert caught.value.code == "SIDECAR_UNAVAILABLE"
+    assert isinstance(app.state.ai_client, HttpAiRuntimeClient)
+
+    async with _http(app) as http:
+        ready = await http.get("/ready")
+    assert ready.status_code == 200
+    body = ready.json()
+    assert body["status"] == "degraded"
+    assert body["mode"] == "live"
+    assert body["ai_runtime"]["status"] == "degraded"
+    assert isinstance(app.state.ai_client, HttpAiRuntimeClient)
+
+
 async def test_live_only_desktop_rejects_mock_hot_apply(tmp_path) -> None:
     settings = Settings(
         mode="live",
