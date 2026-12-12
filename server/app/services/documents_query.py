@@ -293,6 +293,7 @@ def page_payload(session: Session, document_id: str, page_index: int) -> dict[st
                 "id": b.id,
                 "block_no": b.block_no,
                 "kind": b.kind,
+                "block_type": b.block_type,
                 "bbox": b.bbox_json,
                 "text": b.text,
                 "section": b.section,

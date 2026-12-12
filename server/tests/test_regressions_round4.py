@@ -107,7 +107,12 @@ def test_reparse_updates_current_evidence_location_and_keeps_revision(client, li
     with db.session() as session:
         document = session.get(Document, document_id)
         parsed = parse_pdf_file(document.stored_path)
-    block = next(b for page in parsed["pages"] for b in page["blocks"] if b["text"].strip())
+    block = next(
+        b
+        for page in parsed["pages"]
+        for b in page["blocks"]
+        if b["indexed"] and b["text"].strip()
+    )
     x0, y0, x1, y1 = block["bbox"]
     block["bbox"] = [min(x0 + 0.01, 0.95), min(y0 + 0.01, 0.95), min(x1 + 0.01, 0.99), min(y1 + 0.01, 0.99)]
     with db.session() as session:
