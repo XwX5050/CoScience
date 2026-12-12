@@ -3,7 +3,8 @@
 This module is the compatibility entry point. Cache identity, artifact storage
 and the two generators live in ``services.materials_reports``; the public
 functions, constants and private helper aliases below keep their old import
-paths and signatures.
+paths. The generation entry points accept the new optional run identity,
+deadline and cancellation keywords and forward them to the generators.
 
 Materials and on-demand reports share one persistence contract:
 - identical VALID inputs reuse the same artifact (reused=true, no model call);
@@ -18,6 +19,8 @@ Materials and on-demand reports share one persistence contract:
 
 from __future__ import annotations
 
+import asyncio
+import datetime as dt
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -76,6 +79,8 @@ async def extract_materials(
     relevance: str | None = None,
     run_id: str | None = None,
     task_step_id: str | None = None,
+    deadline_at: dt.datetime | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> dict[str, Any]:
     return await _materials_generation.extract_materials(
         db,
@@ -89,6 +94,8 @@ async def extract_materials(
         relevance=relevance,
         run_id=run_id,
         task_step_id=task_step_id,
+        deadline_at=deadline_at,
+        cancel_event=cancel_event,
     )
 
 
@@ -121,6 +128,10 @@ async def generate_report(
     project_id: str,
     document_id: str,
     focus: str = "",
+    run_id: str | None = None,
+    task_step_id: str | None = None,
+    deadline_at: dt.datetime | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> dict[str, Any]:
     return await _report_generation.generate_report(
         db,
@@ -129,6 +140,10 @@ async def generate_report(
         project_id=project_id,
         document_id=document_id,
         focus=focus,
+        run_id=run_id,
+        task_step_id=task_step_id,
+        deadline_at=deadline_at,
+        cancel_event=cancel_event,
     )
 
 

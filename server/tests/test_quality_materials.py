@@ -367,10 +367,10 @@ def test_report_failure_with_empty_message_keeps_error_json_readable(
     _project_row, document_ids = _parsed_project(client, corpus)
     document_id = document_ids[0]
 
-    async def fail(**kwargs):
+    async def fail(contract, payload, **kwargs):
         raise RuntimeError()
 
-    monkeypatch.setattr(live_server["app"].state.gateway, "complete_json", fail)
+    monkeypatch.setattr(live_server["app"].state.gateway, "complete_structured", fail)
     response = client.post(f"/api/v1/documents/{document_id}/reports", json={"focus": "空错误信息"})
     assert response.status_code == 500, response.text
 

@@ -12,7 +12,6 @@ from ...models import Document
 from ...services import documents as documents_service
 from ...services import materials as materials_service
 from ...services import userdata as userdata_service
-from ...services.materials_reports import report_generation
 from ...services.materials_reports.request_scope import generation_scope
 from .common import (
     MAX_DEADLINE_SECONDS,
@@ -193,7 +192,7 @@ async def create_report(request: Request, document_id: str, payload: dict[str, A
         deadline_seconds=deadline_seconds,
         is_disconnected=request.is_disconnected,
     ) as scope:
-        return await report_generation.generate_report(
+        return await materials_service.generate_report(
             db_for(request),
             gateway_for(request),
             settings,

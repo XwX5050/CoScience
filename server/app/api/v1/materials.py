@@ -8,7 +8,6 @@ from fastapi import APIRouter, Query, Request
 
 from ...errors import CoScienceError
 from ...services import materials as materials_service
-from ...services.materials_reports import materials_generation
 from ...services.materials_reports.request_scope import generation_scope
 from .common import MAX_DEADLINE_SECONDS, db_for, gateway_for, settings_for, string_list, trace_id_for
 
@@ -83,7 +82,7 @@ async def materials(request: Request, project_id: str, payload: dict[str, Any] |
         deadline_seconds=deadline_seconds,
         is_disconnected=request.is_disconnected,
     ) as scope:
-        return await materials_generation.extract_materials(
+        return await materials_service.extract_materials(
             db_for(request),
             gateway_for(request),
             settings,

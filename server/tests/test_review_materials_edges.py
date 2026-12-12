@@ -5,7 +5,8 @@ Covers:
 - the mock assigns deterministic high/medium/low levels, so a real Mock ``high``
   filter is non-empty;
 - stored artifacts keep the model rating; relevance stays a response filter;
-- null/missing levels normalize to ``unrated``; invalid levels are rejected;
+- empty (and legacy null/missing) levels normalize to ``unrated``; invalid
+  levels are rejected by the contract without an artifact;
 - restored legacy artifacts pass the same shape validation as fresh output
   (summary object, challenges list, paragraph text string) and a malformed old
   artifact is NOT_FOUND instead of 200/500;
@@ -25,8 +26,42 @@ import httpx
 import pytest
 from sqlalchemy import func, select
 
+from app.ai.client import FakeAiRuntimeClient, fake_structured_result
+from app.llm.gateway import _RuntimeHandle
 from app.models import Artifact, ModelCall, Report
 from tests.conftest import import_corpus, wait_task
+
+
+class MaterialsContractRuntime(FakeAiRuntimeClient):
+    """New-contract runtime that returns per-group materials arguments."""
+
+    def __init__(self, cards_builder, summary_builder=None) -> None:
+        super().__init__(mode="mock")
+        self.cards_builder = cards_builder
+        self.summary_builder = summary_builder or _summary_payload
+        self.requests = []
+
+    async def generate(
+        self,
+        request,
+        *,
+        deadline_at,
+        cancel_event,
+        on_text_delta=None,
+        on_tool_delta=None,
+        on_reset=None,
+        on_start=None,
+    ):
+        self.requests.append(request)
+        payload = json.loads(request.messages[0]["content"])["payload"]
+        group = payload.get("group") if isinstance(payload.get("group"), dict) else {}
+        if group.get("kind") == "summary":
+            arguments = self.summary_builder(payload)
+            tool = "submit_materials_summary"
+        else:
+            arguments = {"cards": self.cards_builder(payload)}
+            tool = "submit_materials_cards"
+        return fake_structured_result(arguments, tool_name=tool)
 
 
 def _project(client: httpx.Client, name: str = "材料报告边缘项目") -> dict:
@@ -65,15 +100,21 @@ def _call_count(db, project_id: str, stage: str) -> int:
         )
 
 
-def _meta() -> dict:
-    return {"model_id": "fake", "prompt_hash": "fake", "provider_mode": "mock", "model_call_id": "mc-fake"}
-
-
 _MISSING = object()
 
 
-def _card(payload: dict, *, level: object = _MISSING, index: int = 0) -> dict:
-    document = payload["documents"][0]
+def _install_runtime(monkeypatch, live_server, runtime):
+    gateway = live_server["app"].state.gateway
+    monkeypatch.setattr(
+        gateway,
+        "_handle",
+        _RuntimeHandle(runtime, live_server["app"].state.settings),
+    )
+    return runtime
+
+
+def _card(payload: dict, *, level: object = _MISSING, index: int = 0, document_index: int = 0) -> dict:
+    document = payload["documents"][document_index]
     aliases = [item["alias"] for item in document["evidence"]]
     card = {
         "document_id": document["document_id"],
@@ -89,14 +130,12 @@ def _card(payload: dict, *, level: object = _MISSING, index: int = 0) -> dict:
     return card
 
 
-def _materials_payload(payload: dict, cards: list[dict]) -> dict:
+def _summary_payload(payload: dict) -> dict:
+    evidence = payload.get("evidence") or []
     return {
-        "_meta": _meta(),
-        "schema_version": "1.0",
-        "cards": cards,
         "summary": {
             "text": "汇总。",
-            "evidence_ids": [payload["documents"][0]["evidence"][0]["alias"]],
+            "evidence_ids": [evidence[0]["alias"]] if evidence else [],
         },
         "challenges": [],
     }
@@ -157,20 +196,21 @@ def test_live_materials_payload_instructs_relevance_level(
     client: httpx.Client, live_server, corpus, monkeypatch
 ) -> None:
     project, _ = _parsed_project(client, corpus)
-    captured: dict = {}
+    runtime = MaterialsContractRuntime(lambda payload: [_card(payload, level="high")])
+    _install_runtime(monkeypatch, live_server, runtime)
 
-    async def capture(**kwargs):
-        captured.update(kwargs["payload"])
-        return _materials_payload(kwargs["payload"], [_card(kwargs["payload"], level="high")])
-
-    monkeypatch.setattr(live_server["app"].state.gateway, "complete_json", capture)
     response = client.post(f"/api/v1/projects/{project['id']}/materials", json={})
     assert response.status_code == 200, response.text
+    assert len(runtime.requests) == 2
 
-    contract_text = json.dumps(captured, ensure_ascii=False)
+    cards_payload = json.loads(runtime.requests[0].messages[0]["content"])["payload"]
+    contract_text = json.dumps(cards_payload, ensure_ascii=False)
     assert "relevance_level" in contract_text, "live payload 必须指示 relevance_level 字段"
     for level in ("high", "medium", "low"):
         assert level in contract_text
+    summary_payload = json.loads(runtime.requests[1].messages[0]["content"])["payload"]
+    assert summary_payload["group"]["kind"] == "summary"
+    assert summary_payload["cards"][0]["document_id"] == cards_payload["documents"][0]["document_id"]
 
 
 # ---------------------------------------------------------------------------
@@ -178,19 +218,18 @@ def test_live_materials_payload_instructs_relevance_level(
 # ---------------------------------------------------------------------------
 
 
-def test_null_and_missing_levels_are_stored_and_served_as_unrated(
+def test_empty_and_missing_levels_are_stored_and_served_as_unrated(
     client: httpx.Client, live_server, corpus, monkeypatch
 ) -> None:
-    project, _ = _parsed_project(client, corpus)
+    project, _ = _parsed_project(client, corpus, 2)
+    runtime = MaterialsContractRuntime(
+        lambda payload: [
+            _card(payload, level="", index=index, document_index=index)
+            for index in range(len(payload["documents"]))
+        ]
+    )
+    _install_runtime(monkeypatch, live_server, runtime)
 
-    async def model(**kwargs):
-        payload = kwargs["payload"]
-        return _materials_payload(
-            payload,
-            [_card(payload, level=None, index=0), _card(payload, index=1)],
-        )
-
-    monkeypatch.setattr(live_server["app"].state.gateway, "complete_json", model)
     created = client.post(f"/api/v1/projects/{project['id']}/materials", json={})
     assert created.status_code == 200, created.text
     assert [card.get("relevance_level") for card in created.json()["content"]["cards"]] == ["unrated", "unrated"]
@@ -207,20 +246,25 @@ def test_null_and_missing_levels_are_stored_and_served_as_unrated(
     assert high.status_code == 200, high.text
     assert high.json()["content"]["cards"] == []
 
+    # The contract requires the field; a legacy null/missing value still serves
+    # as unrated instead of leaking None into the response.
+    from app.services.materials_reports.materials_generation import _normalized_content
+
+    normalized = _normalized_content({"cards": [{"relevance_level": None}, {}]})
+    assert [card["relevance_level"] for card in normalized["cards"]] == ["unrated", "unrated"]
+
 
 def test_invalid_relevance_level_is_rejected_without_artifact(
     client: httpx.Client, live_server, corpus, monkeypatch
 ) -> None:
     project, _ = _parsed_project(client, corpus)
+    runtime = MaterialsContractRuntime(lambda payload: [_card(payload, level="extreme")])
+    _install_runtime(monkeypatch, live_server, runtime)
 
-    async def model(**kwargs):
-        payload = kwargs["payload"]
-        return _materials_payload(payload, [_card(payload, level="extreme")])
-
-    monkeypatch.setattr(live_server["app"].state.gateway, "complete_json", model)
     response = client.post(f"/api/v1/projects/{project['id']}/materials", json={})
     assert response.status_code == 422, response.text
     assert response.json()["code"] == "MODEL_SCHEMA_VIOLATION"
+    assert len(runtime.requests) == 1
     with live_server["app"].state.db.session() as session:
         assert not list(
             session.execute(
@@ -243,13 +287,17 @@ def test_materials_live_payload_with_broken_summary_or_challenges_is_rejected(
 ) -> None:
     project, _ = _parsed_project(client, corpus)
 
-    async def model(**kwargs):
-        payload = kwargs["payload"]
-        result = _materials_payload(payload, [_card(payload, level="high")])
+    def broken_summary(payload):
+        result = _summary_payload(payload)
         mutate(result)
         return result
 
-    monkeypatch.setattr(live_server["app"].state.gateway, "complete_json", model)
+    runtime = MaterialsContractRuntime(
+        lambda payload: [_card(payload, level="high")],
+        broken_summary,
+    )
+    _install_runtime(monkeypatch, live_server, runtime)
+
     response = client.post(f"/api/v1/projects/{project['id']}/materials", json={})
     assert response.status_code == 422, response.text
     assert response.json()["code"] == "MODEL_SCHEMA_VIOLATION"

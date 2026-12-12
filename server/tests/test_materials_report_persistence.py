@@ -8,6 +8,7 @@ from sqlalchemy import func, select
 
 from app.ai.client import AiRuntimeError, FakeAiRuntimeClient, fake_structured_result
 from app.errors import CoScienceError
+from app.llm.gateway import _RuntimeHandle
 from app.models import Artifact, ModelCall, Report
 from app.services.retrieval import candidates_for_document
 from tests.conftest import import_corpus, wait_task
@@ -28,6 +29,7 @@ class ContractMock(FakeAiRuntimeClient):
         on_text_delta=None,
         on_tool_delta=None,
         on_reset=None,
+        on_start=None,
     ):
         self.requests.append(request)
         if cancel_event is not None and cancel_event.is_set():
@@ -93,7 +95,12 @@ class ContractMock(FakeAiRuntimeClient):
 @pytest.fixture(autouse=True)
 def contract_runtime(monkeypatch, live_server):
     runtime = ContractMock()
-    monkeypatch.setattr(live_server["app"].state.gateway, "ai_client", runtime)
+    gateway = live_server["app"].state.gateway
+    monkeypatch.setattr(
+        gateway,
+        "_handle",
+        _RuntimeHandle(runtime, live_server["app"].state.settings),
+    )
     return runtime
 
 

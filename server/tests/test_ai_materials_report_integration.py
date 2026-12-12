@@ -22,6 +22,7 @@ from app.ai.client import AiRuntimeError, FakeAiRuntimeClient, fake_structured_r
 from app.ai.contracts import REPORT_SECTION_KEYS
 from app.api.v1 import documents as documents_api
 from app.api.v1 import materials as materials_api
+from app.llm.gateway import _RuntimeHandle
 from app.models import Artifact, ModelCall, Report
 from app.services.materials_reports import artifacts as artifact_store
 from app.services.materials_reports.identity import (
@@ -114,6 +115,7 @@ class ScriptedRuntime(FakeAiRuntimeClient):
         on_text_delta=None,
         on_tool_delta=None,
         on_reset=None,
+        on_start=None,
     ):
         self.requests.append(request)
         self.scopes.append((deadline_at, cancel_event))
@@ -145,7 +147,12 @@ def _parsed_project(client: httpx.Client, corpus, count: int = 1) -> tuple[dict,
 
 
 def _install(monkeypatch, live_server, runtime: ScriptedRuntime) -> ScriptedRuntime:
-    monkeypatch.setattr(live_server["app"].state.gateway, "ai_client", runtime)
+    gateway = live_server["app"].state.gateway
+    monkeypatch.setattr(
+        gateway,
+        "_handle",
+        _RuntimeHandle(runtime, live_server["app"].state.settings),
+    )
     return runtime
 
 

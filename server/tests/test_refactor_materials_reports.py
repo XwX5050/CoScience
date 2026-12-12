@@ -25,6 +25,7 @@ from sqlalchemy import func, select
 from app.ai.client import AiRuntimeError, FakeAiRuntimeClient, fake_structured_result
 from app.ai.contracts import REPORT_SECTION_KEYS, system_prompt_hash
 from app.ids import new_id
+from app.llm.gateway import _RuntimeHandle
 from app.models import Artifact, ModelCall, Report
 from tests.conftest import import_corpus, wait_task
 
@@ -44,6 +45,7 @@ class ContractMock(FakeAiRuntimeClient):
         on_text_delta=None,
         on_tool_delta=None,
         on_reset=None,
+        on_start=None,
     ):
         self.requests.append(request)
         if cancel_event is not None and cancel_event.is_set():
@@ -112,7 +114,12 @@ class ContractMock(FakeAiRuntimeClient):
 @pytest.fixture(autouse=True)
 def contract_runtime(monkeypatch, live_server):
     runtime = ContractMock()
-    monkeypatch.setattr(live_server["app"].state.gateway, "ai_client", runtime)
+    gateway = live_server["app"].state.gateway
+    monkeypatch.setattr(
+        gateway,
+        "_handle",
+        _RuntimeHandle(runtime, live_server["app"].state.settings),
+    )
     return runtime
 
 
@@ -589,15 +596,32 @@ def test_public_materials_report_entrypoints_keep_their_signatures() -> None:
         "relevance",
         "run_id",
         "task_step_id",
+        "deadline_at",
+        "cancel_event",
     ]
     assert extract["relevance"].default is None
     assert extract["document_ids"].default is None
+    assert extract["deadline_at"].default is None
+    assert extract["cancel_event"].default is None
     current = inspect.signature(materials.current_materials).parameters
     assert list(current) == ["session", "project_id", "direction", "question", "purpose", "document_ids", "model_id"]
     assert current["model_id"].default == ""
     report = inspect.signature(materials.generate_report).parameters
-    assert list(report) == ["db", "gateway", "settings", "project_id", "document_id", "focus"]
+    assert list(report) == [
+        "db",
+        "gateway",
+        "settings",
+        "project_id",
+        "document_id",
+        "focus",
+        "run_id",
+        "task_step_id",
+        "deadline_at",
+        "cancel_event",
+    ]
     assert report["focus"].default == ""
+    assert report["deadline_at"].default is None
+    assert report["cancel_event"].default is None
     report_current = inspect.signature(materials.current_report).parameters
     assert list(report_current) == ["session", "document_id", "focus", "model_id"]
     assert report_current["model_id"].default == ""
