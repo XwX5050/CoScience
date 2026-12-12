@@ -475,10 +475,13 @@ async def _ensure_runtime_client(
     same-mode call only refreshes the health/capability snapshot. The old
     client is closed by the gateway once its in-flight requests finish.
     """
-    if _runtime_client_matches(settings, gateway.ai_client):
-        snapshot = await gateway.refresh_runtime()
+    current = gateway.ai_client
+    if _runtime_client_matches(settings, current):
+        # Same client, new settings generation: bind the snapshot so the next
+        # request sees the new provider/revision without closing the client.
+        snapshot = await gateway.sync_runtime(current, settings)
     else:
-        snapshot = await gateway.replace_runtime(build_ai_client(settings))
+        snapshot = await gateway.replace_runtime(build_ai_client(settings), settings)
         app.state.ai_client = gateway.ai_client
     app.state.ai_runtime = snapshot
     return snapshot

@@ -828,3 +828,164 @@ async def test_mock_invalid_json_fault_is_a_runtime_error(tmp_path) -> None:
         db.dispose()
     assert caught.value.code == "MODEL_SCHEMA_VIOLATION"
     assert caught.value.detail["reason"] == "invalid_json"
+
+
+class _GatedRuntime:
+    """A runtime whose health probe can be held open by the test."""
+
+    mode: str | None = None
+
+    def __init__(self, *, revision: str, tools: bool) -> None:
+        self.revision = revision
+        self.tools = tools
+        self.health_started = asyncio.Event()
+        self.health_release = asyncio.Event()
+        self.requests: list[Any] = []
+        self.closed = False
+
+    async def health(self) -> dict[str, Any]:
+        self.health_started.set()
+        await self.health_release.wait()
+        return {
+            "status": "ready",
+            "revision": self.revision,
+            "model": "gated-model",
+            "capabilities": {"tools": self.tools, "strict_json_schema": False},
+        }
+
+    async def close(self) -> None:
+        self.closed = True
+
+    async def generate(self, request: Any, **_kwargs: Any) -> Any:
+        self.requests.append(request)
+        return fake_structured_result(
+            {"answer_status": "answered", "statements": [], "uncertainties": []},
+            tool_name="submit_answer",
+        )
+
+
+class _GatedFakeRuntime(_GatedRuntime, FakeAiRuntimeClient):
+    """The mock/replay generation: still a FakeAiRuntimeClient."""
+
+    def __init__(self, *, revision: str, tools: bool) -> None:
+        FakeAiRuntimeClient.__init__(self, mode="mock")
+        _GatedRuntime.__init__(self, revision=revision, tools=tools)
+
+
+def _gated(kind: str, *, revision: str, tools: bool) -> _GatedRuntime:
+    if kind == "mock":
+        return _GatedFakeRuntime(revision=revision, tools=tools)
+    return _GatedRuntime(revision=revision, tools=tools)
+
+
+@pytest.mark.parametrize(("old_kind", "new_kind"), [("mock", "live"), ("live", "mock")])
+async def test_health_preflight_race_binds_one_generation(tmp_path, old_kind, new_kind) -> None:
+    from app.llm.gateway import ModelGateway
+
+    settings = Settings(
+        mode="mock",
+        data_dir=tmp_path / "data",
+        log_dir=tmp_path / "logs",
+        llm_model="old-model",
+        llm_provider="provider-old",
+    ).model_copy(update={"ai_runtime_provider_profile_id": "provider-old", "ai_runtime_config_revision": "cfg_old"})
+    db = Database(settings)
+    db.migrate()
+    with db.session() as session:
+        session.add(Project(id="p1", name="项目"))
+    first = _gated(old_kind, revision="cfg_old", tools=False)
+    second = _gated(new_kind, revision="cfg_new", tools=True)
+    second.health_release.set()  # the new generation's health answers immediately
+    gateway = ModelGateway(settings, db, "token", ai_client=first)
+    old_handle = gateway._handle
+    assert old_handle is not None
+    payload = {"question": "q", "evidence": [{"alias": "E1", "text": "证据原文。"}]}
+    try:
+        task = asyncio.create_task(
+            gateway.run_agent(
+                "chat",
+                payload,
+                alias_map={"E1": "ev1"},
+                project_id="p1",
+                stream=True,
+                on_tool_delta=lambda _delta: None,
+            )
+        )
+        await asyncio.wait_for(first.health_started.wait(), timeout=2)
+
+        # The old health probe is still pending; switch generations now.
+        settings.llm_model = "new-model"
+        settings.llm_provider = "provider-new"
+        settings.ai_runtime_provider_profile_id = "provider-new"
+        settings.ai_runtime_config_revision = "cfg_new"
+        await gateway.replace_runtime(second, settings)
+        assert gateway.ai_client is second
+        assert first.closed is False, "a client with a health probe in flight must not be retired"
+        assert second.requests == []
+        # The new generation's own health describes it; the pending old answer
+        # must not have leaked into it.
+        assert gateway.capabilities.get("tools") is True
+        assert gateway._handle is not None and gateway._handle.capabilities_revision == "cfg_new"
+
+        first.health_release.set()
+        data = await asyncio.wait_for(task, timeout=2)
+        assert data["answer_status"] == "answered"
+        assert [request.model for request in first.requests] == ["old-model"]
+        assert first.requests[0].provider_profile_id == "provider-old"
+        assert first.requests[0].config_revision == "cfg_old"
+        assert second.requests == [], "the in-flight request must stay on its own generation"
+        assert data["_meta"]["config_revision"] == "cfg_old"
+        assert data["_meta"]["provider_mode"] == ("mock" if old_kind == "mock" else "live")
+        # The old health was applied to the old handle only, and the old client
+        # closes after its last request returns.
+        assert old_handle.capabilities.get("tools") is False
+        assert old_handle.capabilities_revision == "cfg_old"
+        assert gateway.capabilities.get("tools") is True
+        assert first.closed is True
+        assert second.closed is False
+
+        follow = await asyncio.wait_for(
+            gateway.run_agent(
+                "chat",
+                payload,
+                alias_map={"E1": "ev1"},
+                project_id="p1",
+                stream=True,
+                on_tool_delta=lambda _delta: None,
+            ),
+            timeout=2,
+        )
+        assert follow["answer_status"] == "answered"
+        assert [request.model for request in second.requests] == ["new-model"]
+        assert second.requests[0].provider_profile_id == "provider-new"
+        assert second.requests[0].config_revision == "cfg_new"
+        assert follow["_meta"]["provider_mode"] == ("mock" if new_kind == "mock" else "live")
+    finally:
+        db.dispose()
+
+
+async def test_pending_health_probe_is_never_closed_by_a_swap(tmp_path) -> None:
+    from app.llm.gateway import ModelGateway
+
+    settings = Settings(mode="mock", data_dir=tmp_path / "data", log_dir=tmp_path / "logs").model_copy(
+        update={"ai_runtime_config_revision": "cfg_old"}
+    )
+    db = Database(settings)
+    db.migrate()
+    first = _gated("mock", revision="cfg_old", tools=True)
+    second = _gated("mock", revision="cfg_new", tools=True)
+    second.health_release.set()
+    gateway = ModelGateway(settings, db, "token", ai_client=first)
+    try:
+        refresh = asyncio.create_task(gateway.refresh_runtime())
+        await asyncio.wait_for(first.health_started.wait(), timeout=2)
+        settings.ai_runtime_config_revision = "cfg_new"
+        await gateway.replace_runtime(second, settings)
+        assert first.closed is False, "a probe in flight must keep its client alive"
+        first.health_release.set()
+        snapshot = await asyncio.wait_for(refresh, timeout=2)
+        # The stale answer was discarded and the new generation was probed.
+        assert snapshot["revision"] == "cfg_new"
+        assert first.closed is True
+    finally:
+        db.dispose()

@@ -149,18 +149,24 @@ def _as_aware(value: dt.datetime) -> dt.datetime:
 
 
 class _RuntimeHandle:
-    """One installed runtime client with its in-flight request count.
+    """One immutable runtime generation: client, settings and capabilities.
 
-    A settings switch replaces the handle synchronously. Requests that already
-    captured the previous handle keep using that client and its settings
-    snapshot; the old client is closed once its last request returns, so a
-    swap can never cut an in-flight stream or mix two configurations.
+    A settings switch installs a new handle synchronously. A request captures
+    its handle before any await and uses only that handle's client, settings
+    snapshot and capability state, so a swap or a slow health probe can never
+    mix an old configuration with a new client. The old client is closed once
+    its last in-flight request returns.
     """
 
-    def __init__(self, client: Any) -> None:
+    def __init__(self, client: Any, settings: Settings) -> None:
         self.client = client
+        self.settings = settings.model_copy(deep=True)
         self.in_flight = 0
         self.retired = False
+        self.capabilities: dict[str, Any] = {}
+        self.limits: dict[str, Any] = {}
+        self.capabilities_loaded = False
+        self.capabilities_revision = ""
 
 
 async def _close_runtime(client: Any) -> None:
@@ -304,87 +310,133 @@ class ModelGateway:
         self.settings = settings
         self.db = db
         self.token = token
-        self._handle: _RuntimeHandle | None = _RuntimeHandle(ai_client) if ai_client is not None else None
+        self._handle: _RuntimeHandle | None = (
+            _RuntimeHandle(ai_client, settings) if ai_client is not None else None
+        )
         self.semaphore = asyncio.Semaphore(max(1, settings.llm_max_concurrency))
         self.replay_adapter = ReplayAdapter(settings.data_dir / "replay")
-        # Capabilities decide the one provisional channel a chat request may
-        # use; they are refreshed from the runtime's health view.
-        self.capabilities: dict[str, Any] = {}
-        self.limits: dict[str, Any] = {}
-        self._capabilities_loaded = False
-        self._capabilities_revision = ""
 
     @property
     def ai_client(self) -> Any | None:
         return self._handle.client if self._handle is not None else None
 
-    async def replace_runtime(self, client: Any) -> dict[str, Any]:
-        """Install a runtime client atomically and retire the previous one.
+    @property
+    def capabilities(self) -> dict[str, Any]:
+        return dict(self._handle.capabilities) if self._handle is not None else {}
 
-        The assignment is synchronous, so no request can observe a half-swapped
-        gateway. In-flight calls keep the client they captured; the old client
-        is closed when its last request returns.
+    @property
+    def limits(self) -> dict[str, Any]:
+        return dict(self._handle.limits) if self._handle is not None else {}
+
+    async def sync_runtime(self, client: Any, settings: Settings) -> dict[str, Any]:
+        """Bind the installed runtime to one settings generation.
+
+        A changed client (mode/runtime address switch) installs a new handle;
+        the same client only takes a fresh settings snapshot, so a provider
+        update is visible to the next request without closing the client.
         """
         previous = self._handle
-        self._handle = _RuntimeHandle(client)
-        self.capabilities = {}
-        self.limits = {}
-        self._capabilities_loaded = False
-        self._capabilities_revision = ""
+        if previous is not None and previous.client is client:
+            previous.settings = settings.model_copy(deep=True)
+            previous.capabilities_loaded = False
+            return await self.refresh_runtime()
+        return await self.replace_runtime(client, settings)
+
+    async def replace_runtime(self, client: Any, settings: Settings | None = None) -> dict[str, Any]:
+        """Install a runtime generation atomically and retire the previous one.
+
+        The assignment is synchronous, so no request can observe a half-swapped
+        gateway. In-flight calls keep the handle (client, settings, capability
+        probe) they captured; the old client is closed only after its last
+        in-flight request returns.
+        """
+        previous = self._handle
+        snapshot = settings if settings is not None else self.settings
+        self._handle = _RuntimeHandle(client, snapshot)
         if previous is not None and previous.client is not client:
             previous.retired = True
             if previous.in_flight == 0:
                 await _close_runtime(previous.client)
         if client is None:
-            return runtime_snapshot(self.settings, status="unavailable")
+            return runtime_snapshot(snapshot, status="unavailable")
         return await self.refresh_runtime()
 
     def apply_runtime_health(self, health: dict[str, Any] | None) -> None:
+        handle = self._handle
+        if handle is not None:
+            self._apply_handle_health(handle, health)
+
+    @staticmethod
+    def _apply_handle_health(handle: _RuntimeHandle, health: dict[str, Any] | None) -> None:
         capabilities = (health or {}).get("capabilities")
-        self.capabilities = dict(capabilities) if isinstance(capabilities, dict) else {}
+        handle.capabilities = dict(capabilities) if isinstance(capabilities, dict) else {}
         limits = (health or {}).get("limits")
-        self.limits = dict(limits) if isinstance(limits, dict) else {}
-        self._capabilities_loaded = True
-        self._capabilities_revision = str((health or {}).get("revision") or "")
+        handle.limits = dict(limits) if isinstance(limits, dict) else {}
+        handle.capabilities_loaded = True
+        handle.capabilities_revision = str((health or {}).get("revision") or "")
 
     async def refresh_runtime(self) -> dict[str, Any]:
-        """Probe the runtime and return the public snapshot for settings/ready."""
-        if self.ai_client is None:
-            return runtime_snapshot(self.settings, status="unavailable")
-        try:
-            health = await self.ai_client.health()
-        except AiRuntimeError:
-            self.capabilities = {}
-            self._capabilities_loaded = True
-            self._capabilities_revision = ""
-            return runtime_snapshot(self.settings, status="degraded")
-        self.apply_runtime_health(health)
-        return runtime_snapshot(self.settings, health)
+        """Probe the current runtime and return the public settings snapshot.
 
-    async def _ensure_capabilities(self) -> None:
-        """Load capabilities once, and again after the runtime revision moves."""
-        revision = self.settings.ai_runtime_config_revision
-        if self.ai_client is None:
-            return
-        if self._capabilities_loaded and self._capabilities_revision == revision:
+        A health answer is only applied to the handle it was probed from; if a
+        swap wins the race the probe is retried against the new generation, so
+        a stale answer can never describe a newer client.
+        """
+        for _attempt in range(2):
+            handle = self._handle
+            if handle is None or handle.client is None:
+                return runtime_snapshot(self.settings, status="unavailable")
+            # The probe itself is in-flight use: a concurrent switch must not
+            # close this client before its health answer returns.
+            handle.in_flight += 1
+            try:
+                try:
+                    health: dict[str, Any] | None = await handle.client.health()
+                except Exception:  # noqa: BLE001 - a probe must never raise
+                    health = None
+            finally:
+                handle.in_flight -= 1
+                if handle.retired and handle.in_flight == 0:
+                    await _close_runtime(handle.client)
+            if self._handle is not handle:
+                # A settings/client switch completed while health was pending:
+                # discard the old answer and ask the new generation once.
+                continue
+            if health is None:
+                handle.capabilities = {}
+                handle.limits = {}
+                handle.capabilities_loaded = True
+                handle.capabilities_revision = ""
+                return runtime_snapshot(handle.settings, status="degraded")
+            self._apply_handle_health(handle, health)
+            return runtime_snapshot(handle.settings, health)
+        handle = self._handle
+        return runtime_snapshot(handle.settings if handle is not None else self.settings, status="degraded")
+
+    async def _ensure_capabilities(self, handle: _RuntimeHandle) -> None:
+        """Load capabilities on this request's own handle generation."""
+        revision = handle.settings.ai_runtime_config_revision
+        if handle.capabilities_loaded and handle.capabilities_revision == revision:
             return
         try:
-            health = await self.ai_client.health()
+            health = await handle.client.health()
         except Exception:  # noqa: BLE001 - a probe must never fail a generation
-            self._capabilities_loaded = True
-            self.capabilities = {}
-            self._capabilities_revision = revision
+            handle.capabilities_loaded = True
+            handle.capabilities = {}
+            handle.limits = {}
+            handle.capabilities_revision = revision
             return
-        self.apply_runtime_health(health)
-        if not self._capabilities_revision:
+        self._apply_handle_health(handle, health)
+        if not handle.capabilities_revision:
             # Health may not name a revision (mock/replay); keep the loaded
             # flag but re-probe when the settings revision changes.
-            self._capabilities_revision = revision
+            handle.capabilities_revision = revision
 
-    def _provisional_mode(self, contract: GenerationContract) -> str:
+    @staticmethod
+    def _provisional_mode(handle: _RuntimeHandle, contract: GenerationContract) -> str:
         if contract.mode != "agent":
             return contract.mode
-        return "json_text" if self.capabilities.get("tools") is False else "agent"
+        return "json_text" if handle.capabilities.get("tools") is False else "agent"
 
     # -- routing ---------------------------------------------------------
     def resolve_target(self, settings: Settings | None = None) -> tuple[str, str]:
@@ -1208,9 +1260,68 @@ class ModelGateway:
         stream: bool,
         length_recovery: bool | None,
     ) -> dict[str, Any]:
-        if self.ai_client is None:
+        """Pin one runtime generation for the whole request.
+
+        The handle is captured and its in-flight count raised before the first
+        await, so the client, the settings snapshot and the capability probe
+        all belong to the same generation. A settings switch during the probe
+        installs a new handle and retires this one only after the request
+        returns; the new handle is never described by this probe's health.
+        """
+        handle = self._handle
+        if handle is None or handle.client is None:
             raise CoScienceError("SIDECAR_UNAVAILABLE", message="本地 AI runtime 尚未配置。", retryable=True)
-        settings = self.settings.model_copy(deep=True)
+        handle.in_flight += 1
+        try:
+            return await self._run_contract_generation(
+                handle,
+                contract,
+                payload,
+                alias_map=alias_map,
+                project_id=project_id,
+                run_id=run_id,
+                task_step_id=task_step_id,
+                group_key=group_key,
+                deadline_at=deadline_at,
+                cancel_event=cancel_event,
+                fault=fault,
+                on_text_delta=on_text_delta,
+                on_tool_delta=on_tool_delta,
+                on_reset=on_reset,
+                context=context,
+                extra_system=extra_system,
+                stream=stream,
+                length_recovery=length_recovery,
+            )
+        finally:
+            handle.in_flight -= 1
+            if handle.retired and handle.in_flight == 0:
+                await _close_runtime(handle.client)
+
+    async def _run_contract_generation(
+        self,
+        handle: _RuntimeHandle,
+        contract: GenerationContract,
+        payload: dict[str, Any],
+        *,
+        alias_map: dict[str, str],
+        project_id: str,
+        run_id: str | None,
+        task_step_id: str | None,
+        group_key: str,
+        deadline_at: dt.datetime | None,
+        cancel_event: asyncio.Event | None,
+        fault: str | None,
+        on_text_delta: Callable[[str], bool | None] | None,
+        on_tool_delta: Callable[[str], None] | None,
+        on_reset: Callable[[], None] | None,
+        context: ContractContext | None,
+        extra_system: str,
+        stream: bool,
+        length_recovery: bool | None,
+    ) -> dict[str, Any]:
+        settings = handle.settings
+        client = handle.client
         contract_context = context or self._contract_context(
             contract,
             payload,
@@ -1266,9 +1377,9 @@ class ModelGateway:
 
         channels: _ProvisionalChannels | None = None
         if contract.mode in {"agent", "text", "json_text"} and (on_text_delta or on_tool_delta or on_reset):
-            await self._ensure_capabilities()
+            await self._ensure_capabilities(handle)
             channels = _ProvisionalChannels(
-                self._provisional_mode(contract),
+                self._provisional_mode(handle, contract),
                 on_text=on_text_delta,
                 on_tool=on_tool_delta,
                 on_reset=on_reset,
@@ -1283,20 +1394,12 @@ class ModelGateway:
             # structured payload it needs through metadata instead.
             metadata["chat_text_payload"] = payload
 
-        # Capture the current runtime only after the last capability probe:
-        # from here to ``in_flight += 1`` there is no await, so the client and
-        # the settings snapshot it serves cannot change under this request.
-        handle = self._handle
-        if handle is None or handle.client is None:
-            raise CoScienceError("SIDECAR_UNAVAILABLE", message="本地 AI runtime 尚未配置。", retryable=True)
-        client = handle.client
         provider_mode = "mock" if isinstance(client, FakeAiRuntimeClient) else "live"
         if isinstance(client, FakeAiRuntimeClient):
             provider_mode = client.mode if client.mode in {"mock", "replay"} else "live"
 
         acquired = False
         try:
-            handle.in_flight += 1
             await acquire_with_cancel(self.semaphore, cancel_event)
             acquired = True
             if cancel_event is not None and cancel_event.is_set():
@@ -1517,11 +1620,8 @@ class ModelGateway:
             }
             return data
         finally:
-            handle.in_flight -= 1
             if acquired:
                 self.semaphore.release()
-            if handle.retired and handle.in_flight == 0:
-                await _close_runtime(client)
 
     def _validated_result(
         self,
