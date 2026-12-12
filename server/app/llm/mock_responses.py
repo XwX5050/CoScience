@@ -244,7 +244,20 @@ def paper_card(payload: dict[str, Any], fault: str | None = None) -> dict[str, A
                     "verification_note": "",
                 }
             )
-    return _with_fault(card, fault)
+    card = _with_fault(card, fault)
+    group = payload.get("group") if isinstance(payload.get("group"), dict) else {}
+    group_kind = str(group.get("kind") or payload.get("group_kind") or "")
+    if group_kind == "fields":
+        # A fields group asks only for the standard fields listed in group.keys;
+        # the whole-card mock would otherwise leave the strict fields object empty.
+        keys = group.get("keys") or payload.get("group_keys") or ()
+        document_ids = group.get("document_ids") or payload.get("document_ids") or ()
+        return {
+            "schema_version": card.get("schema_version"),
+            "document_id": card.get("document_id") or next(iter(document_ids), None),
+            "fields": {str(key): card.get(str(key), []) for key in keys},
+        }
+    return card
 
 
 def matrix(payload: dict[str, Any], fault: str | None = None) -> dict[str, Any]:

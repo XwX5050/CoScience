@@ -989,3 +989,50 @@ async def test_pending_health_probe_is_never_closed_by_a_swap(tmp_path) -> None:
         assert first.closed is True
     finally:
         db.dispose()
+
+
+def test_mock_card_fields_group_wraps_only_the_requested_fields() -> None:
+    from app.llm import mock_responses
+
+    base = {
+        "document_id": "doc1",
+        "paper_no": "P1",
+        "title": "P1",
+        "evidence": [{"alias": "E1", "text": "96 名参与者。", "document_id": "doc1"}],
+    }
+    card = mock_responses.paper_card(
+        {**base, "group": {"kind": "fields", "keys": ["methods", "main_results"], "document_ids": ["doc1"]}}
+    )
+    assert card["document_id"] == "doc1"
+    assert set(card["fields"]) == {"methods", "main_results"}
+    assert card["fields"]["methods"] and "text" in card["fields"]["methods"][0]
+
+    summary = mock_responses.paper_card({**base, "group": {"kind": "summary", "document_ids": ["doc1"]}})
+    assert summary["summary_sentences"] and "fields" not in summary
+
+
+async def test_mock_card_fields_group_passes_the_contract(tmp_path) -> None:
+    from app.llm.gateway import ModelGateway
+
+    settings, db, runtime = _offline_runtime(tmp_path)
+    gateway = ModelGateway(settings, db, "token", ai_client=runtime)
+    payload = {
+        "document_id": "doc1",
+        "paper_no": "P1",
+        "title": "P1",
+        "evidence": [{"alias": "E1", "text": "96 名参与者。", "document_id": "doc1"}],
+        "group": {"kind": "fields", "keys": ["methods"], "document_ids": ["doc1"]},
+    }
+    try:
+        data = await gateway.complete_structured(
+            "paper_card",
+            payload,
+            alias_map={"E1": "ev1"},
+            project_id="p1",
+        )
+    finally:
+        db.dispose()
+    assert data["document_id"] == "doc1"
+    assert set(data["fields"]) == {"methods"}
+    assert data["fields"]["methods"]
+    assert data["fields"]["methods"][0]["statement_type"] == "direct"
