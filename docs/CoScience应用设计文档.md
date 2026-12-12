@@ -292,14 +292,15 @@ Tauri 启动时创建只有当前用户可读的 handshake 文件，包含 `pid 
 
 统一使用 multipart 字节流导入：桌面 WebView 通过 Tauri fs 插件在用户授权的 scope 内读取文件，再把字节流 POST 给 sidecar；浏览器开发模式同样使用 multipart。Python 后端不接收任意本地路径，因此不存在 Tauri scope 无法跨进程生效的问题。后端将文件复制到项目 `files/` 目录并按 SHA256 命名，记录原始文件名、哈希、大小和 MIME，之后只使用托管副本；`realpath` 只校验自身生成的托管路径，拒绝符号链接逃逸。
 
-解析器采用适配器：
+解析器采用分层 MinerU 适配器（`server/app/parsing/**`，`PARSER_VERSION=4.2.3-adapter-4`）：
 
-- 快速路径：pdfplumber/pypdf 提取文本层、元数据、页面尺寸、字符位置与基础表格。
-- 复杂布局：Docling 补充阅读顺序、表格结构、bbox 和 charspan；必须先做性能基准，不默认开启全部 enrichment。
-- 元数据：本地 GROBID 可作为可选增强，不作为核心启动依赖。
-- OCR：仅对无文本层或低文本覆盖页面启用本地 OCR，逐页保存置信度。
-
-统一解析结果为 `Page → Block → Evidence`：页面保存宽高与 rotation；块保存阅读顺序、类型、bbox 和字符区间；Evidence 是最小可引用单元。表格尽量保留行/列/单元格语义，图注与所属页面绑定。参考文献、致谢、页眉页脚默认不进入问答索引，但原解析文本保留供人工查看。
+- 逐页探针：pypdfium2 只读文本层、图片面积、页尺寸与旋转，不加载模型；按页判定文本、扫描、稀疏、空白/矢量页。禁止用文档级 `classify()` 代替页级判断，避免混合文档里的扫描页被静默丢掉。
+- 默认层：`flash + txt` 使用 PDFium/docvortex 原生文本层和 MinerU 阅读顺序，不加载 ONNX/OCR/VLM。保留原生块顺序，只允许把 `header` 移到页首、`footer`/`page_number` 移到页尾；正文块相对顺序永不被 x/y 阈值重排。
+- 结构升级：空公式、表格标题无表格、空表格、未标注大图、顺序/bbox/文本召回门禁触发的页升级到 `basic + txt`；图片表格先用 1–2 页样本校准，再决定批量升级，避免对没有表格的大图页盲目升级。
+- OCR 与兜底：扫描/稀疏页走 `basic + auto`；仍不可读的页升级 `standard + auto`；旋转文档整篇保留 `normalise_rotated_pdf + standard/ocr` 路径。每页最多一个最终结果，不跨档拼接块。
+- 输出契约：`Page → Block → Evidence`；块保留 `kind`（`text`/`table`/`figure_caption`）并新增 `block_type` 闭集（`title`、`heading`、`body`、`reference`、`header`、`footer`、`page_number`、`table`、`table_caption`、`figure_caption`、`equation`、`list`、`code`、`footnote`、`aside` 等）；字符偏移相对 `Page.text`，bbox 为 0–1 归一化、左上原点。references/acknowledgements 不进入索引，appendix/supplementary 可索引但不继承 references。
+- 诊断与版本：解析 artifact 记录 `routing`（document_route、逐页 route/reason、chunks、warnings、版本），不保存正文、bbox 或路径；`PARSER_MAJOR=3`、`PARSER_VERSION=4.2.3-adapter-4` 是检查点身份。旧 pdfplumber/adapter-3 结果保留可读，下一次分析/重解析按现有 supersede/Revision 机制迁移，不回填历史行。
+- 验收：`fixtures/expected/tiered_parsing_golden.json` 固化 P1–P6、合成中文双栏、混合扫描、旋转页和 legacy pdfplumber 的路由/块类型/顺序/索引/偏移/bbox 摘要（不记录文本）；`scripts/parse_benchmark.py` 在同机同进程对比 `standard` 基线，冷/热分离、每篇 3 次取中位数，输出 `artifacts/parsing-benchmark.json`。墙钟只作为发布前证据，不进入普通 CI 断言。
 
 ### 6.4 模型网关与运行模式
 
@@ -737,6 +738,8 @@ JSONL 字段：`ts / level / event / trace_id / project_id / task_id / stage / d
 ### 14.2 性能与故障注入
 
 在明确参考机型上分别记录冷/热缓存的 P50/P95：导入、解析、单篇分析、矩阵、校验、渲染、模型次数、Token 与峰值内存。目标为标准样本 300 秒内，优化目标 240 秒内，禁止只报告最好一次。
+
+PDF 解析性能单独用 `server/.venv/bin/python scripts/parse_benchmark.py --cold` 记录：同机同语料（P1–P6）、同进程 `standard` 基线对比 tiered、冷/热分离、每篇 3 次取中位数，输出 `artifacts/parsing-benchmark.json`。验收目标：native 典型 ≤20 页 ≤2 秒；每篇 warm 加速 ≥1.5x；总体中位 ≥3x；P2/P3 纯文本/双栏 ≥5x；探针开销 ≤5%；P6 ≤15 秒。真实中文期刊和 100+ 页样本未覆盖时必须在报告中标 `unverified`，不得用合成样本冒充。墙钟断言不进入普通 CI。
 
 故障注入至少包括 2 倍模型延迟、429、连续超时、非法 JSON、侧栏关闭、应用重启、sidecar kill、磁盘只读和一篇损坏 PDF。部分输出必须显式标注，验收脚本不得把它判为完整成功。
 
