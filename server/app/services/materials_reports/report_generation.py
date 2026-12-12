@@ -1,13 +1,24 @@
-"""On-demand deep-read report generation and restore."""
+"""On-demand deep-read report generation and restore.
+
+The report is generated through the versioned ``submit_report`` contract. One
+call is the default; an exhausted output budget (``MODEL_OUTPUT_TRUNCATED``)
+splits the report into the 3 + 2 section groups with their own group-specific
+schemas, and the validated groups are merged back into the fixed five-section
+shape. Cancellation and deadlines never leave a ready report or a current
+artifact behind.
+"""
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ...ai.contracts import REPORT_SECTION_KEYS
+from ...ai.grouping import GroupPlan, plan_report_groups
 from ...config import Settings
 from ...db import Database
 from ...errors import CoScienceError
@@ -22,12 +33,78 @@ from .artifacts import demote_current, discard_artifact_file, load_artifact_json
 from .identity import normalize_focus, report_identity, report_key, sha
 from .schema import report_shape_violations, validate_report_payload
 
+_CANCELLED = "CANCELLED"
+_DEADLINE_EXCEEDED = "DEADLINE_EXCEEDED"
+
 
 def _error_payload(exc: BaseException) -> dict[str, Any]:
     """Keep failed-report diagnostics readable even for message-less errors."""
     code = exc.code if isinstance(exc, CoScienceError) else type(exc).__name__
     message = str(exc).strip() or code
     return {"error": code, "message": message[:500]}
+
+
+def _as_aware(value: dt.datetime) -> dt.datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=dt.UTC)
+
+
+def _raise_if_stopped(cancel_event: asyncio.Event | None, deadline_at: dt.datetime | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise CoScienceError(_CANCELLED)
+    if deadline_at is not None and _as_aware(deadline_at) <= dt.datetime.now(dt.UTC):
+        raise CoScienceError(_DEADLINE_EXCEEDED)
+
+
+def _merge_sections(first: dict[str, Any], second: dict[str, Any], *, document_id: str) -> dict[str, Any]:
+    combined = list(first.get("sections") or []) + list(second.get("sections") or [])
+    keys = [section.get("key") for section in combined if isinstance(section, dict)]
+    if len(keys) != len(combined) or len(set(keys)) != len(keys):
+        raise CoScienceError(
+            "MODEL_SCHEMA_VIOLATION",
+            message="精读报告分组结果无法合并。",
+            detail={"reason": "section_key_coverage", "sections": keys[:8]},
+            scope={"stage": "report", "document_id": document_id},
+        )
+    by_key = {section["key"]: section for section in combined}
+    sections = [by_key[key] for key in REPORT_SECTION_KEYS if key in by_key]
+    if len(sections) != len(REPORT_SECTION_KEYS):
+        raise CoScienceError(
+            "MODEL_SCHEMA_VIOLATION",
+            message="精读报告分组结果缺少必要章节。",
+            detail={"reason": "section_key_coverage", "sections": keys[:8]},
+            scope={"stage": "report", "document_id": document_id},
+        )
+    key_quotes = second.get("key_quotes")
+    if not isinstance(key_quotes, list):
+        key_quotes = first.get("key_quotes")
+    return {"document_id": document_id, "sections": sections, "key_quotes": key_quotes or []}
+
+
+async def _run_report_group(
+    gateway: ModelGateway,
+    plan: GroupPlan,
+    *,
+    payload: dict[str, Any],
+    alias_map: dict[str, str],
+    project_id: str,
+    run_id: str | None,
+    task_step_id: str | None,
+    deadline_at: dt.datetime | None,
+    cancel_event: asyncio.Event | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    raw = await gateway.complete_structured(
+        "report",
+        {**payload, "group": plan.descriptor()},
+        alias_map=alias_map,
+        project_id=project_id,
+        run_id=run_id,
+        task_step_id=task_step_id,
+        group_key=plan.group_key,
+        deadline_at=deadline_at,
+        cancel_event=cancel_event,
+    )
+    meta = raw.pop("_meta", {})
+    return raw, meta if isinstance(meta, dict) else {}
 
 
 async def generate_report(
@@ -38,6 +115,10 @@ async def generate_report(
     project_id: str,
     document_id: str,
     focus: str = "",
+    run_id: str | None = None,
+    task_step_id: str | None = None,
+    deadline_at: dt.datetime | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> dict[str, Any]:
     normalized_focus = normalize_focus(focus)
     model_id = settings.llm_model
@@ -120,16 +201,48 @@ async def generate_report(
     artifact_path: str | None = None
     committed = False
     try:
-        raw = await gateway.complete_json(
-            stage="report",
-            payload=payload,
-            alias_map=alias_map.as_dict(),
-            project_id=project_id,
-        )
+        plan = plan_report_groups(document_id=document_id)[0]
+        try:
+            raw, meta = await _run_report_group(
+                gateway,
+                plan,
+                payload=payload,
+                alias_map=alias_map.as_dict(),
+                project_id=project_id,
+                run_id=run_id,
+                task_step_id=task_step_id,
+                deadline_at=deadline_at,
+                cancel_event=cancel_event,
+            )
+        except CoScienceError as exc:
+            if exc.code != "MODEL_OUTPUT_TRUNCATED":
+                raise
+            first_plan, second_plan = plan_report_groups(document_id=document_id, split=True)
+            first, _ = await _run_report_group(
+                gateway,
+                first_plan,
+                payload=payload,
+                alias_map=alias_map.as_dict(),
+                project_id=project_id,
+                run_id=run_id,
+                task_step_id=task_step_id,
+                deadline_at=deadline_at,
+                cancel_event=cancel_event,
+            )
+            second, meta = await _run_report_group(
+                gateway,
+                second_plan,
+                payload=payload,
+                alias_map=alias_map.as_dict(),
+                project_id=project_id,
+                run_id=run_id,
+                task_step_id=task_step_id,
+                deadline_at=deadline_at,
+                cancel_event=cancel_event,
+            )
+            raw = _merge_sections(first, second, document_id=document_id)
         raw = validate_report_payload(raw, document_id=document_id)
-        meta = raw.pop("_meta", {})
-        if not isinstance(meta, dict):
-            meta = {}
+        _raise_if_stopped(cancel_event, deadline_at)
         with db.session() as session:
             evidence_rows = {
                 e.id: e
@@ -151,6 +264,15 @@ async def generate_report(
                     detail={"violations": report_result.violations[:8]},
                     scope={"stage": "report", "document_id": document_id},
                 )
+            shape_violations = report_shape_violations(cleaned, document_id=document_id)
+            if shape_violations:
+                raise CoScienceError(
+                    "MODEL_SCHEMA_VIOLATION",
+                    message="精读报告结构校验失败。",
+                    detail={"violations": shape_violations[:8]},
+                    scope={"stage": "report", "document_id": document_id},
+                )
+            _raise_if_stopped(cancel_event, deadline_at)
             artifact_path, digest, name = write_artifact(settings, project_id, "report", cleaned)
             key = report_key(document_id, normalized_focus)
             demote_current(session, project_id, "report", key)
@@ -172,6 +294,7 @@ async def generate_report(
             )
             session.add(artifact)
             session.flush()
+            _raise_if_stopped(cancel_event, deadline_at)
             row = session.get(Report, report_id)
             row.status = "ready"
             row.artifact_id = artifact.id

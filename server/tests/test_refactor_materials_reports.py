@@ -1,13 +1,14 @@
 """Focused regressions for materials/report cache identity and persistence.
 
-Covers the compatibility refactor of ``app.services.materials``:
+Covers the new-contract refactor of ``app.services.materials``:
 - Report.focus is normalized once for writes, cache identity and GET restore;
 - relevance is a response filter only (never rewrites the model rating, never
   silently ignored on cache reuse);
 - missing cards/sections and wrong document ids are MODEL_SCHEMA_VIOLATION and
   never leave a ready report/artifact;
 - soft-deleted documents cannot generate reports;
-- identity/artifact helpers keep the existing artifact key/identity formats.
+- identity/artifact helpers keep the artifact key format and bump the logic
+  version exactly once.
 """
 
 from __future__ import annotations
@@ -21,10 +22,98 @@ import httpx
 import pytest
 from sqlalchemy import func, select
 
+from app.ai.client import AiRuntimeError, FakeAiRuntimeClient, fake_structured_result
+from app.ai.contracts import REPORT_SECTION_KEYS, system_prompt_hash
 from app.ids import new_id
-from app.llm.gateway import SYSTEM_PROMPT
 from app.models import Artifact, ModelCall, Report
 from tests.conftest import import_corpus, wait_task
+
+
+class ContractMock(FakeAiRuntimeClient):
+    """Deterministic new-contract runtime for these regressions."""
+
+    def __init__(self) -> None:
+        super().__init__(mode="mock")
+
+    async def generate(
+        self,
+        request,
+        *,
+        deadline_at,
+        cancel_event,
+        on_text_delta=None,
+        on_tool_delta=None,
+        on_reset=None,
+    ):
+        self.requests.append(request)
+        if cancel_event is not None and cancel_event.is_set():
+            raise AiRuntimeError("ABORTED", detail={"cancel_reason": "user"}, request_attempted=False)
+        payload = json.loads(request.messages[0]["content"])["payload"]
+        group = payload.get("group") if isinstance(payload.get("group"), dict) else {}
+        if request.stage == "materials":
+            if group.get("kind") == "summary":
+                evidence = payload.get("evidence") or []
+                arguments = {
+                    "summary": {
+                        "text": "研究材料总览。",
+                        "evidence_ids": [evidence[0]["alias"]] if evidence else [],
+                    },
+                    "challenges": [],
+                }
+                tool = "submit_materials_summary"
+            else:
+                cards = []
+                for index, document in enumerate(payload.get("documents") or []):
+                    aliases = [item["alias"] for item in document.get("evidence") or []]
+                    cards.append(
+                        {
+                            "document_id": document["document_id"],
+                            "paper_no": document.get("paper_no") or "",
+                            "relevance": f"相关卡片 {index}",
+                            "relevance_level": ("high", "medium", "low")[index % 3],
+                            "usable_content": (
+                                [{"text": f"可用内容 {index}", "evidence_ids": [aliases[0]]}] if aliases else []
+                            ),
+                            "purpose": "实验设计",
+                            "boundary": "仅限原样本",
+                            "deep_read": "方法部分",
+                        }
+                    )
+                arguments = {"cards": cards}
+                tool = "submit_materials_cards"
+        elif request.stage == "report":
+            keys = list(group.get("keys") or [])
+            evidence = [item["alias"] for item in payload.get("evidence") or []]
+            arguments = {
+                "document_id": payload["document_id"],
+                "sections": [
+                    {
+                        "key": key,
+                        "title": key,
+                        "origin": "source_statement",
+                        "paragraphs": [
+                            {
+                                "text": f"{key} 段落。",
+                                "evidence_ids": [evidence[index % len(evidence)]] if evidence else [],
+                            }
+                        ],
+                    }
+                    for index, key in enumerate(keys)
+                ],
+            }
+            if group.get("kind") != "report_first":
+                arguments["key_quotes"] = [{"evidence_ids": [evidence[0]]}] if evidence else []
+            tool = "submit_report"
+        else:
+            raise AssertionError(f"unexpected stage: {request.stage}")
+        return fake_structured_result(arguments, tool_name=tool)
+
+
+@pytest.fixture(autouse=True)
+def contract_runtime(monkeypatch, live_server):
+    runtime = ContractMock()
+    monkeypatch.setattr(live_server["app"].state.gateway, "ai_client", runtime)
+    return runtime
 
 
 def _project(client: httpx.Client, name: str = "材料与报告重构项目") -> dict:
@@ -65,35 +154,48 @@ def _meta() -> dict:
     return {"model_id": "fake", "prompt_hash": "fake", "provider_mode": "mock", "model_call_id": "mc-fake"}
 
 
-def _material_cards(payload: dict, *, levels: list[str | None], document_id: str | None = None) -> list[dict]:
-    document = payload["documents"][0]
-    aliases = [item["alias"] for item in document["evidence"]]
+def _material_cards(payload: dict, *, levels: list[str], document_ids: list[str] | None = None) -> list[dict]:
     cards = []
+    documents = payload["documents"]
     for index, level in enumerate(levels):
-        card = {
-            "document_id": document_id or document["document_id"],
-            "paper_no": document["paper_no"],
-            "relevance": f"card-{index}",
-            "usable_content": [{"text": f"可用内容 {index}", "evidence_ids": [aliases[index % len(aliases)]]}],
-            "purpose": "实验设计",
-            "boundary": "仅限原样本",
-            "deep_read": "方法部分",
-        }
-        if level is not None:
-            card["relevance_level"] = level
-        cards.append(card)
+        document = documents[min(index, len(documents) - 1)]
+        aliases = [item["alias"] for item in document["evidence"]]
+        cards.append(
+            {
+                "document_id": (document_ids[index] if document_ids else document["document_id"]),
+                "paper_no": document["paper_no"],
+                "relevance": f"card-{index}",
+                "relevance_level": level,
+                "usable_content": [{"text": f"可用内容 {index}", "evidence_ids": [aliases[index % len(aliases)]]}],
+                "purpose": "实验设计",
+                "boundary": "仅限原样本",
+                "deep_read": "方法部分",
+            }
+        )
     return cards
 
 
-def _report_sections(payload: dict) -> list[dict]:
-    alias = payload["evidence"][0]["alias"]
+def _materials_summary(payload: dict) -> dict:
+    evidence = payload.get("evidence") or []
+    return {
+        "_meta": _meta(),
+        "summary": {"text": "汇总。", "evidence_ids": [evidence[0]["alias"]] if evidence else []},
+        "challenges": [],
+    }
+
+
+def _report_sections(payload: dict, *, keys: tuple[str, ...] = REPORT_SECTION_KEYS) -> list[dict]:
+    aliases = [item["alias"] for item in payload["evidence"]]
     return [
         {
-            "key": "research_question",
-            "title": "研究问题",
+            "key": key,
+            "title": key,
             "origin": "source_statement",
-            "paragraphs": [{"text": "研究问题引文。", "evidence_ids": [alias]}],
+            "paragraphs": [
+                {"text": f"{key} 引文。", "evidence_ids": [aliases[index % len(aliases)]]}
+            ],
         }
+        for index, key in enumerate(keys)
     ]
 
 
@@ -144,44 +246,39 @@ def test_report_focus_is_normalized_for_write_identity_and_restore(client: httpx
 def test_relevance_filters_response_without_rewriting_model_rating(
     client: httpx.Client, live_server, corpus, monkeypatch
 ) -> None:
-    project, document_ids = _parsed_project(client, corpus)
+    project, document_ids = _parsed_project(client, corpus, 2)
     calls = 0
 
-    async def model_with_levels(**kwargs):
+    async def model_with_levels(contract, payload, **kwargs):
         nonlocal calls
         calls += 1
-        payload = kwargs["payload"]
+        if (payload.get("group") or {}).get("kind") == "summary":
+            return _materials_summary(payload)
         return {
             "_meta": _meta(),
-            "schema_version": "1.0",
-            "cards": _material_cards(payload, levels=[None, "high"]),
-            "summary": {
-                "text": "汇总。",
-                "evidence_ids": [payload["documents"][0]["evidence"][0]["alias"]],
-            },
-            "challenges": [],
+            "cards": _material_cards(payload, levels=["", "high"]),
         }
 
-    monkeypatch.setattr(live_server["app"].state.gateway, "complete_json", model_with_levels)
+    monkeypatch.setattr(live_server["app"].state.gateway, "complete_structured", model_with_levels)
 
     first = client.post(f"/api/v1/projects/{project['id']}/materials", json={"relevance": "high"})
     assert first.status_code == 200, first.text
     assert first.json()["reused"] is False
-    assert calls == 1
+    assert calls == 2
     first_cards = first.json()["content"]["cards"]
     assert [card["relevance"] for card in first_cards] == ["card-1"]
 
     stored = client.get(f"/api/v1/projects/{project['id']}/materials/current")
     assert stored.status_code == 200, stored.text
     by_marker = {card["relevance"]: card for card in stored.json()["content"]["cards"]}
-    assert by_marker["card-0"].get("relevance_level", "unrated") == "unrated"
+    assert by_marker["card-0"]["relevance_level"] == "unrated"
     assert by_marker["card-1"]["relevance_level"] == "high"
 
     filtered_low = client.post(f"/api/v1/projects/{project['id']}/materials", json={"relevance": "low"})
     assert filtered_low.status_code == 200, filtered_low.text
     assert filtered_low.json()["reused"] is True
     assert filtered_low.json()["content"]["cards"] == []
-    assert calls == 1, "relevance filtering must not trigger a new model call"
+    assert calls == 2, "relevance filtering must not trigger a new model call"
 
     restored_high = client.get(f"/api/v1/projects/{project['id']}/materials/current", params={"relevance": "high"})
     assert restored_high.status_code == 200, restored_high.text
@@ -202,19 +299,10 @@ def test_materials_without_cards_is_schema_violation_and_writes_no_artifact(
 ) -> None:
     project, document_ids = _parsed_project(client, corpus)
 
-    async def missing_cards(**kwargs):
-        payload = kwargs["payload"]
-        return {
-            "_meta": _meta(),
-            "schema_version": "1.0",
-            "summary": {
-                "text": "只有汇总。",
-                "evidence_ids": [payload["documents"][0]["evidence"][0]["alias"]],
-            },
-            "challenges": [],
-        }
+    async def missing_cards(contract, payload, **kwargs):
+        return _materials_summary(payload)
 
-    monkeypatch.setattr(live_server["app"].state.gateway, "complete_json", missing_cards)
+    monkeypatch.setattr(live_server["app"].state.gateway, "complete_structured", missing_cards)
     response = client.post(f"/api/v1/projects/{project['id']}/materials", json={})
     assert response.status_code == 422, response.text
     assert response.json()["code"] == "MODEL_SCHEMA_VIOLATION"
@@ -231,23 +319,15 @@ def test_materials_card_with_foreign_document_id_is_schema_violation(
 ) -> None:
     project, document_ids = _parsed_project(client, corpus)
 
-    async def foreign_document(**kwargs):
-        payload = kwargs["payload"]
-        cards = _material_cards(payload, levels=["high"], document_id="doc_not_in_project")
+    async def foreign_document(contract, payload, **kwargs):
+        if (payload.get("group") or {}).get("kind") == "summary":
+            return _materials_summary(payload)
+        cards = _material_cards(payload, levels=["high"], document_ids=["doc_not_in_project"])
         for card in cards:
             card["usable_content"] = []
-        return {
-            "_meta": _meta(),
-            "schema_version": "1.0",
-            "cards": cards,
-            "summary": {
-                "text": "汇总。",
-                "evidence_ids": [payload["documents"][0]["evidence"][0]["alias"]],
-            },
-            "challenges": [],
-        }
+        return {"_meta": _meta(), "cards": cards}
 
-    monkeypatch.setattr(live_server["app"].state.gateway, "complete_json", foreign_document)
+    monkeypatch.setattr(live_server["app"].state.gateway, "complete_structured", foreign_document)
     response = client.post(f"/api/v1/projects/{project['id']}/materials", json={})
     assert response.status_code == 422, response.text
     assert response.json()["code"] == "MODEL_SCHEMA_VIOLATION"
@@ -265,10 +345,10 @@ def test_report_without_sections_is_schema_violation_without_ready_report(
     project, document_ids = _parsed_project(client, corpus)
     document_id = document_ids[0]
 
-    async def missing_sections(**kwargs):
-        return {"_meta": _meta(), "schema_version": "1.0", "document_id": document_id, "key_quotes": []}
+    async def missing_sections(contract, payload, **kwargs):
+        return {"_meta": _meta(), "document_id": document_id, "key_quotes": []}
 
-    monkeypatch.setattr(live_server["app"].state.gateway, "complete_json", missing_sections)
+    monkeypatch.setattr(live_server["app"].state.gateway, "complete_structured", missing_sections)
     response = client.post(f"/api/v1/documents/{document_id}/reports", json={"focus": "结构校验"})
     assert response.status_code == 422, response.text
     assert response.json()["code"] == "MODEL_SCHEMA_VIOLATION"
@@ -290,16 +370,15 @@ def test_report_with_wrong_document_id_is_schema_violation_without_ready_report(
     project, document_ids = _parsed_project(client, corpus)
     document_id = document_ids[0]
 
-    async def wrong_document(**kwargs):
-        payload = kwargs["payload"]
+    async def wrong_document(contract, payload, **kwargs):
         return {
             "_meta": _meta(),
-            "schema_version": "1.0",
             "document_id": "doc_from_another_paper",
             "sections": _report_sections(payload),
+            "key_quotes": [{"evidence_ids": [_report_sections(payload)[0]["paragraphs"][0]["evidence_ids"][0]]}],
         }
 
-    monkeypatch.setattr(live_server["app"].state.gateway, "complete_json", wrong_document)
+    monkeypatch.setattr(live_server["app"].state.gateway, "complete_structured", wrong_document)
     response = client.post(f"/api/v1/documents/{document_id}/reports", json={"focus": "文档归属"})
     assert response.status_code == 422, response.text
     assert response.json()["code"] == "MODEL_SCHEMA_VIOLATION"
@@ -319,22 +398,14 @@ def test_materials_card_with_non_list_evidence_ids_is_schema_violation(
 ) -> None:
     project, document_ids = _parsed_project(client, corpus)
 
-    async def malformed_evidence_ids(**kwargs):
-        payload = kwargs["payload"]
+    async def malformed_evidence_ids(contract, payload, **kwargs):
+        if (payload.get("group") or {}).get("kind") == "summary":
+            return _materials_summary(payload)
         cards = _material_cards(payload, levels=["high"])
         cards[0]["usable_content"] = [{"text": "证据字段不是列表。", "evidence_ids": "E1"}]
-        return {
-            "_meta": _meta(),
-            "schema_version": "1.0",
-            "cards": cards,
-            "summary": {
-                "text": "汇总。",
-                "evidence_ids": [payload["documents"][0]["evidence"][0]["alias"]],
-            },
-            "challenges": [],
-        }
+        return {"_meta": _meta(), "cards": cards}
 
-    monkeypatch.setattr(live_server["app"].state.gateway, "complete_json", malformed_evidence_ids)
+    monkeypatch.setattr(live_server["app"].state.gateway, "complete_structured", malformed_evidence_ids)
     response = client.post(f"/api/v1/projects/{project['id']}/materials", json={})
     assert response.status_code == 422, response.text
     assert response.json()["code"] == "MODEL_SCHEMA_VIOLATION"
@@ -352,13 +423,12 @@ def test_report_paragraph_with_non_list_evidence_ids_is_schema_violation(
     project, document_ids = _parsed_project(client, corpus)
     document_id = document_ids[0]
 
-    async def malformed_evidence_ids(**kwargs):
-        payload = kwargs["payload"]
+    async def malformed_evidence_ids(contract, payload, **kwargs):
         sections = _report_sections(payload)
         sections[0]["paragraphs"][0]["evidence_ids"] = "E1"
-        return {"_meta": _meta(), "schema_version": "1.0", "document_id": document_id, "sections": sections}
+        return {"_meta": _meta(), "document_id": document_id, "sections": sections, "key_quotes": []}
 
-    monkeypatch.setattr(live_server["app"].state.gateway, "complete_json", malformed_evidence_ids)
+    monkeypatch.setattr(live_server["app"].state.gateway, "complete_structured", malformed_evidence_ids)
     response = client.post(f"/api/v1/documents/{document_id}/reports", json={"focus": "证据字段结构"})
     assert response.status_code == 422, response.text
     assert response.json()["code"] == "MODEL_SCHEMA_VIOLATION"
@@ -409,17 +479,16 @@ def test_identity_helpers_keep_artifact_keys_and_identity_format() -> None:
         report_key,
     )
 
-    assert (MATERIALS_LOGIC_VERSION, REPORT_LOGIC_VERSION) == ("1", "1")
+    assert (MATERIALS_LOGIC_VERSION, REPORT_LOGIC_VERSION) == ("2", "2")
     assert RELEVANCE_LEVELS == ("high", "medium", "low", "unrated")
     assert normalize_focus("  方法与局限  ") == "方法与局限"
     assert normalize_focus(None) == ""
 
-    prompt_hash = hashlib.sha256(SYSTEM_PROMPT.encode()).hexdigest()
     expected_report = "\x1e".join(
         [
             "report",
-            "1",
-            prompt_hash,
+            "2",
+            system_prompt_hash("report"),
             "model-x",
             "doc-x",
             hashlib.sha256("方法与局限".encode()).hexdigest(),
@@ -432,8 +501,8 @@ def test_identity_helpers_keep_artifact_keys_and_identity_format() -> None:
     expected_materials = "\x1e".join(
         [
             "materials",
-            "1",
-            prompt_hash,
+            "2",
+            system_prompt_hash("materials"),
             "model-x",
             hashlib.sha256("\x1f".join(["方向", "问题", "目的"]).encode()).hexdigest(),
             hashlib.sha256("\x1f".join(["doc-a", "doc-b"]).encode()).hexdigest(),

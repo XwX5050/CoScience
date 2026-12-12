@@ -1,25 +1,28 @@
 """Cache identity, artifact keys and relevance vocabulary.
 
-The identity strings and keys are a compatibility surface: existing artifacts
-must stay reusable, so the formulas below match the pre-refactor code exactly.
+The identity strings and keys are a compatibility surface. Logic versions are
+bumped only when the generation contract changes in a way that alters output;
+the prompt/schema identity comes from the versioned generation contract rather
+than the legacy gateway prompt.
 """
 
 from __future__ import annotations
 
 import hashlib
 
+from ...ai.contracts import system_prompt_hash
 from ...errors import CoScienceError
-from ...llm.gateway import SYSTEM_PROMPT
 
 # generation-logic version for cache identity: bump when the extraction or
 # validation logic of materials/reports changes in a way that alters output.
-MATERIALS_LOGIC_VERSION = "1"
+MATERIALS_LOGIC_VERSION = "2"
 # Relevance levels are an explicit enum; the textual reason stays free-form.
 # Legacy material without a level is "unrated" (未评估) — never treated as low.
 RELEVANCE_LEVELS = ("high", "medium", "low", "unrated")
-REPORT_LOGIC_VERSION = "1"
+REPORT_LOGIC_VERSION = "2"
 
-SYSTEM_PROMPT_HASH = hashlib.sha256(SYSTEM_PROMPT.encode()).hexdigest()
+MATERIALS_PROMPT_HASH = system_prompt_hash("materials")
+REPORT_PROMPT_HASH = system_prompt_hash("report")
 
 
 def sha(value: str) -> str:
@@ -50,7 +53,7 @@ def materials_identity(
     parts = [
         "materials",
         MATERIALS_LOGIC_VERSION,
-        SYSTEM_PROMPT_HASH,
+        MATERIALS_PROMPT_HASH,
         model_id,
         sha("\x1f".join([direction.strip(), question.strip(), purpose.strip()])),
         sha("\x1f".join(sorted(document_ids))),
@@ -63,7 +66,7 @@ def report_identity(*, document_id: str, focus: str, evidence_digest: str, model
     parts = [
         "report",
         REPORT_LOGIC_VERSION,
-        SYSTEM_PROMPT_HASH,
+        REPORT_PROMPT_HASH,
         model_id,
         document_id,
         sha(normalize_focus(focus)),

@@ -8,7 +8,9 @@ from fastapi import APIRouter, Query, Request
 
 from ...errors import CoScienceError
 from ...services import materials as materials_service
-from .common import db_for, gateway_for, settings_for, string_list
+from ...services.materials_reports import materials_generation
+from ...services.materials_reports.request_scope import generation_scope
+from .common import MAX_DEADLINE_SECONDS, db_for, gateway_for, settings_for, string_list, trace_id_for
 
 router = APIRouter()
 
@@ -75,14 +77,23 @@ async def materials(request: Request, project_id: str, payload: dict[str, Any] |
     # Validate before generation: a malformed selector must never reach the
     # model call or leave an Artifact behind.
     document_ids = string_list(payload.get("document_ids"), "document_ids")
-    return await materials_service.extract_materials(
-        db_for(request),
-        gateway_for(request),
-        settings_for(request),
-        project_id=project_id,
-        direction=payload.get("research_direction"),
-        question=payload.get("research_question"),
-        purpose=payload.get("purpose"),
-        document_ids=document_ids or None,
-        relevance=payload.get("relevance"),
-    )
+    settings = settings_for(request)
+    deadline_seconds = min(max(1, settings.task_deadline_seconds), MAX_DEADLINE_SECONDS)
+    async with generation_scope(
+        deadline_seconds=deadline_seconds,
+        is_disconnected=request.is_disconnected,
+    ) as scope:
+        return await materials_generation.extract_materials(
+            db_for(request),
+            gateway_for(request),
+            settings,
+            project_id=project_id,
+            direction=payload.get("research_direction"),
+            question=payload.get("research_question"),
+            purpose=payload.get("purpose"),
+            document_ids=document_ids or None,
+            relevance=payload.get("relevance"),
+            run_id=trace_id_for(request),
+            deadline_at=scope.deadline_at,
+            cancel_event=scope.cancel_event,
+        )
