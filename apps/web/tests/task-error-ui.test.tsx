@@ -329,7 +329,7 @@ describe("TasksPage actionable failures", () => {
     const cancelled = taskDetail({
       state: "cancelled",
       units_completed: 1,
-      units_total: 2,
+      units_total: 4,
       error_code: "CANCELLED",
       error_message: "任务已取消，已完成阶段保留。",
       steps: [
@@ -361,12 +361,40 @@ describe("TasksPage actionable failures", () => {
           finished_at: "2026-12-12T08:00:20Z",
           detail: {},
         },
+        {
+          id: "step_card_failed",
+          stage: "card",
+          stage_label: "单篇精读",
+          document_id: "doc_2",
+          paper_no: "P2",
+          state: "failed",
+          attempt: 2,
+          error_code: "MODEL_SCHEMA_VIOLATION",
+          error_message: "模型返回结构不符合契约，已拒绝写入结果。",
+          started_at: "2026-12-12T08:00:20Z",
+          finished_at: "2026-12-12T08:00:40Z",
+          detail: {},
+        },
+        {
+          id: "step_matrix_interrupted",
+          stage: "matrix",
+          stage_label: "观点矩阵",
+          document_id: null,
+          paper_no: null,
+          state: "interrupted",
+          attempt: 1,
+          error_code: "SIDECAR_RESTARTED",
+          error_message: "任务被中断，可从检查点恢复。",
+          started_at: "2026-12-12T08:00:40Z",
+          finished_at: "2026-12-12T08:00:50Z",
+          detail: {},
+        },
       ],
     });
     apiMock.get.mockImplementation((path: string) => {
       if (path === "/api/v1/tasks?project_id=prj_test") {
         return Promise.resolve({
-          items: [listItem({ state: "cancelled", units_completed: 1, units_total: 2, error_code: "CANCELLED" })],
+          items: [listItem({ state: "cancelled", units_completed: 1, units_total: 4, error_code: "CANCELLED" })],
         });
       }
       if (path === `/api/v1/tasks/${TASK_ID}`) return Promise.resolve(cancelled);
@@ -379,8 +407,11 @@ describe("TasksPage actionable failures", () => {
     const outcome = await screen.findByRole("region", { name: "任务结果" });
     expect(within(outcome).getByText("已取消")).toBeVisible();
     expect(screen.queryByRole("region", { name: "未完成阶段与恢复动作" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("article", { name: /已取消/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("article", { name: /失败|中断|已取消/ })).not.toBeInTheDocument();
     expect(within(outcome).queryByRole("button", { name: /从检查点恢复/ })).not.toBeInTheDocument();
+    expect(screen.getByText("模型返回结构不符合契约，已拒绝写入结果。")).toBeVisible();
+    expect(screen.getByText("任务被中断，可从检查点恢复。")).toBeVisible();
+    expect(screen.getByText("论文已删除，跳过该阶段。")).toBeVisible();
   });
 });
 
@@ -395,6 +426,21 @@ describe("TaskStatusBar actionable status copy", () => {
     expect(screen.getByRole("link", { name: "查看原因与恢复" })).toBeInTheDocument();
     expect(screen.getAllByTitle("错误码：MODEL_OUTPUT_TRUNCATED").length).toBeGreaterThan(0);
     expect(document.querySelector(".progress span")).toHaveStyle({ width: "67%" });
+  });
+
+  it("qualifies deadline recovery in the status bar instead of promising only unfinished stages rerun", async () => {
+    apiMock.get.mockResolvedValue({
+      items: [listItem({ state: "partial", units_completed: 2, units_total: 6, error_code: "DEADLINE_EXCEEDED" })],
+    });
+    renderStatusBar();
+
+    expect(await screen.findByText("部分完成：已保留 2/6 项")).toBeVisible();
+    expect(screen.getByText("本轮时间预算耗尽")).toBeVisible();
+    expect(
+      screen.getByText(/复用仍有效的检查点；解析器、模型或研究画像变化、显式 reprocess 或依赖阶段会重跑并可能产生模型调用/),
+    ).toBeVisible();
+    expect(screen.queryByText(/只继续未完成阶段/)).not.toBeInTheDocument();
+    expect(document.querySelector(".progress span")).toHaveStyle({ width: "33%" });
   });
 
   it("uses failure wording and next-step guidance for auth failures without raw codes", async () => {

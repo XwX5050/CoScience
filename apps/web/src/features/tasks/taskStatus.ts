@@ -135,8 +135,9 @@ const ERROR_GUIDANCE: Record<string, ErrorGuidance> = {
   DEADLINE_EXCEEDED: {
     title: "本轮时间预算耗尽",
     explanation: "任务在截止时间前没有完成全部阶段，已生成的结果仍然保留。",
-    action: "从检查点恢复只会继续未完成阶段；必要时减少论文数量或调高任务时间预算。",
-    shortAction: "恢复只继续未完成阶段",
+    action:
+      "从检查点恢复会复用仍有效的检查点；解析器、模型或研究画像变化、显式 reprocess、检查点失效或依赖阶段变化时，相关阶段会重新运行并可能产生模型调用。必要时减少论文数量或调高任务时间预算。",
+    shortAction: "复用仍有效的检查点；解析器、模型或研究画像变化、显式 reprocess 或依赖阶段会重跑并可能产生模型调用",
     retryable: true,
   },
   SIDECAR_UNAVAILABLE: {
@@ -247,8 +248,8 @@ const ERROR_GUIDANCE: Record<string, ErrorGuidance> = {
   STEP_NOT_EXECUTED: {
     title: "阶段未执行",
     explanation: "任务在轮到该阶段前已经终止。",
-    action: "从检查点恢复后会继续执行该阶段。",
-    shortAction: "恢复后继续执行",
+    action: "从检查点恢复会优先执行该阶段；若检查点失效或依赖阶段变化，相关阶段会重新运行并可能产生模型调用。",
+    shortAction: "恢复后执行该阶段",
     retryable: true,
   },
   TASK_INTERRUPTED: {
@@ -454,8 +455,9 @@ export function isActionableFailureStep(
   taskState: string,
   step: { state: string; error_code: string | null },
 ): boolean {
+  if (taskState === "cancelled") return false;
   if (step.state === "failed" || step.state === "interrupted") return true;
-  return taskState !== "cancelled" && step.state === "cancelled" && Boolean(step.error_code);
+  return step.state === "cancelled" && Boolean(step.error_code);
 }
 
 export function stepLabel(step: { stage_label: string; paper_no: string | null }): string {

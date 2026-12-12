@@ -48,14 +48,16 @@ describe("task state semantics", () => {
     expect(taskStateInfo("custom_state").label).toBe("custom_state");
   });
 
-  it("includes error-bearing cancelled steps only while the task itself is not user-cancelled", () => {
+  it("uses the prominent failure panel only while the task itself is not user-cancelled", () => {
     expect(isActionableFailureStep("partial", { state: "cancelled", error_code: "DOCUMENT_DELETED" })).toBe(true);
     expect(isActionableFailureStep("failed", { state: "cancelled", error_code: "DOCUMENT_DELETED" })).toBe(true);
-    expect(isActionableFailureStep("cancelled", { state: "cancelled", error_code: "DOCUMENT_DELETED" })).toBe(false);
-    expect(isActionableFailureStep("partial", { state: "cancelled", error_code: null })).toBe(false);
     expect(isActionableFailureStep("partial", { state: "failed", error_code: null })).toBe(true);
     expect(isActionableFailureStep("partial", { state: "interrupted", error_code: "SIDECAR_RESTARTED" })).toBe(true);
     expect(isActionableFailureStep("partial", { state: "succeeded", error_code: null })).toBe(false);
+    expect(isActionableFailureStep("partial", { state: "cancelled", error_code: null })).toBe(false);
+    expect(isActionableFailureStep("cancelled", { state: "cancelled", error_code: "DOCUMENT_DELETED" })).toBe(false);
+    expect(isActionableFailureStep("cancelled", { state: "failed", error_code: "MODEL_SCHEMA_VIOLATION" })).toBe(false);
+    expect(isActionableFailureStep("cancelled", { state: "interrupted", error_code: "SIDECAR_RESTARTED" })).toBe(false);
   });
 });
 
@@ -80,8 +82,20 @@ describe("error recovery guidance", () => {
 
     const deadline = errorGuidance("DEADLINE_EXCEEDED");
     expect(deadline.title).toContain("时间预算");
-    expect(deadline.action).toContain("检查点");
-    expect(deadline.action).toContain("未完成阶段");
+    expect(deadline.action).toContain("复用仍有效的检查点");
+    expect(deadline.action).toContain("解析器");
+    expect(deadline.action).toContain("模型");
+    expect(deadline.action).toContain("研究画像");
+    expect(deadline.action).toContain("显式 reprocess");
+    expect(deadline.action).toContain("依赖阶段");
+    expect(deadline.action).toContain("模型调用");
+    expect(deadline.shortAction).toContain("复用仍有效的检查点");
+    expect(deadline.shortAction).toContain("解析器");
+    expect(deadline.shortAction).toContain("研究画像");
+    expect(deadline.shortAction).toContain("reprocess");
+    expect(deadline.shortAction).toContain("依赖阶段");
+    expect(deadline.shortAction).not.toContain("只继续");
+    expect(deadline.shortAction).toContain("模型调用");
   });
 
   it("points auth failures at settings without exposing provider details", () => {
