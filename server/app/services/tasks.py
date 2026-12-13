@@ -42,6 +42,7 @@ from ..models import (
 )
 from ..observability import TRACE_ID, log
 from ..parsing.pdf import PARSER_VERSION
+from ..parsing.pdf_router import REASON_CODES
 from ..parsing.pool import parse_in_pool
 from . import documents as documents_service
 from . import documents_persist
@@ -94,7 +95,19 @@ _FAILURE_DETAIL_KEYS: tuple[str, ...] = (
     "errors",
     "status",
     "truncated",
+    "failed_pages",
+    "reason_counts",
 )
+# A fidelity gate names the pages that failed and counts closed reason codes.
+# Both lists are capped at the shared sanitizer's own per-list bound. The counts
+# travel as pairs because the sanitizer's content-key heuristic redacts
+# legitimate enum names such as ``text_loss`` when they are dict keys, so the
+# map is reassembled from sanitized pairs afterwards.
+_MAX_FAILED_PAGES = 8
+_MAX_REASON_COUNTS = 8
+_MAX_PAGE_INDEX = 1_000_000
+_MAX_REASON_COUNT = 1_000_000
+_REASON_COUNT_PAIRS_KEY = "reason_counts_pairs"
 _VERIFICATION_DETAIL_KEYS: tuple[str, ...] = (
     "stage",
     "attempts",
@@ -117,6 +130,55 @@ _VERIFICATION_DETAIL_KEYS: tuple[str, ...] = (
 _FAILURE_DIAGNOSTIC_KEYS = frozenset(_FAILURE_DETAIL_KEYS) | frozenset(_VERIFICATION_DETAIL_KEYS)
 
 
+def _failed_pages(value: Any) -> list[int] | None:
+    """Unique page indexes of a fidelity failure, or None when not a list."""
+    if not isinstance(value, list):
+        return None
+    pages: list[int] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int):
+            continue
+        if item < 0 or item > _MAX_PAGE_INDEX or item in pages:
+            continue
+        pages.append(item)
+        if len(pages) >= _MAX_FAILED_PAGES:
+            break
+    return pages
+
+
+def _reason_count_pairs(value: Any) -> list[list[Any]] | None:
+    """Closed-enum reason counts as sanitizer-safe pairs, or None when not a map."""
+    if not isinstance(value, dict):
+        return None
+    counts: dict[str, int] = {}
+    for code, count in value.items():
+        if not isinstance(code, str) or code not in REASON_CODES:
+            continue
+        if isinstance(count, bool) or not isinstance(count, int):
+            continue
+        if count < 0 or count > _MAX_REASON_COUNT:
+            continue
+        counts[code] = count
+    ordered = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    return [[code, count] for code, count in ordered[:_MAX_REASON_COUNTS]]
+
+
+def _reason_counts_from_pairs(value: Any) -> dict[str, int] | None:
+    if not isinstance(value, list):
+        return None
+    counts: dict[str, int] = {}
+    for pair in value:
+        if not isinstance(pair, list) or len(pair) != 2:
+            continue
+        code, count = pair
+        if not isinstance(code, str) or code not in REASON_CODES:
+            continue
+        if isinstance(count, bool) or not isinstance(count, int) or not 0 <= count <= _MAX_REASON_COUNT:
+            continue
+        counts[code] = count
+    return counts
+
+
 def _failure_detail(
     exc: CoScienceError,
     *,
@@ -128,12 +190,26 @@ def _failure_detail(
     fallbacks: dict[str, Any] = {"stage": scope.get("stage") or stage, "attempts": attempts}
     if group_key:
         fallbacks["group_key"] = group_key
-    return sanitize_error_detail(
-        exc.detail if isinstance(exc.detail, dict) else {},
-        allowed_keys=_FAILURE_DETAIL_KEYS,
+    raw = dict(exc.detail) if isinstance(exc.detail, dict) else {}
+    raw.pop(_REASON_COUNT_PAIRS_KEY, None)
+    raw_pages = raw.pop("failed_pages", None)
+    failed_pages = _failed_pages(raw_pages) if raw_pages is not None else None
+    if failed_pages is not None:
+        raw["failed_pages"] = failed_pages
+    raw_counts = raw.pop("reason_counts", None)
+    reason_pairs = _reason_count_pairs(raw_counts) if raw_counts is not None else None
+    if reason_pairs is not None:
+        raw[_REASON_COUNT_PAIRS_KEY] = reason_pairs
+    cleaned = sanitize_error_detail(
+        raw,
+        allowed_keys=(*_FAILURE_DETAIL_KEYS, _REASON_COUNT_PAIRS_KEY),
         fallbacks=fallbacks,
         service_diagnostics=True,
     )
+    reason_counts = _reason_counts_from_pairs(cleaned.pop(_REASON_COUNT_PAIRS_KEY, None))
+    if reason_counts is not None:
+        cleaned["reason_counts"] = reason_counts
+    return cleaned
 
 
 def _verification_failure_detail(detail: dict[str, Any], *, attempts: int) -> dict[str, Any]:

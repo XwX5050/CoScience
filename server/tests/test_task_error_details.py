@@ -25,6 +25,7 @@ from app.db import Database
 from app.errors import CoScienceError
 from app.llm.gateway import ModelGateway
 from app.models import Base, Document, Project, Task, TaskStep
+from app.parsing.pdf_router import REASON_CODES
 from app.services import tasks as tasks_module
 from app.services.cancellation import cancellations
 from app.services.tasks import TaskRunner, task_detail
@@ -168,7 +169,7 @@ async def test_card_failure_persists_whitelisted_diagnostics(error_env, monkeypa
         "alias": "E9",
     }
     assert detail["errors"] == ["字段 methods 引用了未提供的证据别名: E9"]
-    for forbidden in ("provider_message", "prompt", "api_key", "quote_raw"):
+    for forbidden in ("provider_message", "prompt", "api_key", "quote_raw", "failed_pages", "reason_counts"):
         assert forbidden not in detail
     serialized = _serialized(detail)
     assert "raw provider body" not in serialized
@@ -441,6 +442,212 @@ async def test_parse_failure_keeps_safe_reason_slug(error_env, monkeypatch) -> N
 
     step = _step_row(db, task.id, "parse", DOCS[0])
     assert step.detail_json["reason"] == "broken_xref"
+
+
+async def test_parse_fidelity_failure_persists_failed_pages_and_reason_counts(error_env, monkeypatch) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, [DOCS[0]])
+
+    async def fake_parse(path):
+        return {
+            "routing": {
+                "fidelity": {
+                    "status": "failed",
+                    "failed_pages": [0, 3, 7],
+                    "reason_counts": {"word_glue": 4, "text_loss": 2, "table_loss": 1},
+                }
+            }
+        }
+
+    monkeypatch.setattr(tasks_module, "parse_in_pool", fake_parse)
+    monkeypatch.setattr(
+        tasks_module,
+        "document_path",
+        lambda session, settings, document_id: pathlib.Path(f"/fake/{document_id}.pdf"),
+    )
+
+    await asyncio.wait_for(
+        runner._run_parse(task.id, _step_view(db, task.id, "parse", DOCS[0]), None, {}, None),
+        timeout=5,
+    )
+
+    step = _step_row(db, task.id, "parse", DOCS[0])
+    assert step.state == "failed"
+    assert step.error_code == "PARSE_FIDELITY_FAILED"
+    detail = step.detail_json
+    assert detail["status"] == "failed"
+    assert detail["stage"] == "parse"
+    assert detail["attempts"] == 1
+    assert detail["failed_pages"] == [0, 3, 7]
+    assert detail["reason_counts"] == {"word_glue": 4, "text_loss": 2, "table_loss": 1}
+
+    with db.session() as session:
+        view = task_detail(session, task.id)
+    api_step = next(item for item in view["steps"] if item["id"] == step.id)
+    assert api_step["detail"]["failed_pages"] == [0, 3, 7]
+    assert api_step["detail"]["reason_counts"] == {"word_glue": 4, "text_loss": 2, "table_loss": 1}
+
+
+async def test_parse_fidelity_detail_bounds_pages_reasons_and_drops_untrusted(error_env, monkeypatch) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, [DOCS[0]])
+    reason_counts: dict[str, Any] = {code: 1 for code in sorted(REASON_CODES)}
+    reason_counts.update(
+        {
+            "word_glue": 99,
+            "text_loss": 98,
+            "table_loss": True,
+            "geometry_unverified": float("nan"),
+            "empty_table": -1,
+            "fidelity_failed": 10**9,
+            "unknown_reason": 5,
+            "page_text": 4,
+            "sk-live-secret": 1,
+        }
+    )
+
+    async def fake_parse(path):
+        return {}
+
+    def fake_persist(session, settings, document_id, parsed, run_id=None):
+        raise CoScienceError(
+            "PARSE_FIDELITY_FAILED",
+            detail={
+                "status": "failed",
+                "failed_pages": [
+                    0,
+                    True,
+                    -1,
+                    1.5,
+                    float("nan"),
+                    float("inf"),
+                    "2",
+                    2,
+                    3,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8,
+                    9,
+                    10,
+                    10**7,
+                    11,
+                    12,
+                ],
+                "reason_counts": reason_counts,
+                "prompt": "RAW-PROMPT-MARKER",
+                "provider_body": "RAW-PROVIDER-MARKER",
+                "document_path": "/Users/secret/paper.pdf",
+                "api_key": "sk-live-secret",
+            },
+            scope={"document_id": DOCS[0]},
+        )
+
+    monkeypatch.setattr(tasks_module, "parse_in_pool", fake_parse)
+    monkeypatch.setattr(tasks_module.documents_service, "persist_parse", fake_persist)
+    monkeypatch.setattr(
+        tasks_module,
+        "document_path",
+        lambda session, settings, document_id: pathlib.Path(f"/fake/{document_id}.pdf"),
+    )
+
+    await asyncio.wait_for(
+        runner._run_parse(task.id, _step_view(db, task.id, "parse", DOCS[0]), None, {}, None),
+        timeout=5,
+    )
+
+    detail = _step_row(db, task.id, "parse", DOCS[0]).detail_json
+    assert detail["status"] == "failed"
+    assert detail["stage"] == "parse"
+    assert detail["attempts"] == 1
+    assert detail["failed_pages"] == [0, 2, 3, 4, 5, 6, 7, 8]
+    counts = detail["reason_counts"]
+    assert len(counts) <= 8
+    assert set(counts) <= REASON_CODES
+    assert all(type(value) is int and 0 <= value <= 1_000_000 for value in counts.values())
+    assert counts["word_glue"] == 99
+    assert counts["text_loss"] == 98
+    for rejected in ("table_loss", "geometry_unverified", "empty_table", "fidelity_failed", "unknown_reason"):
+        assert rejected not in counts
+    serialized = _serialized(detail)
+    for marker in ("RAW-PROMPT-MARKER", "RAW-PROVIDER-MARKER", "/Users/secret/paper.pdf", "sk-live-secret"):
+        assert marker not in serialized
+    assert len(serialized.encode("utf-8")) <= 4096
+
+
+async def test_parse_failure_drops_malformed_fidelity_shapes(error_env, monkeypatch) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, [DOCS[0]])
+
+    async def fake_parse(path):
+        return {}
+
+    def fake_persist(session, settings, document_id, parsed, run_id=None):
+        raise CoScienceError(
+            "PARSE_FIDELITY_FAILED",
+            detail={
+                "status": "failed",
+                "failed_pages": "0,1",
+                "reason_counts": ["text_loss"],
+            },
+            scope={"document_id": DOCS[0]},
+        )
+
+    monkeypatch.setattr(tasks_module, "parse_in_pool", fake_parse)
+    monkeypatch.setattr(tasks_module.documents_service, "persist_parse", fake_persist)
+    monkeypatch.setattr(
+        tasks_module,
+        "document_path",
+        lambda session, settings, document_id: pathlib.Path(f"/fake/{document_id}.pdf"),
+    )
+
+    await asyncio.wait_for(
+        runner._run_parse(task.id, _step_view(db, task.id, "parse", DOCS[0]), None, {}, None),
+        timeout=5,
+    )
+
+    detail = _step_row(db, task.id, "parse", DOCS[0]).detail_json
+    assert detail["status"] == "failed"
+    assert "failed_pages" not in detail
+    assert "reason_counts" not in detail
+
+
+async def test_new_parse_failure_clears_stale_fidelity_diagnostics(error_env, monkeypatch) -> None:
+    runner, db, _settings = error_env
+    task = _enqueue(runner, [DOCS[0]])
+    step = _step_row(db, task.id, "parse", DOCS[0])
+    with db.session() as session:
+        row = session.get(TaskStep, step.id)
+        assert row is not None
+        row.detail_json = {
+            "keep": "unrelated",
+            "failed_pages": [0],
+            "reason_counts": {"text_loss": 1},
+        }
+
+    async def fake_parse(path):
+        raise ValueError("broken_xref")
+
+    monkeypatch.setattr(tasks_module, "parse_in_pool", fake_parse)
+    monkeypatch.setattr(
+        tasks_module,
+        "document_path",
+        lambda session, settings, document_id: pathlib.Path(f"/fake/{document_id}.pdf"),
+    )
+
+    await asyncio.wait_for(
+        runner._run_parse(task.id, _step_view(db, task.id, "parse", DOCS[0]), None, {}, None),
+        timeout=5,
+    )
+
+    step = _step_row(db, task.id, "parse", DOCS[0])
+    assert step.error_code == "PDF_CORRUPTED"
+    assert step.detail_json["reason"] == "broken_xref"
+    assert step.detail_json["keep"] == "unrelated"
+    assert "failed_pages" not in step.detail_json
+    assert "reason_counts" not in step.detail_json
 
 
 async def test_verify_failure_persists_bounded_verification_detail(error_env) -> None:
