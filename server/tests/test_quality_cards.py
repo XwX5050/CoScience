@@ -39,7 +39,12 @@ from app.models import (
     ParseRun,
     Project,
 )
-from app.services.paper_cards import CARD_FIELDS, SUMMARY_SLOTS, generate_paper_card
+from app.services.paper_cards import (
+    CARD_FIELDS,
+    SUMMARY_MISSING_EVIDENCE_NOTE,
+    SUMMARY_SLOTS,
+    generate_paper_card,
+)
 from app.services.templates import create_template, patch_template
 from tests.test_ai_card_matrix_integration import card_group_arguments
 
@@ -754,3 +759,256 @@ async def test_blank_template_field_with_evidence_needs_review(runtime) -> None:
         ).scalar_one()
         assert claim.status == "needs_review"
         assert claim.statement_type != "direct"
+
+
+async def test_real_missing_evidence_note_on_direct_field_is_preserved(runtime) -> None:
+    seeded = _seed(runtime)
+
+    def respond(_index: int, payload: dict[str, Any], _alias_map: dict[str, str]) -> dict[str, Any]:
+        return _card_raw(
+            payload,
+            field_items={
+                "main_results": [
+                    {
+                        "text": "结果字段有实质文本。",
+                        "evidence_ids": [],
+                        "statement_type": "direct",
+                        "verification_note": SUMMARY_MISSING_EVIDENCE_NOTE,
+                    }
+                ]
+            },
+        )
+
+    result = await generate_paper_card(
+        runtime,
+        _Gateway(respond),
+        project_id=seeded["project_id"],
+        document_id=seeded["document_id"],
+    )
+
+    item = result["card"]["main_results"][0]
+    assert item["verification_note"] == SUMMARY_MISSING_EVIDENCE_NOTE
+    assert "_synthetic_missing_evidence_note" not in item
+    with runtime.session() as session:
+        claim = session.execute(
+            select(Claim).where(
+                Claim.document_id == seeded["document_id"],
+                Claim.kind == "field",
+                Claim.slot == "main_results",
+            )
+        ).scalar_one()
+        assert claim.statement_type == "not_reported"
+        assert claim.status == "needs_review"
+
+
+async def test_real_missing_evidence_note_on_not_reported_field_is_preserved(runtime) -> None:
+    seeded = _seed(runtime)
+
+    def respond(_index: int, payload: dict[str, Any], _alias_map: dict[str, str]) -> dict[str, Any]:
+        return _card_raw(
+            payload,
+            field_items={
+                "conclusions": [
+                    {
+                        "text": "论文未报告该结论。",
+                        "evidence_ids": [],
+                        "statement_type": "not_reported",
+                        "verification_note": SUMMARY_MISSING_EVIDENCE_NOTE,
+                    }
+                ]
+            },
+        )
+
+    result = await generate_paper_card(
+        runtime,
+        _Gateway(respond),
+        project_id=seeded["project_id"],
+        document_id=seeded["document_id"],
+    )
+
+    item = result["card"]["conclusions"][0]
+    assert item["verification_note"] == SUMMARY_MISSING_EVIDENCE_NOTE
+    with runtime.session() as session:
+        claim = session.execute(
+            select(Claim).where(
+                Claim.document_id == seeded["document_id"],
+                Claim.kind == "field",
+                Claim.slot == "conclusions",
+            )
+        ).scalar_one()
+        assert claim.statement_type == "not_reported"
+        assert claim.status == "needs_review"
+
+
+async def test_synthetic_missing_evidence_note_does_not_pollute_field_card(runtime) -> None:
+    seeded = _seed(runtime)
+
+    def respond(_index: int, payload: dict[str, Any], _alias_map: dict[str, str]) -> dict[str, Any]:
+        return _card_raw(
+            payload,
+            field_items={
+                "main_results": [
+                    {"text": "结果字段有实质文本。", "evidence_ids": [], "statement_type": "direct"}
+                ]
+            },
+        )
+
+    result = await generate_paper_card(
+        runtime,
+        _Gateway(respond),
+        project_id=seeded["project_id"],
+        document_id=seeded["document_id"],
+    )
+
+    item = result["card"]["main_results"][0]
+    assert "verification_note" not in item
+    assert "_synthetic_missing_evidence_note" not in item
+    with runtime.session() as session:
+        claim = session.execute(
+            select(Claim).where(
+                Claim.document_id == seeded["document_id"],
+                Claim.kind == "field",
+                Claim.slot == "main_results",
+            )
+        ).scalar_one()
+        assert claim.statement_type == "not_reported"
+        assert claim.status == "needs_review"
+
+
+async def test_real_missing_evidence_note_on_direct_template_field_is_preserved(runtime) -> None:
+    seeded = _seed(runtime)
+    template_id = _template(
+        runtime,
+        seeded["project_id"],
+        [{"key": "core_claim", "label": "核心论点", "source": "body", "depends_on": []}],
+    )
+
+    def respond(_index: int, payload: dict[str, Any], _alias_map: dict[str, str]) -> dict[str, Any]:
+        if not _template_group(payload):
+            return _card_raw(payload)
+        return _card_raw(
+            payload,
+            template_entries=[
+                {
+                    "key": "core_claim",
+                    "text": "模板字段有实质文本。",
+                    "evidence_ids": [],
+                    "statement_type": "direct",
+                    "verification_note": SUMMARY_MISSING_EVIDENCE_NOTE,
+                }
+            ],
+        )
+
+    result = await generate_paper_card(
+        runtime,
+        _Gateway(respond),
+        project_id=seeded["project_id"],
+        document_id=seeded["document_id"],
+        template_id=template_id,
+    )
+
+    item = result["card"]["template_fields"]["core_claim"][0]
+    assert item["verification_note"] == SUMMARY_MISSING_EVIDENCE_NOTE
+    assert "_synthetic_missing_evidence_note" not in item
+    with runtime.session() as session:
+        claim = session.execute(
+            select(Claim).where(
+                Claim.document_id == seeded["document_id"],
+                Claim.kind == "template_field",
+                Claim.slot == "core_claim",
+            )
+        ).scalar_one()
+        assert claim.statement_type == "not_reported"
+        assert claim.status == "needs_review"
+
+
+async def test_real_missing_evidence_note_on_not_reported_template_field_is_preserved(runtime) -> None:
+    seeded = _seed(runtime)
+    template_id = _template(
+        runtime,
+        seeded["project_id"],
+        [{"key": "core_claim", "label": "核心论点", "source": "body", "depends_on": []}],
+    )
+
+    def respond(_index: int, payload: dict[str, Any], _alias_map: dict[str, str]) -> dict[str, Any]:
+        if not _template_group(payload):
+            return _card_raw(payload)
+        return _card_raw(
+            payload,
+            template_entries=[
+                {
+                    "key": "core_claim",
+                    "text": "论文未报告该模板字段。",
+                    "evidence_ids": [],
+                    "statement_type": "not_reported",
+                    "verification_note": SUMMARY_MISSING_EVIDENCE_NOTE,
+                }
+            ],
+        )
+
+    result = await generate_paper_card(
+        runtime,
+        _Gateway(respond),
+        project_id=seeded["project_id"],
+        document_id=seeded["document_id"],
+        template_id=template_id,
+    )
+
+    item = result["card"]["template_fields"]["core_claim"][0]
+    assert item["verification_note"] == SUMMARY_MISSING_EVIDENCE_NOTE
+    with runtime.session() as session:
+        claim = session.execute(
+            select(Claim).where(
+                Claim.document_id == seeded["document_id"],
+                Claim.kind == "template_field",
+                Claim.slot == "core_claim",
+            )
+        ).scalar_one()
+        assert claim.statement_type == "not_reported"
+        assert claim.status == "needs_review"
+
+
+async def test_synthetic_missing_evidence_note_does_not_pollute_template_field_card(runtime) -> None:
+    seeded = _seed(runtime)
+    template_id = _template(
+        runtime,
+        seeded["project_id"],
+        [{"key": "core_claim", "label": "核心论点", "source": "body", "depends_on": []}],
+    )
+
+    def respond(_index: int, payload: dict[str, Any], _alias_map: dict[str, str]) -> dict[str, Any]:
+        if not _template_group(payload):
+            return _card_raw(payload)
+        return _card_raw(
+            payload,
+            template_entries=[
+                {
+                    "key": "core_claim",
+                    "text": "模板字段有实质文本。",
+                    "evidence_ids": [],
+                    "statement_type": "direct",
+                }
+            ],
+        )
+
+    result = await generate_paper_card(
+        runtime,
+        _Gateway(respond),
+        project_id=seeded["project_id"],
+        document_id=seeded["document_id"],
+        template_id=template_id,
+    )
+
+    item = result["card"]["template_fields"]["core_claim"][0]
+    assert "verification_note" not in item
+    assert "_synthetic_missing_evidence_note" not in item
+    with runtime.session() as session:
+        claim = session.execute(
+            select(Claim).where(
+                Claim.document_id == seeded["document_id"],
+                Claim.kind == "template_field",
+                Claim.slot == "core_claim",
+            )
+        ).scalar_one()
+        assert claim.statement_type == "not_reported"
+        assert claim.status == "needs_review"

@@ -170,6 +170,7 @@ def _template_entries(value: Any, *, document_id: str) -> list[Any]:
 
 
 def _normalize_statement_item(item: dict[str, Any]) -> dict[str, Any]:
+    item = {key: value for key, value in item.items() if key != _SYNTHETIC_MISSING_EVIDENCE_NOTE}
     statement_type = item.get("statement_type")
     if not isinstance(statement_type, str) or not statement_type:
         statement_type = "direct"
@@ -181,6 +182,7 @@ def _normalize_statement_item(item: dict[str, Any]) -> dict[str, Any]:
     normalized = {**item, "evidence_ids": evidence_ids, "statement_type": statement_type}
     if converted and not normalized.get("verification_note"):
         normalized["verification_note"] = SUMMARY_MISSING_EVIDENCE_NOTE
+        normalized[_SYNTHETIC_MISSING_EVIDENCE_NOTE] = True
     return normalized
 
 
@@ -316,12 +318,14 @@ def clean_template_phase_entries(
             item["verification_note"] = str(raw_entry["verification_note"])[:300]
         elif converted:
             item["verification_note"] = SUMMARY_MISSING_EVIDENCE_NOTE
+            item[_SYNTHETIC_MISSING_EVIDENCE_NOTE] = True
         cleaned_map[key] = [item]
     return cleaned_map, violations
 
 
 SUMMARY_MISSING_EVIDENCE_NOTE = "缺少可核验的证据引用，已标记为待核验。"
 BLANK_TEXT_EVIDENCE_NOTE = "该字段有证据引用但缺少文本，已标记为待核验。"
+_SYNTHETIC_MISSING_EVIDENCE_NOTE = "_synthetic_missing_evidence_note"
 
 
 def _template_value_reusable(
@@ -373,8 +377,12 @@ def _strip_synthetic_missing_evidence_notes(card: dict[str, Any]) -> None:
         if not isinstance(items, list):
             return
         for item in items:
-            if isinstance(item, dict) and item.get("verification_note") == SUMMARY_MISSING_EVIDENCE_NOTE:
-                item.pop("verification_note", None)
+            if not isinstance(item, dict):
+                continue
+            if item.get(_SYNTHETIC_MISSING_EVIDENCE_NOTE):
+                if item.get("verification_note") == SUMMARY_MISSING_EVIDENCE_NOTE:
+                    item.pop("verification_note", None)
+            item.pop(_SYNTHETIC_MISSING_EVIDENCE_NOTE, None)
 
     for field in CARD_FIELDS:
         clean(card.get(field))
@@ -386,6 +394,8 @@ def _item_needs_review(item: dict[str, Any], evidence_ids: list[str]) -> bool:
     statement_type = item.get("statement_type", "direct")
     text = item.get("text")
     blank_text = isinstance(text, str) and not text.strip()
+    if item.get(_SYNTHETIC_MISSING_EVIDENCE_NOTE):
+        return True
     if item.get("verification_note") or statement_type in ("unverified", "not_reported_conflict"):
         return True
     if blank_text and evidence_ids:
@@ -469,6 +479,7 @@ def _merge_template_fields(
                 item["verification_note"] = str(entry["verification_note"])[:300]
             elif converted:
                 item["verification_note"] = SUMMARY_MISSING_EVIDENCE_NOTE
+                item[_SYNTHETIC_MISSING_EVIDENCE_NOTE] = True
             if not text and evidence_ids and statement_type == "direct":
                 # Evidence without text cannot be an "ok" direct statement.
                 item["statement_type"] = "unverified"
