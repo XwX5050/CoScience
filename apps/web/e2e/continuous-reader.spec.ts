@@ -64,9 +64,16 @@ test.describe.serial("连续阅读器", () => {
     await expect(first.locator("canvas")).toBeVisible({ timeout: 60_000 });
     await expect(first.locator(".pdf-text-layer span").first()).toBeVisible({ timeout: 60_000 });
     expect(await first.locator(".pdf-text-layer span").count()).toBeGreaterThan(20);
+
+    const fitZoom = Number(await page.getByLabel("页面缩放").inputValue());
+    expect(fitZoom).toBeGreaterThan(1);
+    const viewerWidth = await page.locator(".reader-viewer").evaluate((element) => element.clientWidth);
+    const fitWidth = await first.locator("canvas").evaluate((element) => Number.parseFloat(getComputedStyle(element).width));
+    expect(Math.abs(fitWidth - (viewerWidth - 32))).toBeLessThanOrEqual(3);
+    expect(await page.locator(".reader-viewer").evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
     await page.screenshot({ path: path.join(shots, "original.png") });
 
-    const widthBefore = await first.locator("canvas").evaluate((element) => Number.parseFloat(getComputedStyle(element).width));
+    const widthBefore = fitWidth;
     await page.getByLabel("页面缩放").evaluate((element) => {
       const input = element as HTMLInputElement;
       const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
@@ -111,8 +118,35 @@ test.describe.serial("连续阅读器", () => {
     const dialog = page.getByRole("dialog", { name: /重排（辅助，非原文）/ });
     await expect(dialog).toBeVisible();
     await expect(dialog.locator("[data-reflow-page]").first()).toBeVisible();
+    const reflowBody = dialog.locator(".reader-reflow-body");
+    await reflowBody.evaluate((element) => {
+      element.scrollTop = element.scrollHeight;
+    });
+    await expect(dialog.locator('[data-reflow-page="5"] .reader-paragraph').first()).toBeVisible({ timeout: 60_000 });
     await page.screenshot({ path: path.join(shots, "reflow.png") });
     await page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
+  });
+
+  test("翻页保存进度，无 page 参数重进恢复到该页", async ({ page }) => {
+    const api = await authedRequest();
+    try {
+      await page.goto(`/p/${projectId}/pdf/${documentId}?page=0`);
+      await expect(page.locator('[data-page-index="0"] canvas')).toBeVisible({ timeout: 60_000 });
+      await page.getByRole("button", { name: "下一页" }).click();
+      await expect(page).toHaveURL(/page=1/);
+      await expect
+        .poll(async () => (await (await api.get(`/api/v1/documents/${documentId}/progress`)).json()).last_page_index, {
+          timeout: 20_000,
+          intervals: [250, 500, 1000],
+        })
+        .toBe(1);
+
+      await page.goto(`/p/${projectId}/pdf/${documentId}`);
+      await expect(page.getByText("第 2 / 6 页")).toBeVisible({ timeout: 60_000 });
+      await expect(page.locator('[data-page-index="1"] canvas')).toBeVisible({ timeout: 60_000 });
+    } finally {
+      await api.dispose();
+    }
   });
 });

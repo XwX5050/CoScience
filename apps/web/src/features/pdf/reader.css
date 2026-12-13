@@ -128,7 +128,7 @@
   align-items: flex-start;
   gap: 18px;
   overflow: auto;
-  padding: 14px 18px 56px;
+  padding: 14px 16px 56px;
   outline: none;
 }
 
@@ -454,6 +454,7 @@
 }
 
 .reader-reflow-page {
+  min-height: clamp(280px, 42vh, 520px);
   padding-top: 4px;
 }
 

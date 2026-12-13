@@ -79,9 +79,12 @@ export function PdfPage() {
   const [selection, setSelection] = useState<ReaderSelection | null>(null);
   const [readerMode, setReaderMode] = useState<"ai" | "notes">("ai");
   const [reflowOpen, setReflowOpen] = useState(false);
+  const [reflowPageIndex, setReflowPageIndex] = useState(0);
   const [noteOpen, setNoteOpen] = useState(false);
   const [draft, setDraft] = useState("");
   const reflowRef = useRef<HTMLDialogElement>(null);
+  const reflowBodyRef = useRef<HTMLDivElement>(null);
+  const reflowPageIndexRef = useRef(0);
   const pageIndexRef = useRef(0);
   const skipScrollForIndex = useRef<number | null>(null);
   const initialScrollDoc = useRef<PDFDocumentProxy | null>(null);
@@ -104,6 +107,9 @@ export function PdfPage() {
 
   const windowStart = Math.max(0, pageIndex - PAGE_WINDOW_RADIUS);
   const windowEnd = Math.min(pageCount - 1, pageIndex + PAGE_WINDOW_RADIUS);
+  const reflowPage = Math.min(Math.max(0, reflowPageIndex), Math.max(0, pageCount - 1));
+  const reflowStart = reflowOpen ? Math.max(0, reflowPage - PAGE_WINDOW_RADIUS) : -1;
+  const reflowEnd = reflowOpen ? Math.min(pageCount - 1, reflowPage + PAGE_WINDOW_RADIUS) : -2;
   const pageQueryOptions = useMemo(
     () => ({
       queries: Array.from({ length: pageCount }, (_, index) => ({
@@ -111,10 +117,10 @@ export function PdfPage() {
         queryFn: () => api.get<PagePayload>(`/api/v1/documents/${paperId}/pages/${index}`),
         retry: false,
         staleTime: PAGE_STALE_TIME,
-        enabled: index >= windowStart && index <= windowEnd,
+        enabled: (index >= windowStart && index <= windowEnd) || (reflowOpen && index >= reflowStart && index <= reflowEnd),
       })),
     }),
-    [paperId, pageCount, windowStart, windowEnd],
+    [paperId, pageCount, windowStart, windowEnd, reflowOpen, reflowStart, reflowEnd],
   );
   const pageQueries = useQueries(pageQueryOptions);
   const currentQuery = pageQueries[pageIndex];
@@ -255,9 +261,35 @@ export function PdfPage() {
     if (!dialog || dialog.open) return;
     if (typeof dialog.showModal === "function") dialog.showModal();
     else dialog.setAttribute("open", "");
+    const target = dialog.querySelector<HTMLElement>(`[data-reflow-page="${reflowPageIndexRef.current}"]`);
+    if (typeof target?.scrollIntoView === "function") target.scrollIntoView({ block: "start" });
   }, [reflowOpen]);
 
   const closeReflow = () => setReflowOpen(false);
+
+  const openReflow = () => {
+    const index = Math.min(Math.max(0, pageIndex), Math.max(0, pageCount - 1));
+    reflowPageIndexRef.current = index;
+    setReflowPageIndex(index);
+    setReflowOpen(true);
+  };
+
+  const updateReflowVisible = () => {
+    const body = reflowBodyRef.current;
+    if (!body) return;
+    const bodyTop = body.getBoundingClientRect().top;
+    let next = reflowPageIndexRef.current;
+    for (const section of body.querySelectorAll<HTMLElement>("[data-reflow-page]")) {
+      if (section.getBoundingClientRect().bottom > bodyTop + 8) {
+        next = Number(section.dataset.reflowPage);
+        break;
+      }
+    }
+    if (Number.isInteger(next) && next !== reflowPageIndexRef.current) {
+      reflowPageIndexRef.current = next;
+      setReflowPageIndex(next);
+    }
+  };
 
   const goToPage = (index: number, explicit = true) => {
     const next = Math.max(0, Math.min(Math.max(0, pageCount - 1), index));
@@ -355,7 +387,7 @@ export function PdfPage() {
               value={zoom}
               onChange={(event) => setZoom(Number(event.target.value))}
             />
-            <button type="button" className="btn btn-sm" onClick={() => setReflowOpen(true)}>
+            <button type="button" className="btn btn-sm" onClick={openReflow}>
               重排（辅助）
             </button>
           </div>
@@ -541,7 +573,7 @@ export function PdfPage() {
               关闭
             </button>
           </header>
-          <div className="reader-reflow-body">
+          <div className="reader-reflow-body" ref={reflowBodyRef} onScroll={updateReflowVisible}>
             {pageCount === 0 ? <p className="small muted">正在读取页内文本…</p> : null}
             {pageQueries.map((query, index) => {
               const bodyPage = bodyByPage.get(index);
@@ -593,8 +625,10 @@ export function PdfPage() {
                         重试本页
                       </button>
                     </div>
-                  ) : (
+                  ) : query.isFetching ? (
                     <p className="small muted">正在读取第 {index + 1} 页…</p>
+                  ) : (
+                    <p className="small muted">滚动到此处后加载第 {index + 1} 页…</p>
                   )}
                 </section>
               );

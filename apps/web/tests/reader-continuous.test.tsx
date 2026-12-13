@@ -243,7 +243,7 @@ function NavigationProbe() {
 
 function renderReader(entry = "/p/prj_test/pdf/doc_1?page=1", options: { client?: QueryClient } = {}) {
   const client = options.client ?? new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  return render(
+  const result = render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[entry]}>
         <Routes>
@@ -252,6 +252,7 @@ function renderReader(entry = "/p/prj_test/pdf/doc_1?page=1", options: { client?
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  return { ...result, client };
 }
 
 function currentSearch(): URLSearchParams {
@@ -266,6 +267,32 @@ function pageSection(pageIndex: number): HTMLElement {
 
 async function waitForSections(count: number) {
   await waitFor(() => expect(document.querySelectorAll("[data-page-index]")).toHaveLength(count));
+}
+
+function rect(top: number, height = 80): DOMRect {
+  const bottom = top + height;
+  return {
+    top,
+    bottom,
+    left: 0,
+    right: 600,
+    width: 600,
+    height,
+    x: 0,
+    y: top,
+    toJSON: () => ({}),
+  } as DOMRect;
+}
+
+function mockReflowVisibility(dialog: HTMLElement, visiblePage: number) {
+  const body = dialog.querySelector<HTMLElement>(".reader-reflow-body");
+  if (!body) throw new Error("reflow body is missing");
+  vi.spyOn(body, "getBoundingClientRect").mockReturnValue(rect(0, 600));
+  dialog.querySelectorAll<HTMLElement>("[data-reflow-page]").forEach((section) => {
+    const index = Number(section.dataset.reflowPage);
+    vi.spyOn(section, "getBoundingClientRect").mockReturnValue(rect(index === visiblePage ? 50 : -400 + index * 10));
+  });
+  return body;
 }
 
 function triggerPage(observer: ObserverRecord, pageIndex: number, time = performance.now()) {
@@ -612,6 +639,111 @@ describe("原文优先连续阅读", () => {
     const second = collectEvidenceMaps("doc_1", [page1, updatedPage2], cache);
     expect(second.get(1)).toBe(first.get(1));
     expect(second.get(2)).not.toBe(first.get(2));
+  });
+
+  it("重排按可见页单独加载窗口，滚到第 6 页才请求窗口外页", async () => {
+    installApi({ pages: PAGES_6, document: { ...DOCUMENT, page_count: 6 } });
+    renderReader("/p/prj_test/pdf/doc_1?page=0");
+    await waitForSections(6);
+    const pagePaths = () => apiMock.get.mock.calls.map(([path]) => String(path)).filter((path) => path.includes("/pages/"));
+    await waitFor(() => expect(pagePaths()).toContain("/api/v1/documents/doc_1/pages/0"));
+    expect(pagePaths()).not.toContain("/api/v1/documents/doc_1/pages/5");
+
+    const dialog = await openReflow();
+    expect(pagePaths()).not.toContain("/api/v1/documents/doc_1/pages/5");
+    expect(pagePaths()).not.toContain("/api/v1/documents/doc_1/pages/3");
+    const body = mockReflowVisibility(dialog, 5);
+    fireEvent.scroll(body);
+
+    await waitFor(() => expect(pagePaths()).toContain("/api/v1/documents/doc_1/pages/5"));
+    const lastPage = dialog.querySelector<HTMLElement>('[data-reflow-page="5"]')!;
+    expect(await within(lastPage).findByText("第六页正文")).toBeInTheDocument();
+  });
+
+  it("重排辅助信息只显示一次来源页标题", async () => {
+    const pages = [
+      {
+        ...PAGES[0],
+        blocks: [
+          block(0, "第一页正文"),
+          block(0, "基金项目：国家自然科学基金", "fund-0"),
+          block(0, "中图分类号：G40", "class-0"),
+        ],
+      },
+      PAGES[1],
+      PAGES[2],
+    ];
+    installApi({ pages });
+    renderReader("/p/prj_test/pdf/doc_1?page=0");
+    await waitForSections(3);
+    const dialog = await openReflow();
+    const details = dialog.querySelector<HTMLDetailsElement>("details.reader-administrative")!;
+    expect(details.querySelector("summary")).toHaveTextContent("出版与作者信息（2）");
+    const headings = within(details).queryAllByRole("heading");
+    expect(headings).toHaveLength(1);
+    expect(headings[0]).toHaveTextContent("来源：第 1 页");
+    expect(within(details).queryByText("正文")).not.toBeInTheDocument();
+  });
+
+  it("有缓存正文时刷新失败仍显示正文并提示", async () => {
+    const { client } = renderReader("/p/prj_test/pdf/doc_1?page=1");
+    await waitForSections(3);
+    const dialog = await openReflow();
+    expect(await within(dialog).findByText("第二页正文")).toBeInTheDocument();
+
+    apiMock.get.mockImplementation(async (path: string) => {
+      if (path.endsWith("/pages/1")) throw new Error("刷新失败");
+      throw new Error(`unexpected GET: ${path}`);
+    });
+    await client.refetchQueries({ queryKey: ["page", "doc_1", 1] });
+
+    expect(within(dialog).getByText("第二页正文")).toBeInTheDocument();
+    await waitFor(() => expect(within(dialog).getByText(/本页刷新失败/)).toBeInTheDocument());
+  });
+
+  it("滚回已加载页不重复请求，显式 refetch 仍生效", async () => {
+    const { client } = renderReader("/p/prj_test/pdf/doc_1?page=0");
+    await waitForSections(3);
+    const pagePaths = () => apiMock.get.mock.calls.map(([path]) => String(path)).filter((path) => path.includes("/pages/"));
+    await waitFor(() => expect(pagePaths()).toContain("/api/v1/documents/doc_1/pages/0"));
+    expect(pagePaths().filter((path) => path.endsWith("/pages/0"))).toHaveLength(1);
+
+    await waitFor(() => expect(observers.length).toBeGreaterThan(0));
+    await act(async () => {
+      triggerPage(observers.at(-1)!, 2, performance.now() + 10_000);
+    });
+    await waitFor(() => expect(currentSearch().get("page")).toBe("2"));
+    await act(async () => {
+      triggerPage(observers.at(-1)!, 0, performance.now() + 20_000);
+    });
+    await waitFor(() => expect(currentSearch().get("page")).toBe("0"));
+    expect(pagePaths().filter((path) => path.endsWith("/pages/0"))).toHaveLength(1);
+
+    await client.refetchQueries({ queryKey: ["page", "doc_1", 0] });
+    await waitFor(() => expect(pagePaths().filter((path) => path.endsWith("/pages/0"))).toHaveLength(2));
+  });
+
+  it("初始定位后当前页数据刷新不会再次滚动", async () => {
+    const { client } = renderReader("/p/prj_test/pdf/doc_1?page=1");
+    await waitForSections(3);
+    const dialog = await openReflow();
+    expect(await within(dialog).findByText("第二页正文")).toBeInTheDocument();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const scrolls = scrollIntoViewMock.mock.calls.length;
+
+    const updatedPage: PagePayload = {
+      ...PAGES[1],
+      text: "第二页正文（更新）",
+      blocks: [{ ...PAGES[1].blocks[0], text: "第二页正文（更新）" }],
+    };
+    await act(async () => {
+      client.setQueryData(["page", "doc_1", 1], updatedPage, { updatedAt: Date.now() + 10_000 });
+    });
+
+    expect(await within(dialog).findByText("第二页正文（更新）")).toBeInTheDocument();
+    expect(scrollIntoViewMock).toHaveBeenCalledTimes(scrolls);
   });
 
   it("空页不显示正文但仍可通过重排查看其它页", async () => {
