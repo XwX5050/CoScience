@@ -7,12 +7,14 @@
 - **云端边界**：云端只做模型推理；产品端仅使用用户配置的真实 API 模型，Mock/Replay 仅用于自动化测试。
 - **模型不碰引用**：模型只能返回本次调用白名单内的证据别名（E1…），页码与原文由本地证据库渲染；模型输出的 `quote/page/url` 一律被剥离并记违规。
 
-> 当前验证状态（2026-12-13 RELEASE31 最终验收，集成 tip `2f407a1`）：后端 **2019 passed / 9 skipped / 0 failed**、前端 **245 passed** 且 build 通过、AI runtime **112 passed** 且 typecheck 通过、Rust **43 passed**、Chromium E2E **29 passed**、ruff 0 问题；macOS `.app` 双 sidecar 构建、包内真实 P2 工作流、嵌套签名与 security canary 全路径（15/15 legs、67 checks）通过。**仅本地开发签名、未公证；Windows 构建/运行/签名未验证；真实供应商成功率与真实模型效果 unverified**。详见 `docs/HANDOFF.md` §0。
+> 当前验证状态（2026-12-14 最终验收，main `dab6a2c`）：后端 **2328 passed / 9 skipped / 0 failed**（466.87s；安全相关 89 passed）、前端 **300 tests / 54 files** 且 build **152 modules**、AI runtime typecheck + **112 tests / 11 files**、Ruff 通过、Rust **49 passed**、Chromium E2E **35/35**（固定快照 `artifacts/e2e-final-35.json`；独立 5174+8865，AGY 5173 保留）；安全 canary **15/15 legs / 69 checks / 0 problems / `process_cleanup.remaining=[]`**；保真聚合 **passed / failures=[]**（9 样本、1 篇 standard 回退、不推荐 B），真实 19 页重解析 **complete**（adapter-6，19 页/286 块/214 active evidence，quality good，`model_calls=0`）。`/Applications/CoScience.app` 已安装，desktop/sidecar/runtime SHA 与 target bundle 一致；**仅本地开发签名、未公证**。**未做真实供应商生成 smoke；桌面剪贴板/侧栏联动、Windows、Apple 分发签名/公证仍未完全验证。** 详见 `docs/HANDOFF.md` 最终验收节。
+>
+> M47 `4e5ec3c`/merge `f9e3d60`、M49 `e055719`/merge `6c799ca`、M48 AGY `ef5c40f`→`54286b8`/merge `dab6a2c` 均已合入；M44/M42/M45/M46 在更早提交合入。
 
 ## 1. 目录
 
 ```text
-apps/web                 React + TypeScript + Vite 前端（对话首页 / 工作区 / PDF.js）
+apps/web                 React + TypeScript + Vite 前端（对话首页 / 工作区 / PDF.js 原文阅读器）
 apps/desktop/src-tauri   Tauri 2 桌面壳（sidecar 生命周期、握手 token、钥匙串）
 server                   FastAPI + SQLAlchemy + SQLite(WAL/FTS5) sidecar
   app/api/v1             域路由按资源拆分；router.py 汇总，common.py 共享依赖与 payload
@@ -35,8 +37,9 @@ server                   FastAPI + SQLAlchemy + SQLite(WAL/FTS5) sidecar
                          路由与 Mock 响应生成；provider HTTP/SSE 由本地 AI runtime
                          承担，Python 不持有适配器或供应商密钥；/mock/v1 测试 stub
                          在 app/api/mock_stub.py
-  app/parsing            MinerU 本地版面解析 → Page/Block/Evidence、pdf_layout /
-                         pdf_geometry / pdf_metadata / pdf_sources、pool.py（受限进程池）
+  app/parsing            MinerU 本地版面解析 → Page/Block/Evidence、fidelity /
+                         table_text 保真门禁、pdf_layout / pdf_geometry / pdf_metadata /
+                         pdf_sources、pool.py（受限进程池）
   app/workers            预留包（当前为空）；任务调度在 services/tasks.py
   alembic                数据库迁移（初始 schema + 0002…0006：FTS5、版本页、向量、
                          报告错误、合并与疑问链接）
@@ -45,9 +48,11 @@ fixtures/papers          reportlab 合成回归语料（不是真实论文）
 fixtures/open-papers     六篇 CC BY 4.0 真实开放论文 + sources.json（来源与许可证）
 fixtures/expected        acceptance.json（合成包哈希/问答/理解诊断）、
                          parsing_compat_golden.json（解析兼容 golden 基线）、
+                         original_fidelity_golden.json（原文保真片段/表格 cell）、
                          spaced_two_tables.pdf（冻结的双表版式样本）
 scripts                  dev / preflight / benchmark / run_logged / manifest / verify_logs /
-                         gen_openapi / retrieval_acceptance / build_release / provenance
+                         gen_openapi / retrieval_acceptance / original_fidelity /
+                         build_release / provenance
 artifacts                日志、OpenAPI、manifest、基准与校验产物
 ```
 
@@ -113,6 +118,8 @@ SQLite、日志、导出或错误报告（`scripts/verify_logs.py` 会做 canary
 | 前端单测 | `corepack pnpm --dir apps/web test` |
 | 前端类型 + 构建 | `corepack pnpm --dir apps/web build` |
 | 真实 sidecar 浏览器 E2E | `corepack pnpm --dir apps/web test:e2e` |
+| 原文保真（公开 7 个 fixture） | `MINERU_HOME=server/runtime/models/mineru server/.venv/bin/python scripts/original_fidelity.py --check` |
+| FIDELITY37 聚合（M42 最终 `37aaa55` 已合入 `eb33e0c`） | `server/.venv/bin/python scripts/fidelity_acceptance.py --e2e artifacts/e2e-final-35.json`；固定 E2E 快照已生成；当前产物 `artifacts/original-fidelity-acceptance.json`（2026-12-14T03:39:51.501999Z）passed |
 | Tauri 壳编译 | `cd apps/desktop/src-tauri && cargo check` |
 | 六篇 Mock 基准 | `server/.venv/bin/python scripts/benchmark.py --fixture fixtures/expected/acceptance.json --mode mock --runs 3` |
 | 生成 manifest | `python3 scripts/manifest.py --out artifacts/manifest.json` |
@@ -289,10 +296,44 @@ python3 scripts/run_logged.py --phase A --name backend-tests -- bash -lc "cd ser
 - **Mock/Replay 定位**：仅由 `FakeAiRuntimeClient` 直接调用 `mock_responses` 或回放 fixture，供单测、E2E 与基准离线运行；它不是生产回退，live 传输失败不会落到 mock。
 - **测试与验收口径**：provider 协议/SSE/header/timeout 断言迁入 AI runtime 契约测试；Python 侧保留账本、期限/取消、Mock 保真与无旧路径审计。`fixtures/expected/acceptance.json` 增加八阶段固定契约版本与六篇默认模板的分组期望（卡片 30 组、矩阵 6 组），不再使用“一次矩阵调用”的旧口径。
 
-## 5. 验证结果（本轮实际运行）
+## 4.16 第十六轮 FIDELITY37：原文优先保真与原文阅读器（阶段验收，2026-12-14）
+
+本节保留 FIDELITY37 阶段（`e1b2f58` → `c6ac105`）的实现与验收记录；最终 M47/M48/M49 整合、安装与真实 19 页重解析见 4.17。
+
+基线 main `e1b2f58`。本轮按已批准的方案 A 实施：保留 flash→basic→standard，不恢复 pdfplumber，单篇 fast 不达标时同篇 standard 回退；不替换 MinerU、不新增前端渲染库，只修复原文保真、证据过滤/数字核验与阅读器形态。
+
+- **原文优先阅读**：`PdfPage` 默认 `data-view="original"`，`OriginalPdfViewer` 连续渲染 PDF.js 原文页；仅当前页 ±2 页创建 canvas/textLayer，其余按真实页尺寸/旋转占位；首次 fit-width（`0.5–3`），原生 textLayer 支持划词复制。证据按 `block_id` → 规范化 quote → bbox 中心映射并回跳；重排保留为“重排（辅助，非原文）”对话框，reprocess、进度、深链接、批注、取消/重试/错误提示继续可用。
+- **表格恢复与保真门禁**：`PARSER_VERSION=4.2.3-adapter-6`；表格图注下或明显呈表格的 `image_body`/`chart_body` 转 `table_body`，HTML 表格保留行列，普通图形正文不索引。`fidelity.py` 逐页检查正文整词/字符召回（0.98/0.97）、表格召回（0.98）与行列（≥80%），公式块只从对照中剔除。常规 tiered 路径的快速结果失败时同篇 `force_standard` 一次（旋转文档保留原路径）；标准必须覆盖全部失败页且排名更好才替换；最终仍失败则 `PARSE_FIDELITY_FAILED`，不写新解析，旧解析/证据/批注保留。
+- **证据与数字**：`page_filters.py` 过滤封面、显式标题、`block_type`/section 与跨页家具，过滤在配额前完成；检索有界 overfetch + 一次回填，trace 记录排除原因。`numeric.py` 只在 evidence 侧去粘连（DOI/UUID/哈希/版本保护），模型版本仅在模型名/`version` 上下文跳过；整数 ≥10、带单位（含中文小单位）或测量上下文仍核验，保留 `999 vs 96` 负向用例。
+- **核验状态**：干净 `not_reported` 不再标 `needs_review`；聊天引用块保留兼容字段并新增 `verification` 与消息级 `verification_summary`；Thread 只在消息底部显示一次“N 条引用需复核”，数字/方向失败就地提示，无证据句标 `uncited`；Overview 核验说明去重一次。
+- **本轮验收**：前端 **285 passed** 且 build **149 modules**；AI runtime typecheck + **112 tests / 11 files**；Ruff 通过；E2E **32/32**（阶段当时 2026-12-13T17:28:15.599Z 的记录；该可变路径后续被 `--list` 覆盖，仅作阶段历史，最终固定记录为 `artifacts/e2e-final-35.json`；阶段环境保留 AGY 5173，测试副本仅使用 API 5174 + sidecar 8865，业务断言未改）；Rust 基线 **43**（`e1b2f58`），M45 聚焦 **44**；公开保真 **7/7**、私有 **2/2**（1 篇 standard 回退，聚合 `artifacts/original-fidelity-acceptance.json` 为 passed、failures=[]、不推荐 B）；阶段安装包（`e1b2f58`）`/Applications/CoScience.app` 已实测原文选区、证据 bbox 回跳、fit-width 与重排辅助。**阶段末 `c6ac105` 的后端全量当时仍在运行，未预写通过数；`e1b2f58` 基线 2180/9/0 仅作历史。**
+- **已合入聚焦回归**：M46（最终 `b64eb61`，merge `c6ac105`）真实 19 页 fast **2.304s / 19 页 passed**、forced standard **18.176s / 19 页 passed**，59 项 fidelity + 190 项相邻解析测试 passed；M45（最终 `67e0257`，merge `24a6552`）retry 安全 **15/15 legs / 68 checks / full_path_verified / 0 problems**，聚焦 Rust **44 passed**；M42（最终 `37aaa55`，merge `eb33e0c`）**110 tests** + 真实聚合 passed；M44 已合入 `e6cc862`（116 passed）。以上均已独立 clean review 并合入。
+- **真实旧文献失败**：`doc_01M8DM9KYT4DW1MXGYRXTSRZC3` 的旧 reprocess 任务 `task_01M9R6AP7VVFRK4SRRXY12HXAR` 为 `PARSE_FIDELITY_FAILED`；旧失败证据见 `artifacts/reprocess-fidelity-before-author-fix.json`（`failed_pages=[18]`、`text_loss`、score 0.9474）和 live DB。旧 19 页/282 块/193 证据/0 批注完整保留；根因是第 19 页作者姓名+单位编号 token 边界被 `_missing_examples` 误判。M46 已合入 `c6ac105`，当前 `artifacts/reprocess-fidelity-diagnostic.json` 是 M46 通过报告（score 1.0、failed_pages=[]、2.731s），`reprocess-fidelity-both-candidates.json` 显示 fast/standard 均 19/19 passed（2.304s/18.176s），DB 未改、parser 版本未变。M44 已合入 `e6cc862`（116 passed），新失败会持久化 `failed_pages`/`reason_counts`，既有失败记录不回填。**已安装 `.app` 仍是 `e1b2f58` 构建，M44/M45/M46 尚未重装，安装应用中的成功重解析仍未验证；在重装并实测通过前，不宣称该文献已成功重解析。**
+- **未完成边界**：阶段末 `c6ac105` 的后端全量当时仍在运行；阶段安装包为 `e1b2f58` 构建，M44/M45/M46 后续改动当时未重装，真实旧文献重解析当时未验证；桌面复制/侧栏联动、真实供应商 smoke、Windows、Apple 分发签名/公证仍未验证。早期复审 agent-122 的默认复审模型 5 小时配额失败已恢复，M42/M45/M46 已独立 clean 并合入，不再等待 DeepSeek 许可。
+
+可复现命令与产物路径见 `docs/HANDOFF.md` 最终验收节 G.5/G.6（阶段命令见 F.6）。结果以生成 JSON 为准，不手写 passed。
+
+## 4.17 第十七轮：M47/M48/M49 整合与最终应用验收（2026-12-14）
+
+当前 main `dab6a2c`。M47 最终 `4e5ec3c` 经 `f9e3d60` 合入；M49 `e055719` 经 `6c799ca` 合入；用户授权的 AGY `feat/fe-codex-shell-and-composer` `ef5c40f` 整合为 `54286b8`，经 `dab6a2c` 合入。M42/M44/M45/M46 在更早提交合入。
+
+- **启动与安全**：M47 接受 `ready|degraded` 且 `database ok` + `writable=true` 的本地启动；Rust 49；安全脚本 51；真实 cleanup、缺证据、空 `ps` 表均 fail-closed。M49 让 canary consumer fixture 保留 cleanup 负例。最终 `artifacts/security-canary.json` 为 `status=passed`、`scope=full`、`full_path_verified=true`、15/15 legs、69 checks、0 problems，`process_cleanup.remaining=[]`；首轮 timeout 报告 `security-canary-timeout.json` 保留为诊断。
+- **AGY 前端整合**：46 文件 + fit 回归，包含双栏 shell、模型选择、项目创建与归档、PDF 缩略图及批注；fit-width 按 computed padding 和批注 gutter 重算。前端 **300 tests / 54 files**、build **152 modules**、Chromium E2E **35/35**（12 files，独立 5174+8865，AGY 5173 保留；固定报告 `artifacts/e2e-final-35.json`，start 2026-12-14T03:38:44.630Z，expected 35/skipped 0）。
+- **最终测试**：后端 **2328 passed / 9 skipped / 0 failed**（466.87s），安全相关 **89 passed**；AI runtime typecheck + **112 tests / 11 files**；Ruff 通过；Rust **49 passed**。
+- **构建与安装**：`scripts/build_release.py`、`scripts/verify_bundle.py` 通过；source fingerprint `56e16cb1…`（149 files）；app **4,018,450,660 字节**；`signed=false`，仅本地开发签名。`/Applications/CoScience.app` 已安装，desktop/sidecar/runtime SHA 与 target bundle 一致（`e0ba1048…`/`1d49b5e9…`/`2f9a83dd…`）；sidecar 超过 45s 阈值仍健康，`ready`、`key_configured=true`。
+- **真实 19 页重解析**：`task_01M9S8X5JZNGZQH9981VVPNGA9` 为 `complete`；新 ParseRun `pr_01M9S8X94DBK1SPAARZV1ENB9R` succeeded / adapter-6，19 页、286 块、214 active evidence，quality good、text_layer_ratio 1.0、page19 作者单位编号边界保留、`model_calls=0`。旧 adapter-3 ParseRun 保留；193 条旧证据标 superseded 未删除；21 文献/44 消息/13 消息证据链接/3 疑问等旧行与 baseline 一致。详见 `artifacts/final-app-reprocess.json`、`artifacts/final-app-baseline.json`。
+- **最终保真聚合**：`artifacts/original-fidelity-acceptance.json`（2026-12-14T03:39:51.501999Z）`status=passed`、`failures=[]`、9 样本、1 篇 standard 回退、不推荐 B；公开 check 当前 `generated_at_utc=2026-12-14T02:21:30.617151Z`，E2E 输入固定为 `artifacts/e2e-final-35.json`（35/35，start 2026-12-14T03:38:44.630Z）。
+- **已知待修（真实用户矩阵场景）**：`task_01M9S9NMX7JQRVTB5NGKK6KYBE`（2026-12-14 03:31:19）为 `partial`，matrix 阶段 `MODEL_SCHEMA_VIOLATION`，violations 为 `cells[2]`、`cells[3]` 的 `not_reported_requires_empty`，`matrix_cells=0`；P1/P4/P5 claims=0，P2/P3 虽有 5 claims 但 `status_ok=false`，摘要缺失或旧版本不可复用。需处理 not_reported 与正文/证据冲突、补齐/更新卡片后重跑矩阵，**不能放宽校验**。截图中的 XY12HXAR 等失败属历史，1VVPNGA9 已解析成功；不得据此写成真实供应商生成已全部成功。
+- **边界**：未做真实供应商生成 smoke；桌面剪贴板/侧栏联动、Windows、Apple 分发签名/公证仍未完全验证；仅本地开发签名。旧 app 备份目录已清理，数据 sqlite 备份保留。
+
+## 5. 验证结果（当前与历史）
+
+下表最终整合行为当前结果；FIDELITY37 阶段行与 RELEASE31 及以下为阶段/历史记录，数字不可混用。
 
 | 项目 | 结果 |
 |---|---|
+| 最终整合与真实应用验收（2026-12-14，main `dab6a2c`） | 后端 **2328 passed / 9 skipped / 0 failed**（466.87s；安全相关 **89 passed**）；前端 **300 tests / 54 files**、build **152 modules**；AI runtime typecheck + **112 tests / 11 files**；Ruff 通过；Rust **49 passed**；E2E **35/35**；security canary **15/15 legs / 69 checks / 0 problems / process_cleanup.remaining=[]**；`original-fidelity-acceptance.json` **passed/failures=[]**（9 样本、1 篇 standard 回退、不推荐 B）；`/Applications/CoScience.app` 已安装且 desktop/sidecar/runtime SHA 与 target bundle 一致；真实 19 页重解析 **complete**（adapter-6，19 页/286 块/214 active evidence，quality good，model_calls=0，旧 adapter-3 run 保留、193 旧证据 superseded）；`signed=false` 仅本地开发签名；**真实供应商生成 smoke、桌面剪贴板/侧栏联动、Windows、Apple 分发签名/公证未完全验证** |
+| FIDELITY37 阶段验收（基线 `e1b2f58`，阶段末 `c6ac105`） | 前端 **285 passed**/build **149 modules**；AI runtime typecheck + **112 tests / 11 files**；Ruff 通过；E2E **32/32**（expected 32/skipped 0/unexpected 0/flaky 0）；Rust `e1b2f58` 基线 **43**、M45 聚焦 **44**；公开保真 **7/7**、私有 **2/2**；`artifacts/original-fidelity-acceptance.json` 为 **passed/failures=[]**（9 样本、1 篇 standard 回退、不推荐 B）；M42（`37aaa55`/`eb33e0c`，110 tests）、M45（`67e0257`/`24a6552`，15/15/68 + Rust 44）、M46（`b64eb61`/`c6ac105`，fast/standard 19/19 + 59/190 tests）、M44（`e6cc862`，116 tests）均已独立 clean 并合入；**阶段末 `c6ac105` 后端当时仍在运行、未预写通过数；阶段安装包为 `e1b2f58`，M44/M45/M46 当时未重装，真实重解析当时未验证；本地开发签名、未公证、Windows、真实供应商 smoke 未验证** |
 | RELEASE31 最终构建与验收（2026-12-13，tip `2f407a1`） | ruff 0 问题；后端 **2019 passed / 9 skipped / 0 failed**；前端 **245 passed**/build 通过；AI runtime **112 passed**/typecheck 通过；Rust **43 passed**；Chromium E2E **29 passed**；AI runtime + sidecar + `.app` 重建，bundle-verify 的源码/模型/双 sidecar 指纹、嵌套签名、真实 P2 未解析 409→解析→5 句摘要、`vector_ready=true` 全部通过；security canary **15/15 legs / 67 checks / full_path_verified**；desktop QA passed；检索 6/6（关键词与向量）；manifest 38 items / verify-logs 37 条记录 96 项校验 0 问题；**本地开发签名、未公证、未生成 DMG、Windows 未验证、真实模型未验证** |
 | 后端 `ruff` | 通过，0 问题 |
 | 后端 `pytest` | **204 passed**（R14，含文献筛选与笔记反链回归） |
@@ -338,6 +379,9 @@ python3 scripts/run_logged.py --phase A --name backend-tests -- bash -lc "cd ser
 10. **桌面自动验收**：通过环境变量 `COSCIENCE_START_ROUTE` + `COSCIENCE_QA_PROBE` 在真实 `.app` 的 WKWebView 内读取 canvas/文本并自动点击解析按钮；这是桌面 PDF/刷新证据，不代表 GUI 全流程自动化。
 11. **检索效果边界**：6/6 是 Mock 查询重写下的原文命中；不代表真实模型回答正确，也不代表 300 秒性能。向量仅为可选增强，基线未证明优于关键词主线。
 7. **跨平台**：仅在 macOS arm64 实测；Windows 打包目标未验证。
+12. **真实旧文献重解析（2026-12-14）**：旧 reprocess 任务 `task_01M9R6AP7VVFRK4SRRXY12HXAR` 曾为 `PARSE_FIDELITY_FAILED`，旧失败证据保留在 `artifacts/reprocess-fidelity-before-author-fix.json`。最终在已安装的 `/Applications/CoScience.app` 中执行 `task_01M9S8X5JZNGZQH9981VVPNGA9` 为 `complete`：新 ParseRun `pr_01M9S8X94DBK1SPAARZV1ENB9R` succeeded / adapter-6，19 页、286 块、214 active evidence，quality good、text_layer_ratio 1.0、page19 作者单位编号边界保留、`model_calls=0`；旧 adapter-3 ParseRun 保留，193 条旧证据标 superseded 未删除，21 文献/44 消息/13 消息证据链接/3 疑问等旧行与 baseline 一致。详见 `artifacts/final-app-reprocess.json`、`artifacts/final-app-baseline.json`。**未做真实供应商生成 smoke；桌面剪贴板/侧栏联动、Windows、Apple 分发签名/公证仍未完全验证。**
+13. **最终验收与安全回收（2026-12-14，main `dab6a2c`）**：后端 **2328 passed / 9 skipped / 0 failed**（466.87s；安全相关 **89 passed**）；前端 **300 tests / 54 files**、build **152 modules**；AI runtime typecheck + **112 tests / 11 files**；Ruff 通过；Rust **49 passed**；E2E **35/35**（固定快照 `artifacts/e2e-final-35.json`；旧 `apps/web/test-results/e2e-report.json` 可变路径仅阶段历史）；security canary `artifacts/security-canary.json` 为 `passed/full`、15/15 legs、69 checks、0 problems，`process_cleanup.remaining=[]`；`original-fidelity-acceptance.json`（2026-12-14T03:39:51.501999Z）**passed/failures=[]**（9 样本、1 篇 standard 回退、不推荐 B）。`/Applications/CoScience.app` 已安装且 desktop/sidecar/runtime SHA 与 target bundle 一致；`signed=false`，仅本地开发签名。**真实供应商生成 smoke、桌面剪贴板/侧栏联动、Windows、Apple 分发签名/公证仍未完全验证。**
+14. **已知待修：真实用户矩阵冲突（2026-12-14）**：`task_01M9S9NMX7JQRVTB5NGKK6KYBE` 为 `partial`；matrix 阶段 `MODEL_SCHEMA_VIOLATION`，violations 为 `cells[2]`、`cells[3]` 的 `not_reported_requires_empty`，`matrix_cells=0`；P1/P4/P5 claims=0，P2/P3 虽有 5 claims 但 `status_ok=false`，摘要缺失或旧版本不可复用。需处理 not_reported 与正文/证据冲突、补齐/更新卡片后重跑矩阵，**不得放宽校验**。截图中的 XY12HXAR 等失败属历史，1VVPNGA9 已解析成功；不得写成真实供应商生成已全部成功。
 
 ## 7. 数据与隐私
 
