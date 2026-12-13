@@ -726,23 +726,35 @@ def _collect_e2e_tests(suites: Any, file_hint: str | None = None) -> tuple[list[
                     problems.append(f"e2e test {label} status is invalid")
                     test_status = None
                 results = test.get("results")
+                attempts: list[dict] = []
                 result_status = None
-                result_errors: list = []
                 if not isinstance(results, list) or not results:
                     problems.append(f"e2e test {label} has no results")
                 else:
-                    final = results[-1]
-                    if not isinstance(final, dict):
-                        problems.append(f"e2e test {label} final result is not an object")
-                    else:
-                        result_status = final.get("status")
-                        if not isinstance(result_status, str):
-                            problems.append(f"e2e test {label} result status is invalid")
-                        errors_value = final.get("errors")
-                        if errors_value is not None and not isinstance(errors_value, list):
-                            problems.append(f"e2e test {label} result errors is not a list")
-                        elif errors_value:
-                            result_errors = errors_value
+                    for attempt_index, result in enumerate(results):
+                        if not isinstance(result, dict):
+                            problems.append(
+                                f"e2e test {label} attempt {attempt_index} is not an object"
+                            )
+                            attempts.append({"status": None, "errors": []})
+                            continue
+                        attempt_status = result.get("status")
+                        if not isinstance(attempt_status, str):
+                            problems.append(
+                                f"e2e test {label} attempt {attempt_index} status is invalid"
+                            )
+                        attempt_errors_value = result.get("errors")
+                        attempt_errors: list = []
+                        if not isinstance(attempt_errors_value, list):
+                            problems.append(
+                                f"e2e test {label} attempt {attempt_index} errors is not a list"
+                            )
+                            attempt_errors = ["<invalid>"]
+                        elif attempt_errors_value:
+                            attempt_errors = attempt_errors_value
+                        attempts.append({"status": attempt_status, "errors": attempt_errors})
+                    if attempts:
+                        result_status = attempts[-1]["status"]
                 tests.append(
                     {
                         "file": file,
@@ -750,8 +762,8 @@ def _collect_e2e_tests(suites: Any, file_hint: str | None = None) -> tuple[list[
                         "spec_label": spec_label,
                         "spec_ok": spec_ok,
                         "status": test_status,
+                        "attempts": attempts,
                         "result_status": result_status,
-                        "result_errors": result_errors,
                     }
                 )
         nested = suite.get("suites")
@@ -821,31 +833,77 @@ def evaluate_e2e(payload: Any, required_file: str | None = DEFAULT_REQUIRED_E2E_
         label = f"{file} > {title}" if file else title
         status = test["status"]
         result_status = test["result_status"]
+        attempts = test["attempts"]
         if status not in category_counts:
             reasons.append(f"e2e test status is invalid: {label}")
             valid = False
             continue
         category_counts[status] += 1
+        clean_pass = False
+        if not attempts:
+            reasons.append(f"e2e test has no usable attempts: {label}")
+            valid = False
+            continue
+        attempt_statuses: list[str | None] = []
+        attempt_bad = False
+        attempt_errors = False
+        for attempt in attempts:
+            attempt_status = attempt["status"]
+            if attempt_status not in {"passed", "failed", "timedOut", "interrupted", "skipped"}:
+                reasons.append(f"e2e test attempt status is invalid: {label}")
+                valid = False
+                attempt_bad = True
+                continue
+            attempt_statuses.append(attempt_status)
+            if attempt_status not in {"passed", "skipped"}:
+                attempt_bad = True
+            if attempt["errors"]:
+                attempt_errors = True
+        if attempt_bad:
+            reasons.append(f"e2e test has a non-passing attempt: {label}")
+            valid = False
+        if attempt_errors:
+            reasons.append(f"e2e test has errors in an attempt: {label}")
+            valid = False
         if result_status not in {"passed", "failed", "timedOut", "interrupted", "skipped"}:
             reasons.append(f"e2e test result status is invalid: {label}")
             valid = False
-            continue
-        if status == "expected" and result_status != "passed":
-            reasons.append(f"e2e expected test did not pass: {label} ({result_status})")
+        if attempt_statuses and attempt_statuses[-1] != result_status:
+            reasons.append(f"e2e test final attempt disagrees with result: {label}")
             valid = False
+        if status == "expected":
+            if any(attempt_status != "passed" for attempt_status in attempt_statuses):
+                reasons.append(f"e2e expected test has non-passing attempts: {label}")
+                valid = False
+            clean_pass = (
+                len(attempt_statuses) == len(attempts)
+                and bool(attempt_statuses)
+                and all(attempt_status == "passed" for attempt_status in attempt_statuses)
+                and not attempt_errors
+            )
+        elif status == "skipped":
+            if any(attempt_status != "skipped" for attempt_status in attempt_statuses):
+                reasons.append(f"e2e skipped test has non-skipped attempts: {label}")
+                valid = False
+        elif status == "unexpected":
+            if any(attempt_status == "passed" for attempt_status in attempt_statuses):
+                reasons.append(f"e2e unexpected test has a passed attempt: {label}")
+                valid = False
+        elif status == "flaky":
+            if not (
+                any(attempt_status == "passed" for attempt_status in attempt_statuses)
+                and any(attempt_status != "passed" for attempt_status in attempt_statuses)
+            ):
+                reasons.append(f"e2e flaky test attempts are inconsistent: {label}")
+                valid = False
+        test["clean_pass"] = clean_pass
         if test["spec_ok"] is True and (
-            status in {"unexpected", "flaky"} or (status == "expected" and result_status != "passed")
+            status in {"unexpected", "flaky"} or (status == "expected" and not clean_pass)
         ):
             reasons.append(f"e2e spec ok disagrees with failed test: {test['spec_label']}")
             valid = False
         if status in {"unexpected", "flaky"}:
             failed_tests.append(label)
-        if status == "skipped" and result_status != "skipped":
-            reasons.append(f"e2e skipped test has result {result_status}: {label}")
-            valid = False
-        if result_status == "passed" and test["result_errors"]:
-            reasons.append(f"e2e passed result contains errors: {label}")
-            valid = False
     if counts["unexpected"] is not None and counts["unexpected"] > 0:
         reasons.append(f"e2e stats.unexpected is {counts['unexpected']}")
     if counts["flaky"] is not None and counts["flaky"] > 0:
@@ -878,9 +936,7 @@ def evaluate_e2e(payload: Any, required_file: str | None = DEFAULT_REQUIRED_E2E_
             valid = False
         else:
             required_passed = sum(
-                1
-                for test in required_tests
-                if test["status"] == "expected" and test["result_status"] == "passed"
+                1 for test in required_tests if test.get("clean_pass") is True
             )
             if required_passed == 0:
                 reasons.append(f"e2e required file has no passing test: {required_name}")

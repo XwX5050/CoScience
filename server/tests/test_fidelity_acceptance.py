@@ -142,6 +142,41 @@ def _e2e_report(
     return {"config": {}, "suites": list(suites.values()), "errors": list(errors or []), "stats": computed}
 
 
+def _e2e_attempt_report(
+    attempts: list[tuple[str, list]],
+    *,
+    test_status: str = "expected",
+    spec_ok: bool = True,
+    file: str = READER_FILE,
+    stats: dict | None = None,
+) -> dict:
+    counts = {"expected": 0, "unexpected": 0, "flaky": 0, "skipped": 0}
+    counts[test_status] += 1
+    if stats:
+        counts.update(stats)
+    suite = {
+        "title": pathlib.Path(file).name,
+        "file": file,
+        "specs": [
+            {
+                "title": "case",
+                "ok": spec_ok,
+                "tests": [
+                    {
+                        "status": test_status,
+                        "expectedStatus": "passed",
+                        "results": [
+                            {"status": status, "errors": errors}
+                            for status, errors in attempts
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+    return {"config": {}, "suites": [suite], "errors": [], "stats": counts}
+
+
 BUNDLE_REQUIRED = sorted(fidelity_acceptance.BUNDLE_REQUIRED_CHECKS)
 
 
@@ -1077,6 +1112,86 @@ def test_e2e_spec_ok_true_must_not_disagree_with_failed_test(tmp_path, monkeypat
 
     assert code == 1
     assert "spec ok disagrees" in _failure_reasons(report)
+
+
+def test_e2e_early_failed_attempt_cannot_be_erased_by_late_pass(tmp_path, monkeypatch) -> None:
+    e2e = _e2e_attempt_report(
+        [
+            ("failed", [{"message": "M42_EXPLICIT_E2E_FAILURE"}]),
+            ("passed", []),
+        ]
+    )
+    code, report = _run(tmp_path, monkeypatch, e2e=e2e)
+
+    assert code == 1
+    assert report["status"] == "failed"
+    assert report["inputs"]["e2e"]["ok"] is False
+    assert report["inputs"]["e2e"]["valid"] is False
+    assert report["inputs"]["e2e"]["required_file_passed"] == 0
+    reasons = _failure_reasons(report)
+    assert "non-passing attempt" in reasons
+    assert "errors in an attempt" in reasons
+    assert "M42_EXPLICIT_E2E_FAILURE" not in json.dumps(report, ensure_ascii=False)
+
+
+def test_e2e_early_attempt_errors_cannot_be_erased_by_late_pass(tmp_path, monkeypatch) -> None:
+    e2e = _e2e_attempt_report(
+        [
+            ("passed", [{"message": "M42_EXPLICIT_E2E_FAILURE"}]),
+            ("passed", []),
+        ]
+    )
+    code, report = _run(tmp_path, monkeypatch, e2e=e2e)
+
+    assert code == 1
+    assert "errors in an attempt" in _failure_reasons(report)
+    assert report["inputs"]["e2e"]["required_file_passed"] == 0
+    assert "M42_EXPLICIT_E2E_FAILURE" not in json.dumps(report, ensure_ascii=False)
+
+
+def test_e2e_expected_test_with_early_skipped_attempt_fails(tmp_path, monkeypatch) -> None:
+    e2e = _e2e_attempt_report([("skipped", []), ("passed", [])])
+    code, report = _run(tmp_path, monkeypatch, e2e=e2e)
+
+    assert code == 1
+    assert "non-passing attempts" in _failure_reasons(report)
+    assert report["inputs"]["e2e"]["required_file_passed"] == 0
+
+
+def test_e2e_flaky_retry_fails_acceptance(tmp_path, monkeypatch) -> None:
+    e2e = _e2e_attempt_report(
+        [("failed", []), ("passed", [])],
+        test_status="flaky",
+    )
+    code, report = _run(tmp_path, monkeypatch, e2e=e2e)
+
+    assert code == 1
+    reasons = _failure_reasons(report)
+    assert "stats.flaky" in reasons
+    assert "non-passing attempt" in reasons
+    assert report["inputs"]["e2e"]["required_file_passed"] == 0
+
+
+def test_e2e_invalid_attempt_status_fails_acceptance(tmp_path, monkeypatch) -> None:
+    e2e = _e2e_attempt_report([("mystery", [])])
+    code, report = _run(tmp_path, monkeypatch, e2e=e2e)
+
+    assert code == 1
+    assert "attempt status is invalid" in _failure_reasons(report)
+    assert report["inputs"]["e2e"]["valid"] is False
+
+
+def test_e2e_32_single_attempt_passes_remain_compatible(tmp_path, monkeypatch) -> None:
+    tests = [(READER_FILE, "expected", "passed")] + [
+        (FLOW_FILE, "expected", "passed") for _ in range(31)
+    ]
+    code, report = _run(tmp_path, monkeypatch, e2e=_e2e_report(tests))
+
+    assert code == 0
+    assert report["status"] == "passed"
+    assert report["inputs"]["e2e"]["expected"] == 32
+    assert report["inputs"]["e2e"]["tests"] == 32
+    assert report["inputs"]["e2e"]["required_file_passed"] == 1
 
 
 def test_bundle_optional_failed_check_is_recorded_without_override(tmp_path, monkeypatch) -> None:
