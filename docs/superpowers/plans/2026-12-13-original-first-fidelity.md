@@ -3573,7 +3573,7 @@ Expected: FAIL，默认仍是重排、无原文视图。
 
 - [ ] **Step 3: 增量修改 `PdfPage.tsx`**
 
-现有 `PdfPage.tsx` 未导入 `useQueryClient`，也没有 GET progress 查询；本任务显式新增这两个定义，现有 `saveProgress` PUT mutation、`documentInfo`、`pageQueries`、annotation 查询、深链接参数和返回链接保留。新增/替换：
+现有 `PdfPage.tsx` 未导入 `useQueryClient`，也没有 GET progress 查询；本任务显式新增这两个定义（若实现时已有同名变量则复用，不重复声明），现有 `saveProgress` PUT mutation、`documentInfo`、`pageQueries`、annotation 查询、深链接参数和返回链接保留。新增/替换：
 
 ```tsx
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";

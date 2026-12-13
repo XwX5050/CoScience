@@ -248,7 +248,7 @@
 - 无数据库迁移：`Block.block_type`、`Evidence.block_id` 已存在；legacy `block_type=NULL` 继续旧渲染。
 - 解析版本 `4.2.3-adapter-6`；旧 ParseRun/Page/Block/Evidence/Annotation 不删除。
 - 保真失败：不写新 Run/Page/Block/Evidence；`Document.status` 保持原值，旧 succeeded run 继续被 `page_payload` 读取；失败诊断只在 task step/run。首次解析失败保持 `imported`，PDF 可读，可再次 reprocess。
-- 证据复用：quote 规范化与 hash 一致才复用；否则旧证据 supersede、新证据创建；不做跨版本错误内容沿用。
+- 证据复用：quote 规范化与 hash 一致才复用；正常 quote 不同会生成新证据 ID 并让旧证据 supersede；若同一确定性 ID 与不同文本冲突，拒绝覆盖并报 `EVIDENCE_ID_COLLISION`；不做跨版本错误内容沿用。
 - 批注：旧 evidence 被 supersede 时保留文本与 locator，侧栏标“基于旧解析”；本轮不做批注迁移。
 - 私有 PDF：脚本从真实库 `documents.stored_path` 解析并校验在 `Settings.projects_dir` 内；只写 `artifacts/`；golden 只含公开 fixtures。
 - 依赖：不新增 npm/Python 依赖；使用现有 pdfjs-dist 4.10.38 `TextLayer`。
