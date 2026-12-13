@@ -23,15 +23,18 @@ from app.llm.gateway import ModelGateway
 from app.models import (
     Artifact,
     Base,
+    Block,
     Document,
     Event,
+    Evidence,
     Matrix,
+    Page,
     ParseRun,
     Project,
     Task,
     TaskStep,
 )
-from app.parsing.pdf import PARSER_VERSION
+from app.parsing.pdf import PARSER_VERSION, quote_hash
 from app.services import tasks as tasks_module
 from app.services.cancellation import cancellations
 from app.services.tasks import TaskRunner
@@ -358,6 +361,95 @@ async def test_current_succeeded_parse_is_not_reparsed(task_env, monkeypatch) ->
     step_after = _step_row(db, task.id, "parse", _DOCS[0])
     assert step_after.state == "succeeded"
     assert step_after.attempt == 1
+
+
+async def test_immediately_previous_parser_run_is_not_reused_on_next_analyze(task_env, monkeypatch) -> None:
+    """A checkpoint written by adapter-4 must be re-parsed after the version bump."""
+    runner, db, _settings = task_env
+    document_id = _DOCS[0]
+    previous_version = "4.2.3-adapter-4"
+    task = _enqueue(runner, [document_id])
+    _add_parse_run(db, document_id, parser_version=previous_version)
+    old_quote = "Participants were randomly assigned to each of the four conditions:"
+    old_evidence_id = "EV-OLD-ADAPTER-4"
+    with db.session() as session:
+        session.add(
+            Page(
+                id="pg_old_adapter_4",
+                document_id=document_id,
+                parse_run_id=f"pr_{document_id}_{previous_version}",
+                pdf_page_index=4,
+                width=612.0,
+                height=792.0,
+                text=old_quote,
+                text_source="mineru_native",
+            )
+        )
+        session.flush()
+        session.add(
+            Block(
+                id="blk_old_adapter_4",
+                document_id=document_id,
+                page_id="pg_old_adapter_4",
+                page_index=4,
+                block_no=0,
+                reading_order=0,
+                kind="text",
+                block_type="body",
+                bbox_json=[0.3, 0.3, 0.9, 0.4],
+                char_start=0,
+                char_end=len(old_quote),
+                text=old_quote,
+                section="methods",
+                indexed=True,
+            )
+        )
+        session.flush()
+        session.add(
+            Evidence(
+                id=old_evidence_id,
+                project_id=PROJECT_ID,
+                document_id=document_id,
+                block_id="blk_old_adapter_4",
+                page_id="pg_old_adapter_4",
+                page_index=4,
+                quote_raw=old_quote,
+                quote_norm=old_quote,
+                quote_hash=quote_hash(old_quote),
+                bbox_json=[0.3, 0.3, 0.9, 0.4],
+                char_start=0,
+                char_end=len(old_quote),
+                parser_version=previous_version,
+                state="active",
+                confidence="high",
+            )
+        )
+        step = session.execute(
+            select(TaskStep).where(TaskStep.task_id == task.id, TaskStep.stage == "parse")
+        ).scalars().one()
+        step.state = "succeeded"
+        step.validity_key = f"hash0:{previous_version}"
+        step.attempt = 1
+        step.finished_at = _utcnow()
+    calls: list[pathlib.Path] = []
+    _patch_parse(monkeypatch, calls)
+
+    assert runner._parse_reusable(task.id, document_id) is None
+
+    await asyncio.wait_for(
+        runner._run_parse(task.id, _step_view(db, task.id, "parse", document_id), None, {}, None),
+        timeout=5,
+    )
+
+    assert calls == [pathlib.Path(f"/fake/{document_id}.pdf")]
+    step_after = _step_row(db, task.id, "parse", document_id)
+    assert step_after.state == "succeeded"
+    assert step_after.attempt == 2
+    assert step_after.validity_key == f"hash0:{PARSER_VERSION}"
+    with db.session() as session:
+        old_evidence = session.get(Evidence, old_evidence_id)
+        assert old_evidence is not None
+        assert old_evidence.parser_version == previous_version
 
 
 async def test_parse_rechecks_cancellation_after_acquiring_semaphore(task_env, monkeypatch) -> None:

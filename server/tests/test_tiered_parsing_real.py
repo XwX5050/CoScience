@@ -96,6 +96,29 @@ def test_p2_two_column_pages_have_no_order_violations(papers: dict[str, dict]) -
     assert left_marker in compact and right_marker in compact
 
 
+def test_p3_flash_equation_false_positive_recovers_the_participant_sentence(papers: dict[str, dict]) -> None:
+    p3 = papers["P3"]
+    page = p3["pages"][4]
+    expected = (
+        "Participants were randomly assigned to each of the four conditions: "
+        "UD-immediate (N = 20), UD-deferred (N = 21), II-immediate (N = 20), "
+        "and II-deferred (N = 24)."
+    )
+    compact = "".join(expected.split()).lower()
+    hits = [
+        block
+        for block in page["blocks"]
+        if block["indexed"] and compact in "".join(block["text"].split()).lower()
+    ]
+    assert hits, [(block["block_type"], block["text"][:90]) for block in page["blocks"]]
+    assert not [block for block in page["blocks"] if block["block_type"] == "equation"]
+
+    routes = {entry["page_index"]: entry for entry in p3["routing"]["pages"]}
+    assert routes[4]["route"] == "structured"
+    assert routes[4]["arbitration"] == "kept_higher"
+    assert "empty_equation" in routes[4]["reasons"]
+
+
 def test_p1_restores_table_two_equation_and_references(papers: dict[str, dict]) -> None:
     p1 = papers["P1"]
     page_nine = p1["pages"][9]
@@ -176,7 +199,7 @@ def test_offsets_bbox_and_routing_invariants(papers: dict[str, dict], mixed_scan
         assert sum(routing["counts"].values()) == page_count
         assert routing["version"] == "tiered-1"
         assert routing["probe_version"] == "probe-1"
-        assert routing["adapter_version"] == "4.2.3-adapter-4"
+        assert routing["adapter_version"] == "4.2.3-adapter-5"
         assert routing["mineru_version"]
         assert len(routing["chunks"]) <= 32
         assert len(routing["pages"]) <= 200

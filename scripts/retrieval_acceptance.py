@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -20,6 +21,11 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "server"))
+
+# The sidecar is loopback-only; a system HTTP proxy would intercept the probe
+# and every API call and turn them into 502s.  Same guard as tests/conftest.py.
+os.environ["NO_PROXY"] = ",".join(filter(None, [os.environ.get("NO_PROXY"), "127.0.0.1,localhost"]))
+os.environ["no_proxy"] = os.environ["NO_PROXY"]
 
 import httpx  # noqa: E402
 import uvicorn  # noqa: E402

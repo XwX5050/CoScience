@@ -313,7 +313,7 @@ def test_parser_version_has_one_source_and_checkpoint_identity_is_unchanged(runt
     from app.parsing import mineru_adapter, pdf
 
     assert pdf.PARSER_MAJOR == 3
-    assert pdf.PARSER_VERSION == "4.2.3-adapter-4"
+    assert pdf.PARSER_VERSION == "4.2.3-adapter-5"
     assert mineru_adapter.PARSER_NAME == pdf.PARSER_NAME
     assert mineru_adapter.PARSER_VERSION == pdf.PARSER_VERSION
     adapter_source = inspect.getsource(mineru_adapter)
