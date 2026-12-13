@@ -19,15 +19,19 @@ function message(content: ChatMessage["content"], status = "streaming"): ChatMes
   };
 }
 
-function renderMessage(item: ChatMessage) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
+function threadTree(item: ChatMessage, client: QueryClient) {
+  return (
     <QueryClientProvider client={client}>
       <MemoryRouter>
         <MessageBlocks message={item} />
       </MemoryRouter>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+}
+
+function renderMessage(item: ChatMessage) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return { ...render(threadTree(item, client)), client };
 }
 
 describe("STREAM08 thread rendering", () => {
@@ -101,7 +105,7 @@ describe("STREAM08 thread rendering", () => {
     expect(screen.queryByText("待核验")).not.toBeInTheDocument();
   });
 
-  it("renders a cancelled prefix with the unverified-citation note", () => {
+  it("renders a cancelled prefix without repeating the review label", () => {
     renderMessage(
       message(
         {
@@ -122,5 +126,58 @@ describe("STREAM08 thread rendering", () => {
     expect(screen.getByText("已生成的前缀。")).toBeInTheDocument();
     expect(screen.getByText("已停止 · 引用核验未完成")).toBeInTheDocument();
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(screen.queryByText("待核验")).not.toBeInTheDocument();
+  });
+
+  it("updates one message-level review summary when the completion replaces the provisional text", () => {
+    const view = renderMessage(
+      message(
+        {
+          kind: "answer",
+          text: "样本为 999 名儿童。",
+          provisional: true,
+          blocks: [{ type: "text", text: "样本为 999 名儿童。" }],
+        },
+        "streaming",
+      ),
+    );
+    expect(screen.queryByText("1 条引用需复核")).toBeNull();
+
+    view.rerender(
+      threadTree(
+        message(
+          {
+            kind: "answer",
+            text: "样本为 999 名儿童。",
+            cited_evidence_ids: [],
+            blocks: [
+              {
+                type: "citation",
+                text: "样本为 999 名儿童。",
+                evidence_ids: [],
+                citation_state: "unverified",
+                verification: {
+                  model_note: "模型不确定样本量",
+                  checks: [{ kind: "numeric", detail: "未找到 999" }],
+                  needs_review: true,
+                },
+              },
+            ],
+            verification_notes: ["模型不确定样本量"],
+            verification_summary: {
+              needs_review_count: 1,
+              model_notes: ["模型不确定样本量"],
+              deterministic_checks: [{ kind: "numeric", detail: "未找到 999" }],
+            },
+          },
+          "complete",
+        ),
+        view.client,
+      ),
+    );
+
+    expect(screen.getByText("1 条引用需复核")).toBeInTheDocument();
+    expect(screen.getAllByText(/模型不确定样本量/)).toHaveLength(1);
+    expect(screen.queryByText("待核验")).not.toBeInTheDocument();
   });
 });

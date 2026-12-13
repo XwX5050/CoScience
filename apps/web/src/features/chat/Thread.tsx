@@ -1,7 +1,9 @@
 import { useState } from "react";
-import type { ChatMessage } from "../../api/types";
+import type { ChatMessage, MessageBlock } from "../../api/types";
 import { EvidenceChip } from "../../components/EvidenceChip";
 import { AiMatrixMark, Icon } from "../../components/Icon";
+import { VerificationSummary } from "../status/VerificationSummary";
+import { checkLabel, citationChecks } from "../status/verification";
 
 const SCOPE_LABELS: Record<string, string> = {
   used_document_ids: "实际使用",
@@ -88,7 +90,7 @@ function AssistantTrace({ content }: { content: NonNullable<ChatMessage["content
 
 export function MessageBlocks({ message, onBranch }: { message: ChatMessage; onBranch?: (messageId: string) => void }) {
   const content = message.content ?? {};
-  const blocks = content.blocks ?? [{ type: "text" as const, text: content.text ?? "" }];
+  const blocks: MessageBlock[] = content.blocks ?? [{ type: "text", text: content.text ?? "" }];
 
   if (message.role === "user") {
     return (
@@ -148,11 +150,16 @@ export function MessageBlocks({ message, onBranch }: { message: ChatMessage; onB
               <div key={index} className="citation-block">
                 <span>
                   {block.text}
-                  {block.citation_state === "unverified" ? (
-                    <span className="badge badge-danger" style={{ marginLeft: 6 }}>
-                      待核验
+                  {citationChecks(block).map((check) => (
+                    <span
+                      key={`${check.kind}-${check.detail}`}
+                      className="badge badge-warn"
+                      style={{ marginLeft: 6 }}
+                      title={check.detail}
+                    >
+                      {checkLabel(check.kind)}
                     </span>
-                  ) : null}
+                  ))}
                 </span>
                 <div className="citation-row">
                   {(block.evidence_ids ?? []).map((evidenceId) => (
@@ -162,9 +169,20 @@ export function MessageBlocks({ message, onBranch }: { message: ChatMessage; onB
               </div>
             );
           }
+          if (block.type === "text" && block.uncited) {
+            return (
+              <span key={index} className="citation-block">
+                {block.text}
+                <span className="badge" style={{ marginLeft: 6 }}>
+                  无引用证据
+                </span>
+              </span>
+            );
+          }
           return <span key={index}>{block.text}</span>;
         })}
 
+        <VerificationSummary content={content} />
         <AssistantTrace content={content} />
       </div>
       <div className="msg-footer">

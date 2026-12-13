@@ -1,0 +1,85 @@
+import type { ChatMessage, MessageBlock, VerificationCheck } from "../../api/types";
+
+export interface ReviewDisclosure {
+  count: number;
+  notes: string[];
+  checks: VerificationCheck[];
+}
+
+export function checkLabel(kind: VerificationCheck["kind"]): string {
+  return kind === "numeric" ? "数字未对上" : "方向冲突";
+}
+
+function uniqueStrings(values: Iterable<unknown>): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    const text = value.trim();
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    result.push(text);
+  }
+  return result;
+}
+
+export function normalizeChecks(values: unknown): VerificationCheck[] {
+  if (!Array.isArray(values)) return [];
+  const seen = new Set<string>();
+  const result: VerificationCheck[] = [];
+  for (const value of values) {
+    if (!value || typeof value !== "object") continue;
+    const { kind, detail } = value as { kind?: unknown; detail?: unknown };
+    if ((kind !== "numeric" && kind !== "direction") || typeof detail !== "string") continue;
+    const text = detail.trim();
+    if (!text) continue;
+    const key = `${kind}:${text}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push({ kind, detail: text });
+  }
+  return result;
+}
+
+export function citationChecks(block: MessageBlock): VerificationCheck[] {
+  return normalizeChecks(block.verification?.checks);
+}
+
+function blocksNeedingReview(blocks: MessageBlock[]): number {
+  return blocks.reduce((total, block) => {
+    if (block.uncited) return total + 1;
+    if (block.type !== "citation") return total;
+    return total + (block.citation_state === "unverified" || block.verification?.needs_review ? 1 : 0);
+  }, 0);
+}
+
+/**
+ * One message-level disclosure source. The server summary wins; blocks are the
+ * fallback for messages saved before it existed (and for streamed partials).
+ */
+export function reviewDisclosure(content: ChatMessage["content"]): ReviewDisclosure | null {
+  const blocks: MessageBlock[] = content.blocks ?? [];
+  const summary = content.verification_summary;
+  const summaryNotes = Array.isArray(summary?.model_notes) ? summary.model_notes : [];
+  const notes = summaryNotes.length
+    ? uniqueStrings(summaryNotes)
+    : uniqueStrings(content.verification_notes ?? []);
+  const summaryChecks = normalizeChecks(summary?.deterministic_checks);
+  const checks = summaryChecks.length
+    ? summaryChecks
+    : normalizeChecks(blocks.flatMap((block) => block.verification?.checks ?? []));
+  const reported = summary?.needs_review_count;
+  const count =
+    typeof reported === "number" && Number.isFinite(reported) && reported > 0
+      ? reported
+      : blocksNeedingReview(blocks) || notes.length || checks.length;
+  if (!count && !notes.length && !checks.length) return null;
+  return { count, notes, checks };
+}
+
+/** Unique card-level verification notes, in row order. */
+export function uniqueVerificationNotes(
+  sentences?: Array<{ verification_note?: string }> | null,
+): string[] {
+  return uniqueStrings((sentences ?? []).map((sentence) => sentence.verification_note));
+}

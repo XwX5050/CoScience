@@ -1,0 +1,25 @@
+.verification-summary {
+  margin-top: 8px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
+details.verification-summary > summary {
+  width: fit-content;
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+
+details.verification-summary > summary:hover {
+  color: var(--ink-primary);
+}
+
+.verification-reasons {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 6px 0 0;
+  padding-left: 18px;
+  color: var(--ink-muted);
+}
