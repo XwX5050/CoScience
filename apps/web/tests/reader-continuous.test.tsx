@@ -210,8 +210,58 @@ function installApi(options: {
     if (path.startsWith("/api/v1/projects/prj_test/annotations")) return { items: options.annotations ?? [] };
     throw new Error(`unexpected GET: ${path}`);
   });
-  apiMock.put.mockResolvedValue({});
+  apiMock.put.mockImplementation(async (_path: string, body: { page_index: number }) => ({
+    document_id: "doc_1",
+    last_page_index: body.page_index,
+    max_page_read: body.page_index,
+    status: "in_progress",
+    updated_at: null,
+  }));
   apiMock.post.mockResolvedValue({ id: "note-created" });
+}
+
+interface SPAProgressOptions {
+  serverPage?: number;
+  gets?: Array<"ok" | "defer" | "fail">;
+}
+
+function installSpaApi(options: SPAProgressOptions = {}) {
+  let serverPage = options.serverPage ?? 0;
+  let getCount = 0;
+  const deferred: Array<(value: { last_page_index: number }) => void> = [];
+  apiMock.get.mockImplementation(async (path: string) => {
+    if (path === "/api/v1/documents/doc_1") return { ...DOCUMENT, page_count: PAGES.length };
+    if (path.endsWith("/progress")) {
+      const mode = options.gets?.[getCount] ?? "ok";
+      getCount += 1;
+      if (mode === "fail") throw new Error("进度读取失败");
+      if (mode === "defer") {
+        return new Promise<{ last_page_index: number }>((resolve) => {
+          deferred.push(resolve);
+        });
+      }
+      return { last_page_index: serverPage };
+    }
+    const match = path.match(/\/api\/v1\/documents\/doc_1\/pages\/(\d+)$/);
+    if (match) return PAGES[Number(match[1])];
+    if (path.startsWith("/api/v1/projects/prj_test/annotations")) return { items: [] };
+    throw new Error(`unexpected GET: ${path}`);
+  });
+  apiMock.put.mockImplementation(async (_path: string, body: { page_index: number }) => {
+    serverPage = body.page_index;
+    return {
+      document_id: "doc_1",
+      last_page_index: serverPage,
+      max_page_read: serverPage,
+      status: "in_progress",
+      updated_at: null,
+    };
+  });
+  return {
+    resolve: (index: number) => deferred.shift()?.({ last_page_index: index }),
+    serverPage: () => serverPage,
+    getCount: () => getCount,
+  };
 }
 
 function installPdf(options: { pendingPages?: number[]; failingOnce?: boolean } = {}) {
@@ -684,6 +734,93 @@ describe("原文优先连续阅读", () => {
     expect(apiMock.put).not.toHaveBeenCalled();
     expect(document.querySelector('[data-view="original"]')).not.toBeNull();
     expect(document.querySelector(".paper-no")).toHaveTextContent("第 1 / 3 页");
+  });
+
+  it("保存成功后立即同步 progress 查询缓存", async () => {
+    const { client } = renderReader("/p/prj_test/pdf/doc_1?page=0");
+    await waitForSections(3);
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    await waitFor(() => expect(apiMock.put).toHaveBeenCalledWith("/api/v1/documents/doc_1/progress", { page_index: 1 }));
+    await waitFor(() =>
+      expect(client.getQueryData(["progress", "doc_1"])).toEqual(expect.objectContaining({ last_page_index: 1 })),
+    );
+  });
+
+  it("fresh 缓存重进仍等待本次 progress 读取，不放行旧页保存", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 5000 }, mutations: { retry: false } } });
+    client.setQueryData(["progress", "doc_1"], { last_page_index: 0 });
+    const spa = installSpaApi({ serverPage: 2 });
+    renderReader("/p/prj_test/pdf/doc_1", { client });
+    await waitForSections(3);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 450));
+    });
+    expect(spa.getCount()).toBeGreaterThanOrEqual(1);
+    expect(apiMock.put).not.toHaveBeenCalledWith("/api/v1/documents/doc_1/progress", { page_index: 0 });
+    await waitFor(() => expect(document.querySelector(".paper-no")).toHaveTextContent("第 3 / 3 页"));
+    await waitFor(
+      () => expect(apiMock.put).toHaveBeenCalledWith("/api/v1/documents/doc_1/progress", { page_index: 2 }),
+      { timeout: 2000 },
+    );
+  });
+
+  it("stale 缓存 deferred refetch 期间不保存旧页，完成后恢复服务端页", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 5000 }, mutations: { retry: false } } });
+    client.setQueryData(["progress", "doc_1"], { last_page_index: 0 }, { updatedAt: Date.now() - 10_000 });
+    const spa = installSpaApi({ serverPage: 1, gets: ["defer"] });
+    renderReader("/p/prj_test/pdf/doc_1", { client });
+    await waitForSections(3);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 450));
+    });
+    expect(apiMock.put).not.toHaveBeenCalledWith("/api/v1/documents/doc_1/progress", { page_index: 0 });
+
+    await act(async () => {
+      spa.resolve(1);
+    });
+    await waitFor(() => expect(document.querySelector(".paper-no")).toHaveTextContent("第 2 / 3 页"));
+    await waitFor(
+      () => expect(apiMock.put).toHaveBeenCalledWith("/api/v1/documents/doc_1/progress", { page_index: 1 }),
+      { timeout: 2000 },
+    );
+    expect(apiMock.put).not.toHaveBeenCalledWith("/api/v1/documents/doc_1/progress", { page_index: 0 });
+  });
+
+  it("stale 缓存 refetch 失败时不回写旧页且仍可阅读", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 5000 }, mutations: { retry: false } } });
+    client.setQueryData(["progress", "doc_1"], { last_page_index: 0 }, { updatedAt: Date.now() - 10_000 });
+    installSpaApi({ serverPage: 1, gets: ["fail"] });
+    renderReader("/p/prj_test/pdf/doc_1", { client });
+    await waitForSections(3);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 450));
+    });
+    expect(apiMock.put).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-view="original"]')).not.toBeNull();
+    expect(document.querySelector(".paper-no")).toHaveTextContent("第 1 / 3 页");
+  });
+
+  it("保存后离开再以无 page 重进恢复服务端位置，不回写旧页", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 5000 }, mutations: { retry: false } } });
+    const spa = installSpaApi({ serverPage: 0 });
+    const first = renderReader("/p/prj_test/pdf/doc_1?page=0", { client });
+    await waitForSections(3);
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    await waitFor(() => expect(apiMock.put).toHaveBeenCalledWith("/api/v1/documents/doc_1/progress", { page_index: 1 }));
+    await waitFor(() =>
+      expect(client.getQueryData(["progress", "doc_1"])).toEqual(expect.objectContaining({ last_page_index: 1 })),
+    );
+    expect(spa.serverPage()).toBe(1);
+    first.unmount();
+    apiMock.put.mockClear();
+
+    renderReader("/p/prj_test/pdf/doc_1", { client });
+    await waitForSections(3);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 450));
+    });
+    expect(apiMock.put).not.toHaveBeenCalledWith("/api/v1/documents/doc_1/progress", { page_index: 0 });
+    await waitFor(() => expect(document.querySelector(".paper-no")).toHaveTextContent("第 2 / 3 页"));
   });
 
   it("重排 dialog 关闭先调用 native close()，Escape 与按钮共用", async () => {

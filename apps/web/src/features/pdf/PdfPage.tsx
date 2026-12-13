@@ -100,9 +100,13 @@ export function PdfPage() {
     queryKey: ["progress", paperId],
     queryFn: () => api.get<{ last_page_index: number }>(`/api/v1/documents/${paperId}/progress`),
     retry: false,
+    staleTime: 0,
+    refetchOnMount: "always",
   });
   const progressPage = progress.data?.last_page_index ?? 0;
-  const progressReady = requestedPageRaw !== null || progress.isSuccess;
+  const progressReady =
+    requestedPageRaw !== null ||
+    (progress.isFetchedAfterMount && progress.isSuccess && !progress.isFetching && !progress.isRefetchError);
   const requested = requestedPageRaw !== null ? requestedPageIndex : progressPage;
   const pageIndex = pageCount > 0 ? Math.min(Math.max(0, requested), pageCount - 1) : 0;
   pageIndexRef.current = pageIndex;
@@ -214,8 +218,14 @@ export function PdfPage() {
     onError: (error) => pushToast(error instanceof Error ? error.message : "启动解析失败", "error"),
   });
   const { mutate: saveProgress } = useMutation({
-    mutationFn: (index: number) => api.put(`/api/v1/documents/${paperId}/progress`, { page_index: index }),
+    mutationFn: (index: number) =>
+      api.put<{ last_page_index: number }>(`/api/v1/documents/${paperId}/progress`, { page_index: index }),
     scope: { id: `reader-progress-${paperId}` },
+    onSuccess: (saved) => {
+      if (saved && typeof saved.last_page_index === "number") {
+        queryClient.setQueryData(["progress", paperId], saved);
+      }
+    },
     onError: (error) => pushToast(error instanceof Error ? `阅读进度保存失败：${error.message}` : "阅读进度保存失败", "error"),
   });
   const createNote = useMutation({

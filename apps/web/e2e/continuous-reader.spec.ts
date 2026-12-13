@@ -10,6 +10,13 @@ const shots = path.resolve(here, "../../../artifacts/reader-qa");
 
 test.use({ permissions: ["clipboard-read", "clipboard-write"] });
 
+async function spaNavigate(page: import("@playwright/test").Page, url: string) {
+  await page.evaluate((target) => {
+    window.history.pushState({}, "", target);
+    window.dispatchEvent(new PopStateEvent("popstate", { state: {} }));
+  }, url);
+}
+
 test.describe.serial("连续阅读器", () => {
   let projectId = "";
   let documentId = "";
@@ -153,6 +160,34 @@ test.describe.serial("连续阅读器", () => {
       await page.goto(`/p/${projectId}/pdf/${documentId}`);
       await expect(page.getByText("第 2 / 6 页")).toBeVisible({ timeout: 60_000 });
       await expect(page.locator('[data-page-index="1"] canvas')).toBeVisible({ timeout: 60_000 });
+    } finally {
+      await api.dispose();
+    }
+  });
+
+  test("SPA 无 page 重进不覆盖已保存进度", async ({ page }) => {
+    const api = await authedRequest();
+    try {
+      await page.goto(`/p/${projectId}/overview`);
+      await spaNavigate(page, `/p/${projectId}/pdf/${documentId}?page=0`);
+      await expect(page.locator('[data-page-index="0"] canvas')).toBeVisible({ timeout: 60_000 });
+      await page.getByRole("button", { name: "下一页" }).click();
+      await expect(page).toHaveURL(/page=1/);
+      await expect
+        .poll(async () => (await (await api.get(`/api/v1/documents/${documentId}/progress`)).json()).last_page_index, {
+          timeout: 20_000,
+          intervals: [250, 500, 1000],
+        })
+        .toBe(1);
+
+      await spaNavigate(page, `/p/${projectId}/overview`);
+      await expect(page).toHaveURL(/\/overview$/);
+      await spaNavigate(page, `/p/${projectId}/pdf/${documentId}`);
+      await expect(page).toHaveURL(new RegExp(`/pdf/${documentId}$`));
+      await expect(page.getByText("第 2 / 6 页")).toBeVisible({ timeout: 60_000 });
+      await expect(page.locator('[data-page-index="1"] canvas')).toBeVisible({ timeout: 60_000 });
+      await page.waitForTimeout(800);
+      expect((await (await api.get(`/api/v1/documents/${documentId}/progress`)).json()).last_page_index).toBe(1);
     } finally {
       await api.dispose();
     }
