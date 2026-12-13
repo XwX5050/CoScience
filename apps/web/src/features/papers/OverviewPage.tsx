@@ -7,6 +7,9 @@ import { Dialog } from "../../components/Dialog";
 import { EvidenceChip } from "../../components/EvidenceChip";
 import { Icon } from "../../components/Icon";
 import { ImportDialog } from "../projects/ImportDialog";
+import { StatusBadge } from "../status/StatusBadge";
+import { uniqueVerificationNotes } from "../status/verification";
+import "../status/status.css";
 import { useUiStore } from "../../stores/ui";
 import { useHealthStore } from "../../stores/health";
 import { useWorkspace } from "../workspace/WorkspaceLayout";
@@ -83,6 +86,11 @@ export function OverviewPage() {
     queryFn: () => api.get<DocumentDetail>(`/api/v1/documents/${selectedId}`),
     enabled: Boolean(selectedId),
   });
+
+  const verificationNotes = useMemo(
+    () => uniqueVerificationNotes(detail.data?.card?.summary_sentences),
+    [detail.data?.card?.summary_sentences],
+  );
 
   const analyze = useMutation({
     mutationFn: () =>
@@ -359,25 +367,40 @@ export function OverviewPage() {
                 <h3 style={{ fontSize: 14 }}>严格 5 句摘要</h3>
                 <span className="tiny muted">每个句子均绑定本地证据</span>
               </div>
-              {detail.data.summary.map((sentence, index) => (
-                <div key={sentence.slot} className="summary-row">
-                  <span className="summary-index">{String(index + 1).padStart(2, "0")}</span>
-                  <div>
-                    <div className="summary-slot">{SLOT_LABELS[sentence.slot] ?? sentence.slot}</div>
-                    <div className="summary-text">{sentence.text}</div>
-                    <div className="evidence-row">
-                      {(detail.data.card?.summary_sentences[index]?.evidence_ids ?? []).map((evidenceId) => (
-                        <EvidenceChip key={evidenceId} evidenceId={evidenceId} />
-                      ))}
-                      {sentence.statement_type === "not_reported" ? <span className="badge badge-warn">未报告（已记录否定检索）</span> : null}
-                      {sentence.status === "needs_review" ? <span className="badge badge-danger">待核验</span> : null}
-                      {detail.data.card?.summary_sentences[index]?.verification_note ? (
-                        <span className="tiny muted">{detail.data.card.summary_sentences[index].verification_note}</span>
-                      ) : null}
+              {detail.data.summary.map((sentence, index) => {
+                const cardSentence = detail.data?.card?.summary_sentences[index];
+                return (
+                  <div key={sentence.slot} className="summary-row">
+                    <span className="summary-index">{String(index + 1).padStart(2, "0")}</span>
+                    <div>
+                      <div className="summary-slot">{SLOT_LABELS[sentence.slot] ?? sentence.slot}</div>
+                      <div className="summary-text">{sentence.text}</div>
+                      <div className="evidence-row">
+                        {(cardSentence?.evidence_ids ?? []).map((evidenceId) => (
+                          <EvidenceChip key={evidenceId} evidenceId={evidenceId} />
+                        ))}
+                        {sentence.statement_type === "not_reported_conflict" ? (
+                          <StatusBadge kind="not_reported_conflict" />
+                        ) : sentence.status === "needs_review" ? (
+                          <StatusBadge kind="needs_review" />
+                        ) : sentence.statement_type === "not_reported" ? (
+                          <StatusBadge kind="not_reported" />
+                        ) : null}
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
+              {verificationNotes.length ? (
+                <details className="verification-summary">
+                  <summary>核验说明（{verificationNotes.length}）</summary>
+                  <ul className="verification-reasons">
+                    {verificationNotes.map((note) => (
+                      <li key={note}>{note}</li>
+                    ))}
+                  </ul>
+                </details>
+              ) : null}
             </section>
           ) : (
             <div className="empty-state">该文献尚未生成摘要。可点击上方“开始六篇精读”。</div>

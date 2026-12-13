@@ -220,11 +220,36 @@ export interface EvidenceDetail {
   >;
 }
 
+export type VerificationCheckKind = "numeric" | "direction";
+
+/** Deterministic numeric/direction check attached to one chat citation block. */
+export interface VerificationCheck {
+  kind: VerificationCheckKind;
+  detail: string;
+}
+
+/** Per-citation verification (chat contract, plan Task 7). */
+export interface CitationVerification {
+  model_note?: string | null;
+  checks?: VerificationCheck[];
+  needs_review?: boolean;
+}
+
+/** Message-level aggregate used by the one review disclosure in the thread. */
+export interface VerificationSummary {
+  needs_review_count: number;
+  model_notes: string[];
+  deterministic_checks: VerificationCheck[];
+}
+
 export interface MessageBlock {
   type: "text" | "citation" | "run_status" | "tool_trace" | "error";
   text?: string;
   evidence_ids?: string[];
   citation_state?: string;
+  verification_note?: string | null;
+  verification?: CitationVerification;
+  uncited?: boolean;
   state?: string;
   label?: string;
   code?: string;
@@ -258,6 +283,8 @@ export interface ChatMessage {
     citation_state?: string;
     cited_evidence_ids?: string[];
     unverified_evidence_ids?: string[];
+    verification_notes?: string[];
+    verification_summary?: VerificationSummary;
     truncated?: boolean;
     reply_mode?: string;
   };
