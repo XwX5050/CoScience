@@ -26,3 +26,38 @@ def test_real_unsupported_number_still_flagged() -> None:
 
 def test_supported_number_still_passes() -> None:
     assert verify_numbers("样本为96名儿童", ["Participants were 96 children"]).ok
+
+
+def test_glued_measurements_are_recovered_on_evidence_side() -> None:
+    glued = ["datasetswithupto10,000samplesand500features"]
+    assert verify_numbers("10,000 samples and 500 features", glued).ok
+    assert verify_numbers("500 features", ["datasetswithupto500features"]).ok
+
+
+def test_model_versions_are_not_measurements() -> None:
+    assert verify_numbers(
+        "CatBoost 9 and XGBoost 7 were compared on 10,000 samples.",
+        ["CatBoost9 and XGB7 on 10,000 samples"],
+    ).ok
+
+
+def test_model_version_skip_does_not_hide_a_real_count() -> None:
+    assert not verify_numbers(
+        "CatBoost 9 and XGBoost 7 were compared on 10,000 samples.",
+        ["CatBoost9 and XGB7 on 9,000 samples"],
+    ).ok
+
+
+def test_small_scale_facts_are_still_checked() -> None:
+    assert verify_numbers("共三组，每组 7 分。", ["共三组，每组 7 分。"]).ok
+    assert not verify_numbers("共三组，每组 7 分。", ["共两组，每组 6 分。"]).ok
+    assert not verify_numbers("The study used 7 groups.", ["The study used 6 groups."]).ok
+
+
+def test_doi_and_uuid_are_not_measurements() -> None:
+    assert verify_numbers("doi:10.1234/abcd", ["doi:10.1234/abcd"]).ok
+    assert verify_numbers("8e02236d-053f-4302-8a1d-0e2550afc78f", []).ok
+
+
+def test_real_unsupported_count_still_fails() -> None:
+    assert not verify_numbers("999 samples", ["96 samples"]).ok

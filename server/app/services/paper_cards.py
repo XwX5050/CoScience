@@ -362,14 +362,14 @@ def _template_value_reusable(
 
 
 def _item_needs_review(item: dict[str, Any], evidence_ids: list[str]) -> bool:
+    statement_type = item.get("statement_type", "direct")
+    if item.get("verification_note") or statement_type in ("unverified", "not_reported_conflict"):
+        return True
+    if statement_type == "not_reported":
+        return False
     text = item.get("text")
     blank_text = isinstance(text, str) and not text.strip()
-    return (
-        bool(item.get("verification_note"))
-        or item.get("statement_type") in ("unverified", "not_reported_conflict")
-        or not evidence_ids
-        or (blank_text and bool(evidence_ids))
-    )
+    return not evidence_ids or (blank_text and bool(evidence_ids))
 
 
 def _merge_template_fields(
@@ -1736,7 +1736,11 @@ def _store_field_claims(session: Session, project_id: str, document_id: str, car
                 slot=field,
                 text=item.get("text", ""),
                 statement_type=statement_type,
-                status="needs_review" if needs_review else "ok",
+                status=(
+                    "needs_review"
+                    if needs_review
+                    else ("not_reported" if statement_type == "not_reported" else "ok")
+                ),
                 artifact_id=artifact_id,
                 run_id=run_id,
             )
@@ -1793,7 +1797,11 @@ def _store_template_field_claims(session: Session, project_id: str, document_id:
                     slot=key,
                     text=item.get("text", ""),
                     statement_type=statement_type,
-                    status="needs_review" if needs_review else "ok",
+                    status=(
+                        "needs_review"
+                        if needs_review
+                        else ("not_reported" if statement_type == "not_reported" else "ok")
+                    ),
                     artifact_id=artifact_id,
                     run_id=run_id,
                 )
