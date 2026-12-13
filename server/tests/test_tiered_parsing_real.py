@@ -171,6 +171,16 @@ def test_p6_image_tables_are_recovered_by_visual_samples(papers: dict[str, dict]
             if block["section"] == "references":
                 assert block["indexed"] is False
 
+    # All seven large-visual pages stay in the basic escalation (page 5 does
+    # not become a table but must not be dropped), each page is parsed by basic
+    # at most once, and a page without a table gain no longer pays for an
+    # unnecessary standard retry.
+    chunks = p6["routing"]["chunks"]
+    basic_pages = [page for chunk in chunks if chunk["tier"] == "basic" for page in chunk["pages"]]
+    assert sorted(basic_pages) == [3, 4, 5, 6, 7, 8, 10]
+    assert len(basic_pages) == len(set(basic_pages))
+    assert not any(chunk["tier"] == "standard" for chunk in chunks)
+
 
 def test_mixed_scan_page_uses_ocr_and_recovers_the_text(mixed_scan: dict) -> None:
     assert [page["text_source"] for page in mixed_scan["pages"]] == [

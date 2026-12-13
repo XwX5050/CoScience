@@ -52,28 +52,31 @@ golden 只记录路由/原因、`block_type`/`kind`、`reading_order`、`indexed
 - 同进程分别跑 tiered 与 `standard` 基线；基线把 `initial_plan()` 强制为每页 `standard/auto`，其余代码相同。
 - 热进程：每变体一个进程，先丢弃 1 轮 warmup，再测 3 轮取中位数；冷进程：每篇/每变体独立新进程 1 次。
 - 计时包含探针、路由、所有分档、合并、适配器修正和元数据；不含任务调度/LLM。
+- 正确性断言包含“同一 tier/parse_mode 不得重复解析同一页”，防止 G4b 样本页或回退批次重复解析。
 - 输出 `artifacts/parsing-benchmark.json`，包含每篇 cold/warm、路由分布、chunks、探针占比、正确性断言和目标判定。
 
 实测（macOS arm64，2026-12-13，MinerU 4.2.3，`server/.venv`）：
 
 | 文档 | 页数 | tiered warm | standard warm | warm 加速 | cold 加速 | 路由 | 质量 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| P1 | 15 | 5.36s | 11.91s | 2.22x | 1.45x | native 13 + structured 2 | partial |
-| P2 | 6 | 0.78s | 5.96s | 7.65x | 8.40x | native 6 | good |
-| P3 | 18 | 2.20s | 15.49s | 7.04x | 3.89x | native 17 + structured 1 | good |
-| P4 | 11 | 0.78s | 6.42s | 8.24x | 7.31x | native 11 | good |
-| P5 | 25 | 6.58s | 25.37s | 3.85x | 2.54x | native 23 + structured 2 | good |
-| P6 | 16 | 17.61s | 50.95s | 2.89x | 2.44x | native 10 + structured 6 | good |
+| P1 | 15 | 4.75s | 10.33s | 2.17x | 1.35x | native 13 + structured 2 | partial |
+| P2 | 6 | 0.69s | 5.32s | 7.67x | 6.43x | native 6 | good |
+| P3 | 18 | 1.92s | 13.94s | 7.27x | 3.75x | native 17 + structured 1 | good |
+| P4 | 11 | 0.68s | 5.76s | 8.42x | 6.95x | native 11 | good |
+| P5 | 25 | 6.51s | 24.45s | 3.75x | 2.47x | native 23 + structured 2 | good |
+| P6 | 16 | 14.36s | 46.75s | 3.26x | 2.88x | native 10 + structured 6 | good |
 
-汇总：warm 中位加速 **5.45x**，最低 **2.22x**，native 文档中位 **7.95x**，探针开销最大 **2.55%**；cold 进程因首次 basic 模型装载，P1 为 1.45x、其余 2.44–8.40x。所有 P1–P6 的正确性断言（偏移、bbox、索引、references、Table 2/公式/图片表格/P3 单块参与者句）通过；P1 的 `quality=partial` 来自下列 G1 门禁误报。P3 含 1 个 `structured` 页，因此不计入 benchmark 的“全 native”集合；其 2.20s 低于 spec 对 P3 的 ≤3.0s 目标，但若按 17/18 页 native 的宽松口径则高于 2s。本次重跑与上一轮（P3 1.92s、P6 15.35s）的差异属于机器波动，不改变目标结论。
+汇总：warm 中位加速 **5.51x**，最低 **2.17x**，native 文档中位 **8.04x**，探针开销最大 **1.96%**；cold 进程因首次 basic 模型装载，P1 为 1.35x、其余 2.47–6.95x（P6 2.88x）。所有 P1–P6 的正确性断言（偏移、bbox、索引、references、Table 2/公式/图片表格/P3 单块参与者句）通过；P1 的 `quality=partial` 来自下列 G1 门禁误报。P3 含 1 个 `structured` 页，因此不计入 benchmark 的“全 native”集合；其 1.92s 低于 spec 对 P3 的 ≤3.0s 目标。P6 warm **14.36s ≤ 15s**，benchmark 目标列表全部通过。
+
+本轮 PERF32 定位到 P6 的两处无效开销：G4b 样本固定先解析 2 页，且样本批次中“无表格收益”的页被记为 `escalation_failed`，又触发一次 0.7–1.2s 的 standard 回退。现在样本页按页序逐个校准、首个确认页即停止，未解析的样本页并入同一 basic 批次（P6 为 1 页样本 + 6 页批量，共 7 个大图页且不重复解析）；只有 `visual_sample_table` 触发、无页面门禁的页在没有表格收益时按 `kept_lower` 保留 flash，不再进入 standard。P6 warm 分块从 `flash 0.92s + basic 2 页 4.78s + basic 5 页 10.93s + standard 0.71s` 变为 `flash 0.79s + basic 1 页 1.88s + basic 6 页 11.39s`，中位 **17.61s → 14.36s**；表格、引用、路由、bbox 与质量不变。
 
 ### 2.4 已知问题与未验证项
 
 - P1 第 6 页 G1 文本召回 0.837（图片页误报），升级 basic+standard 未改善，`quality=partial`；已通过 `.tower` finding 上报。
 - P3 第 5 页原先是 flash 把参与者分组续行误判为 `equation` 且 `content` 为空；G2 触发后 `basic` 已把该行恢复为正文，但旧仲裁只认可“非空公式数/公式字符增加”，把这次恢复判为 `escalation_failed` 并回退到丢字的 flash。现已在 G2 仲裁中增加“升级后无空公式且页面内容增加”的判定：`basic` 结果被接受，第 5 页恢复完整句 `Participants were randomly assigned ... II-deferred (N = 24).` 且该句位于单个 `indexed` body 块，`quality` 由 `partial` 变为 `good`，golden 仅此页发生变化。
-- P1 冷进程首次 basic 模型装载使 cold 加速 1.45x（低于 1.5x）；warm 为 2.22x。冷/热必须分开解读。
-- P3 本次重跑 warm **2.20s**，低于 spec 对 P3 的 ≤3.0s 目标；它含 1 个 `structured` 页，不计入 benchmark 的“全 native”集合，若按 17/18 页 native 的宽松口径则高于 2s。上一轮为 1.92s，差异属机器波动。P3 warm 加速 7.04x，满足 P2/P3 ≥5x。
-- P6 warm 17.61s 超过 15s 目标 2.61s（basic 页段 4.78s + 10.93s，standard 0.71s）；上一轮为 15.35s。按“性能未达标、功能正确”记录，不修改正确性阈值。
+- P1 冷进程首次 basic 模型装载使 cold 加速 1.35x（低于 1.5x）；warm 为 2.17x。冷/热必须分开解读。
+- P3 本次重跑 warm **1.92s**，低于 spec 对 P3 的 ≤3.0s 目标；它含 1 个 `structured` 页，不计入 benchmark 的“全 native”集合。P3 warm 加速 7.27x，满足 P2/P3 ≥5x。
+- P6 warm **14.36s（≤15s）**：G4b 样本改为按页序逐个校准、首个确认页即停止，剩余样本页并入同一 basic 批次；无表格收益的视觉样本页不再触发无效 standard 回退。7 个大图页仍全部升级 basic，图片表格（第 4/8/9/11 页）、参考文献不索引、路由和 bbox 不变。样本页单独解析使 P6 第 4 页 header 的 OCR 合并从 `PLOS.one` 变为 `PLOS. one`（多 1 个空格，header 不索引），golden 已按此重建（仅该页 `text_length`/字符偏移和生成时间变化）。
 - P3 检索验收：修复前 `test_regressions_round7.py::test_real_papers_are_retrievable_for_all_detail_questions` 因第 5 页正文丢失而未命中；修复后该用例通过，`scripts/retrieval_acceptance.py` 为 **6/6 hit_at_12**（P3 排名第 5），见 §3。
 - `scripts/retrieval_acceptance.py` 增加了与 `server/tests/conftest.py` 相同的 `NO_PROXY=127.0.0.1,localhost` 回环绕过；否则本机系统 HTTP 代理会把 sidecar 请求变成 502 空响应。
 - 首次全量回归还出现 `test_build_provenance.py::test_sidecar_fingerprint_includes_model_files`，仅因当前工作树没有 `server/runtime/models`；软链模型后该用例通过。
@@ -98,12 +101,12 @@ MINERU_HOME=server/runtime/models/mineru server/.venv/bin/python scripts/retriev
 
 - 分层 golden：6 passed（P1–P6、中文双栏、混合扫描、旋转、legacy）。
 - 版本迁移：`PARSER_VERSION=4.2.3-adapter-5`（G2 仲裁行为变化；major 保持 3）；新增回归验证紧邻的 adapter-4 `ParseRun`/`Evidence` 不再被普通 analyze 复用，而是重新解析（`test_refactor_tasks.py::test_immediately_previous_parser_run_is_not_reused_on_next_analyze`）。
-- 性能（本轮重建，`--cold`）：warm 中位 **5.45x**、最低 **2.22x**、native 中位 **7.95x**、探针最大 **2.55%**；P3 warm **2.20s / 7.04x** 且 `quality=good`（≤3.0s 目标，不计入“全 native”集合）；唯一失败目标为 P6 warm **17.61s > 15s**，P1 cold **1.45x** 单独记录（首次 basic 模型装载）。
-- 后端完整回归：**2078 passed，9 skipped，0 failed**（含新增的仲裁单元测试、P3 直接 parser 回归和 adapter-4 旧 ParseRun 不复用回归）。
+- 性能（本轮重建，`--cold`）：warm 中位 **5.51x**、最低 **2.17x**、native 中位 **8.04x**、探针最大 **1.96%**；P6 warm **14.36s / 3.26x**（≤15s 目标，分块 1 页样本 + 6 页批量，无 standard 回退），P3 warm **1.92s / 7.27x** 且 `quality=good`；benchmark 目标 6/6 passed，正确性断言全部通过；P1 cold **1.35x** 单独记录（首次 basic 模型装载）。
+- 后端完整回归：**2123 passed，9 skipped，0 failed**（含新增的 visual-sample 仲裁单元测试与 P6 分块回归）。
 - 前端单元测试：47 files / **245 tests passed**；`pnpm --dir apps/web build` 通过。
 - Rust：未在本包重新运行（本包未改 Rust；上一轮 30 passed）。
-- Chromium E2E：29 passed（真实 sidecar + Mock 模型，31.9s）。
-- 真实应用检索验收：`scripts/retrieval_acceptance.py` **6/6 hit_at_12**（P3 排名第 5）；`test_regressions_round7.py::test_real_papers_are_retrievable_for_all_detail_questions` 通过。
+- Chromium E2E：29 passed（真实 sidecar + Mock 模型，30.9s）。
+- 真实应用检索验收：`scripts/retrieval_acceptance.py` **6/6 hit_at_12**（P3 排名第 5、P6 排名第 9）；`test_regressions_round7.py::test_real_papers_are_retrievable_for_all_detail_questions` 通过。
 - Ruff：通过。
 - onedir 包内真实工作流：passed（沿用上一轮）。
 - 最终 sidecar 直接启动实测约 0.49–0.59 秒，包含全新数据目录；旧单文件每次约 15 秒。

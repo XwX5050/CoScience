@@ -653,6 +653,27 @@ def arbitrate(original: PageScore, upgraded: PageScore, reasons: Sequence[str]) 
     return Arbitration(True, "kept_higher")
 
 
+def arbitrate_visual_sample(
+    original: PageScore,
+    upgraded: PageScore,
+    page_triggers: Sequence[str],
+) -> Arbitration:
+    """Arbitrate a page basic parsed only because the visual sample escalated it.
+
+    ``visual_sample_table`` is a document-level calibration marker, not a page
+    gate: when the upgrade gained no table the page keeps the cheaper result
+    with ``kept_lower`` instead of reporting ``escalation_failed`` and paying for
+    an unnecessary standard retry (design §7.4/§7.8). A real table gain is
+    still arbitrated as a structural upgrade.
+    """
+    triggers = list(page_triggers)
+    if upgraded.nonempty_tables > original.nonempty_tables or upgraded.table_chars > original.table_chars:
+        triggers.append("visual_sample_table")
+    elif not triggers:
+        return Arbitration(False, "kept_lower")
+    return arbitrate(original, upgraded, triggers)
+
+
 def arbitrate_unreadable(original: PageScore, upgraded: PageScore) -> Arbitration:
     """Standard replacement rule for an OCR page that stayed below the readable floor."""
     if upgraded.alnum_chars < PAGE_READABLE_ALNUM:
@@ -701,6 +722,7 @@ __all__ = [
     "RoutePlan",
     "arbitrate",
     "arbitrate_unreadable",
+    "arbitrate_visual_sample",
     "classify_probe",
     "count_order_violations",
     "escalation_pages",

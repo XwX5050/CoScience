@@ -300,6 +300,14 @@ def invariant_failures(parsed: dict[str, Any]) -> list[str]:
         failures.append(f"routing.counts sum {sum(counts.values())} != {page_count}")
     if len(routing.get("chunks") or []) > 32:
         failures.append("routing.chunks exceeds 32")
+    parsed_by_tier: dict[tuple[str, str], set[int]] = {}
+    for chunk in routing.get("chunks") or []:
+        tier_key = (str(chunk.get("tier")), str(chunk.get("parse_mode")))
+        seen = parsed_by_tier.setdefault(tier_key, set())
+        for page_index in chunk.get("pages") or []:
+            if page_index in seen:
+                failures.append(f"chunk repeats page {page_index} for {tier_key[0]}/{tier_key[1]}")
+            seen.add(page_index)
     if len(routing.get("pages") or []) > 200:
         failures.append("routing.pages exceeds 200")
     for entry in routing.get("pages") or []:
