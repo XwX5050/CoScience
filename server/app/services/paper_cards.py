@@ -43,11 +43,11 @@ from ..models import (
     Project,
 )
 from ..parsing.pdf import PARSER_VERSION
-from .analysis_shared import current_card, evidence_with_kinds, project_profile_hash, source_kind_for
+from .analysis_shared import current_card, project_profile_hash, source_kind_for
 from .evidence import AliasMap, clean_and_validate
 from .keywords import keywords_for
 from .numeric import rationale, verify_numbers
-from .retrieval import candidates_for_document, negative_check, negative_check_result
+from .retrieval import candidates_for_document, filtered_evidence_with_kinds, negative_check, negative_check_result
 from .templates import EXTRACTION_SEMANTICS_VERSION, content_hash, field_hash, resolve_template, template_fields
 from .validity import card_validity_key, request_model_id
 
@@ -87,6 +87,13 @@ class _EvidenceInfo:
     page_index: int
     char_start: int
     quote_raw: str
+
+
+def evidence_with_kinds(
+    session: Session, project_id: str, document_id: str
+) -> list[tuple[Evidence, str]]:
+    """Filtered evidence snapshot for card source whitelists (captions allowed)."""
+    return filtered_evidence_with_kinds(session, project_id, document_id, allow_caption=True)
 
 
 class _CardEvidenceIndex:
@@ -170,14 +177,20 @@ def _template_entries(value: Any, *, document_id: str) -> list[Any]:
 
 
 def _normalize_statement_item(item: dict[str, Any]) -> dict[str, Any]:
+    item = {key: value for key, value in item.items() if key != _SYNTHETIC_MISSING_EVIDENCE_NOTE}
     statement_type = item.get("statement_type")
     if not isinstance(statement_type, str) or not statement_type:
         statement_type = "direct"
     evidence_ids = [evidence_id for evidence_id in (item.get("evidence_ids") or []) if isinstance(evidence_id, str)]
-    if statement_type == "direct" and not evidence_ids:
+    converted = statement_type == "direct" and not evidence_ids
+    if converted:
         # A direct claim without evidence is not a verified statement.
         statement_type = "not_reported"
-    return {**item, "evidence_ids": evidence_ids, "statement_type": statement_type}
+    normalized = {**item, "evidence_ids": evidence_ids, "statement_type": statement_type}
+    if converted and not normalized.get("verification_note"):
+        normalized["verification_note"] = SUMMARY_MISSING_EVIDENCE_NOTE
+        normalized[_SYNTHETIC_MISSING_EVIDENCE_NOTE] = True
+    return normalized
 
 
 def _normalize_card_field_items(field: str, value: Any, *, document_id: str) -> list[dict[str, Any]]:
@@ -299,7 +312,8 @@ def clean_template_phase_entries(
                 continue
             evidence_ids.append(evidence_id)
             evidence_aliases.append(alias)
-        if not evidence_ids and statement_type == "direct":
+        converted = not evidence_ids and statement_type == "direct"
+        if converted:
             statement_type = "not_reported"
         item = {
             "text": text.strip(),
@@ -309,12 +323,16 @@ def clean_template_phase_entries(
         }
         if raw_entry.get("verification_note"):
             item["verification_note"] = str(raw_entry["verification_note"])[:300]
+        elif converted:
+            item["verification_note"] = SUMMARY_MISSING_EVIDENCE_NOTE
+            item[_SYNTHETIC_MISSING_EVIDENCE_NOTE] = True
         cleaned_map[key] = [item]
     return cleaned_map, violations
 
 
 SUMMARY_MISSING_EVIDENCE_NOTE = "缺少可核验的证据引用，已标记为待核验。"
 BLANK_TEXT_EVIDENCE_NOTE = "该字段有证据引用但缺少文本，已标记为待核验。"
+_SYNTHETIC_MISSING_EVIDENCE_NOTE = "_synthetic_missing_evidence_note"
 
 
 def _template_value_reusable(
@@ -361,15 +379,37 @@ def _template_value_reusable(
     return True
 
 
+def _strip_synthetic_missing_evidence_notes(card: dict[str, Any]) -> None:
+    def clean(items: Any) -> None:
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if item.get(_SYNTHETIC_MISSING_EVIDENCE_NOTE):
+                if item.get("verification_note") == SUMMARY_MISSING_EVIDENCE_NOTE:
+                    item.pop("verification_note", None)
+            item.pop(_SYNTHETIC_MISSING_EVIDENCE_NOTE, None)
+
+    for field in CARD_FIELDS:
+        clean(card.get(field))
+    for items in (card.get("template_fields") or {}).values():
+        clean(items)
+
+
 def _item_needs_review(item: dict[str, Any], evidence_ids: list[str]) -> bool:
+    statement_type = item.get("statement_type", "direct")
     text = item.get("text")
     blank_text = isinstance(text, str) and not text.strip()
-    return (
-        bool(item.get("verification_note"))
-        or item.get("statement_type") in ("unverified", "not_reported_conflict")
-        or not evidence_ids
-        or (blank_text and bool(evidence_ids))
-    )
+    if item.get(_SYNTHETIC_MISSING_EVIDENCE_NOTE):
+        return True
+    if item.get("verification_note") or statement_type in ("unverified", "not_reported_conflict"):
+        return True
+    if blank_text and evidence_ids:
+        return True
+    if statement_type == "not_reported":
+        return False
+    return not evidence_ids
 
 
 def _merge_template_fields(
@@ -433,6 +473,7 @@ def _merge_template_fields(
                 if isinstance(raw_statement_type, str) and raw_statement_type
                 else "direct"
             )
+            converted = not evidence_ids and statement_type == "direct"
             if not evidence_ids:
                 # a result without evidence is recorded as not reported, never fabricated
                 statement_type = "not_reported" if statement_type == "direct" else statement_type
@@ -443,6 +484,9 @@ def _merge_template_fields(
             }
             if entry.get("verification_note"):
                 item["verification_note"] = str(entry["verification_note"])[:300]
+            elif converted:
+                item["verification_note"] = SUMMARY_MISSING_EVIDENCE_NOTE
+                item[_SYNTHETIC_MISSING_EVIDENCE_NOTE] = True
             if not text and evidence_ids and statement_type == "direct":
                 # Evidence without text cannot be an "ok" direct statement.
                 item["statement_type"] = "unverified"
@@ -484,6 +528,7 @@ def _normalize_summary_sentence(sentence: dict[str, Any]) -> dict[str, Any]:
     ``statement_type`` keeps the direct default; an explicitly malformed one is
     preserved for the same validation instead of being laundered.
     """
+    sentence = {key: value for key, value in sentence.items() if key != _SYNTHETIC_MISSING_EVIDENCE_NOTE}
     # An absent statement_type keeps the historical default; an explicitly
     # malformed one is preserved here so validate_summary_sentences rejects it
     # instead of silently laundering it into a valid value.
@@ -543,8 +588,21 @@ def validate_summary_sentences(sentences: Any) -> list[str]:
         errors.append(f"摘要 slot 必须覆盖 {list(SUMMARY_SLOTS)}，实际 {slots}")
     return errors
 
-def _card_payload(session: Session, project: Project, document: Document, alias_map: AliasMap, limit: int = 12) -> dict[str, Any]:
-    evidence_rows = candidates_for_document(session, project.id, document.id, limit=limit)
+def _card_payload(
+    session: Session,
+    project: Project,
+    document: Document,
+    alias_map: AliasMap,
+    limit: int = 12,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    evidence_rows = candidates_for_document(
+        session,
+        project.id,
+        document.id,
+        limit=limit,
+        run_id=run_id,
+    )
     evidence_payload = []
     for evidence in evidence_rows:
         alias = alias_map.add(evidence.id)
@@ -1224,7 +1282,7 @@ async def generate_paper_card(
         if previous is not None:
             previous_claim_ids = _previous_template_claim_ids(session, previous, project_id=project_id, document_id=document_id)
         alias_map = AliasMap()
-        payload = _card_payload(session, project, document, alias_map)
+        payload = _card_payload(session, project, document, alias_map, run_id=run_id)
         if not payload["evidence"]:
             raise CoScienceError("PDF_NO_TEXT_LAYER", message="该论文没有可用于分析的文本证据。", scope={"document_id": document_id})
         # the template (with the custom fields to extract) is part of the model input
@@ -1633,6 +1691,7 @@ async def generate_paper_card(
         )
         _store_field_claims(session, project_id, document_id, cleaned, card.id, run_id, report)
         claim_id_mapping = _store_template_field_claims(session, project_id, document_id, cleaned, card.id, run_id, report)
+        _strip_synthetic_missing_evidence_notes(cleaned)
         # One authoritative mapping (reused + newly created claims) is written
         # into the returned card AND the persistent row. Build a NEW dict and
         # never mutate the value committed above: JSON change detection compares
@@ -1724,9 +1783,9 @@ def _store_field_claims(session: Session, project_id: str, document_id: str, car
         for item in card.get(field, []):
             statement_type = item.get("statement_type", "direct")
             evidence_ids = [evidence_id for evidence_id in (item.get("evidence_ids") or []) if isinstance(evidence_id, str)]
+            needs_review = _item_needs_review(item, evidence_ids)
             if statement_type == "direct" and not evidence_ids:
                 statement_type = "not_reported"
-            needs_review = _item_needs_review({**item, "statement_type": statement_type}, evidence_ids)
             claim = Claim(
                 id=new_id("clm"),
                 project_id=project_id,
@@ -1736,7 +1795,11 @@ def _store_field_claims(session: Session, project_id: str, document_id: str, car
                 slot=field,
                 text=item.get("text", ""),
                 statement_type=statement_type,
-                status="needs_review" if needs_review else "ok",
+                status=(
+                    "needs_review"
+                    if needs_review
+                    else ("not_reported" if statement_type == "not_reported" else "ok")
+                ),
                 artifact_id=artifact_id,
                 run_id=run_id,
             )
@@ -1781,9 +1844,9 @@ def _store_template_field_claims(session: Session, project_id: str, document_id:
                 evidence_ids = [
                     evidence_id for evidence_id in (item.get("evidence_ids") or []) if isinstance(evidence_id, str)
                 ]
+                needs_review = _item_needs_review(item, evidence_ids)
                 if statement_type == "direct" and not evidence_ids:
                     statement_type = "not_reported"
-                needs_review = _item_needs_review({**item, "statement_type": statement_type}, evidence_ids)
                 claim = Claim(
                     id=new_id("clm"),
                     project_id=project_id,
@@ -1793,7 +1856,11 @@ def _store_template_field_claims(session: Session, project_id: str, document_id:
                     slot=key,
                     text=item.get("text", ""),
                     statement_type=statement_type,
-                    status="needs_review" if needs_review else "ok",
+                    status=(
+                        "needs_review"
+                        if needs_review
+                        else ("not_reported" if statement_type == "not_reported" else "ok")
+                    ),
                     artifact_id=artifact_id,
                     run_id=run_id,
                 )

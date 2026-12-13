@@ -13,8 +13,9 @@ from typing import Any
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from ..models import Block, Document, Evidence
+from ..models import Block, Document, Evidence, Page
 from ..observability import log
+from .page_filters import PagePosition
 
 
 def fts_query(query: str) -> str:
@@ -43,6 +44,7 @@ def collect_candidates(
     query: str,
     document_ids: list[str] | None = None,
     limit: int = 12,
+    offset: int = 0,
 ) -> CandidateRows:
     query = (query or "").strip()
     if not query or empty_scope(document_ids):
@@ -66,8 +68,9 @@ def collect_candidates(
                 placeholders = ",".join(f":d{i}" for i in range(len(document_ids)))
                 sql += f" AND evidence_fts.document_id IN ({placeholders})"
                 params.update({f"d{i}": d for i, d in enumerate(document_ids)})
-            sql += " ORDER BY score LIMIT :lim"
-            params["lim"] = limit * 6
+            sql += " ORDER BY score LIMIT :lim OFFSET :off"
+            params["lim"] = limit
+            params["off"] = offset
             rows = [(row[0], float(row[1])) for row in session.execute(text(sql), params).all()]
         except Exception as exc:  # noqa: BLE001 - fall back rather than fail the turn
             # Keep the turn alive, but never hide the failure. Log only the
@@ -100,7 +103,7 @@ def collect_candidates(
         )
         if document_ids:
             stmt = stmt.where(Evidence.document_id.in_(document_ids))
-        found = session.execute(stmt.limit(limit * 6)).scalars().all()
+        found = session.execute(stmt.offset(offset).limit(limit)).scalars().all()
         rows = [(evidence.id, 0.0) for evidence in found]
 
     return CandidateRows(strategy, tuple(rows))
@@ -112,6 +115,9 @@ class EvidenceContext:
     documents: dict[str, Document]
     sections: dict[str, str | None]
     active_document_ids: set[str]
+    blocks: dict[str, Block]
+    page_texts: dict[str, str]
+    positions: dict[str, PagePosition]
 
 
 def load_evidence_context(session: Session, *, project_id: str, evidence_ids: list[str]) -> EvidenceContext:
@@ -124,10 +130,32 @@ def load_evidence_context(session: Session, *, project_id: str, evidence_ids: li
         for document in session.execute(select(Document).where(Document.project_id == project_id)).scalars().all()
     }
     block_ids = [evidence.block_id for evidence in evidence_rows.values()]
-    sections = {
-        block.id: block.section
+    blocks = {
+        block.id: block
         for block in session.execute(select(Block).where(Block.id.in_(block_ids))).scalars().all()
     }
+    page_ids = {block.page_id for block in blocks.values()}
+    pages = {
+        page.id: page
+        for page in session.execute(select(Page).where(Page.id.in_(page_ids))).scalars().all()
+    }
+    positions = {
+        block_id: PagePosition(
+            block.page_index,
+            block.text or "",
+            tuple(block.bbox_json) if block.bbox_json else None,
+            pages[block.page_id].height if block.page_id in pages else None,
+            (pages[block.page_id].text or "") if block.page_id in pages else "",
+            block.document_id,
+        )
+        for block_id, block in blocks.items()
+    }
+    page_texts = {
+        evidence.page_id: pages[evidence.page_id].text or ""
+        for evidence in evidence_rows.values()
+        if evidence.page_id in pages
+    }
+    sections = {block_id: block.section for block_id, block in blocks.items()}
     active_document_ids = {
         document_id
         for document_id in session.execute(
@@ -139,6 +167,9 @@ def load_evidence_context(session: Session, *, project_id: str, evidence_ids: li
         documents=documents,
         sections=sections,
         active_document_ids=active_document_ids,
+        blocks=blocks,
+        page_texts=page_texts,
+        positions=positions,
     )
 
 

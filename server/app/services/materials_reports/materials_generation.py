@@ -242,7 +242,13 @@ async def extract_materials(
         docs_by_id: dict[str, dict[str, Any]] = {}
         evidence_digest_parts: list[str] = []
         for document in documents:
-            rows = candidates_for_document(session, project_id, document.id, limit=4)
+            rows = candidates_for_document(
+                session,
+                project_id,
+                document.id,
+                limit=4,
+                run_id=run_id,
+                    )
             if not rows:
                 continue
             docs_by_id[document.id] = {
@@ -487,7 +493,13 @@ def current_materials(
     docs_payload: list[str] = []
     digest_parts: list[str] = []
     for document in documents:
-        rows = candidates_for_document(session, project_id, document.id, limit=4)
+        rows = candidates_for_document(
+            session,
+            project_id,
+            document.id,
+            limit=4,
+            record_trace=False,
+        )
         if not rows:
             continue
         docs_payload.append(document.id)

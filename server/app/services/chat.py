@@ -1080,14 +1080,41 @@ def _citation_block(text, evidence_ids, evidence_rows, verification_note=None):
     claim = re.sub(r"^(?:\*\*P\d+\*\*|P\d+)[ \t]*[:：][ \t]*", "", claim, flags=re.I | re.M)
     numbers = verify_numbers(claim, quotes)
     direction_warning = citation_direction_warning(claim, quotes)
-    notes = [verification_note, direction_warning, None if numbers.ok else rationale(numbers)]
-    note = "；".join(dict.fromkeys(str(value) for value in notes if value)) or None
+    checks: list[dict[str, str]] = []
+    if direction_warning:
+        checks.append({"kind": "direction", "detail": direction_warning})
+    if not numbers.ok:
+        checks.append({"kind": "numeric", "detail": rationale(numbers)})
+    model_note = (verification_note or "").strip() or None
+    note = "；".join(
+        dict.fromkeys(value for value in [model_note, *(check["detail"] for check in checks)] if value)
+    ) or None
     return {
         "type": "citation",
         "text": text,
         "evidence_ids": evidence_ids,
         "citation_state": "unverified" if note else "verified",
+        "verification": {"model_note": model_note, "checks": checks, "needs_review": bool(note)},
         "verification_note": note,
+    }
+
+
+def _verification_summary(blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    citations = [block for block in blocks if block.get("type") == "citation"]
+    uncited = [block for block in blocks if block.get("uncited")]
+    notes: list[str] = []
+    checks: list[dict[str, str]] = []
+    for block in citations:
+        verification = block.get("verification") or {}
+        if verification.get("model_note"):
+            notes.append(verification["model_note"])
+        for check in verification.get("checks") or []:
+            checks.append(check)
+    needs_review = sum(1 for block in citations if block.get("citation_state") == "unverified") + len(uncited)
+    return {
+        "needs_review_count": needs_review,
+        "model_notes": list(dict.fromkeys(notes)),
+        "deterministic_checks": list({(check["kind"], check["detail"]): check for check in checks}.values()),
     }
 
 
@@ -1106,13 +1133,12 @@ def _build_answer_content(cleaned, evidence_rows, paper_map, report, retrieved, 
             continue
         evidence_ids = [e for e in statement.get("evidence_ids", []) if e in evidence_rows]
         if not evidence_ids:
-            blocks.append({"type": "text", "text": f"（待核验）{text}", "citation_state": "unverified"})
+            blocks.append({"type": "text", "text": text, "uncited": True})
             continue
         block = _citation_block(text, evidence_ids, evidence_rows, statement.get("verification_note"))
         note = block["verification_note"]
         if note:
             verification_notes.append(note)
-            block["text"] = f"（待核验：{note}）{text}"
             for evidence_id in evidence_ids:
                 if evidence_id not in unverified:
                     unverified.append(evidence_id)
@@ -1147,7 +1173,8 @@ def _build_answer_content(cleaned, evidence_rows, paper_map, report, retrieved, 
         "cited_evidence_ids": cited,
         "unverified_evidence_ids": unverified,
         "violations": report.violations[:6],
-        "verification_notes": verification_notes,
+        "verification_notes": list(dict.fromkeys(verification_notes)),
+        "verification_summary": _verification_summary(blocks),
         "retrieval_strategy": retrieved.get("strategy"),
         "scope_document_ids": sorted(document_ids),
     }

@@ -567,6 +567,18 @@ def test_research_answer_is_readable_before_the_last_provider_segment(stack) -> 
         assert final_content["cited_evidence_ids"] == [seeded["evidence_id"]]
         citation_blocks = [block for block in final_content["blocks"] if block.get("type") == "citation"]
         assert citation_blocks and citation_blocks[0]["evidence_ids"] == [seeded["evidence_id"]]
+        assert citation_blocks[0]["citation_state"] == "verified"
+        assert citation_blocks[0]["verification"] == {
+            "model_note": None,
+            "checks": [],
+            "needs_review": False,
+        }
+        assert final_content["verification_notes"] == []
+        assert final_content["verification_summary"] == {
+            "needs_review_count": 0,
+            "model_notes": [],
+            "deterministic_checks": [],
+        }
         assert completed["used_document_ids"] == [seeded["document_id"]]
 
         message, links = _db_message_and_links(settings, completed["id"])

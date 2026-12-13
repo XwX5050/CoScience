@@ -13,8 +13,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..ids import new_id
-from ..models import Block, Document, Evidence, NegativeCheck, RetrievalTrace
+from ..models import Block, Document, Evidence, NegativeCheck, Page, RetrievalTrace
+from .page_filters import PagePosition, cover_page, evidence_allowed
 from .retrieval_candidates import (
+    EvidenceContext,
     apply_per_document_quota,
     collect_candidates,
     empty_scope,
@@ -52,18 +54,61 @@ def _write_trace(
     document_ids: list[str] | None,
     candidates: list[Any],
     strategy: str,
+    filtered: dict[str, int] | None = None,
+    excluded_by_reason: dict[str, int] | None = None,
 ) -> RetrievalTrace:
+    filters: dict[str, Any] = {"document_ids": document_ids or [], "filtered": filtered or {}}
+    if excluded_by_reason is not None:
+        filters["excluded_by_reason"] = excluded_by_reason
     trace = RetrievalTrace(
         id=new_id("rt"),
         project_id=project_id,
         run_id=run_id,
         query=query,
-        filters_json={"document_ids": document_ids or []},
+        filters_json=filters,
         candidates_json=candidates,
         strategy=strategy,
     )
     session.add(trace)
     return trace
+
+
+def _evidence_filter_reason(
+    *,
+    block: Block,
+    position: PagePosition | None,
+    positions: list[PagePosition],
+    page_index: int,
+    document_id: str,
+    allow_caption: bool = False,
+) -> str | None:
+    if position is not None and page_index == 0 and cover_page(position.page_text):
+        return "cover_page"
+    if not evidence_allowed(
+        block_kind=block.kind,
+        block_type=block.block_type,
+        section=block.section,
+        text=block.text or "",
+        position=position,
+        positions=positions,
+        document_id=document_id,
+        allow_caption=allow_caption,
+    ):
+        return "furniture_or_heading"
+    return None
+
+
+def _filter_reason(context: EvidenceContext, evidence: Evidence) -> str | None:
+    block = context.blocks.get(evidence.block_id)
+    if block is None:
+        return "missing_block"
+    return _evidence_filter_reason(
+        block=block,
+        position=context.positions.get(evidence.block_id),
+        positions=list(context.positions.values()),
+        page_index=evidence.page_index,
+        document_id=evidence.document_id,
+    )
 
 
 def _active_scope_ids(session: Session, *, project_id: str, document_ids: list[str] | None) -> list[str]:
@@ -95,17 +140,77 @@ def search(
     query = (query or "").strip()
     if not query:
         return {"strategy": "none", "results": [], "trace_id": None}
-    candidates = collect_candidates(
-        session,
-        project_id=project_id,
-        query=query,
-        document_ids=_active_scope_ids(session, project_id=project_id, document_ids=document_ids),
-        limit=limit,
-    )
-    strategy = candidates.strategy
-    rows = list(candidates.rows)
+    candidate_limit = min(400, max(limit * 4, 48))
+    scope_ids = _active_scope_ids(session, project_id=project_id, document_ids=document_ids)
+    strategy = "none"
+    scored: list[tuple[float, Evidence]] = []
+    filtered: dict[str, int] = {}
+    seen: set[str] = set()
+    merged_blocks: dict[str, Block] = {}
+    merged_documents: dict[str, Document] = {}
+    merged_page_texts: dict[str, str] = {}
+    merged_positions: dict[str, PagePosition] = {}
+    merged_sections: dict[str, str | None] = {}
+    batches: list[tuple[list[tuple[str, float]], EvidenceContext]] = []
+    active_document_ids: set[str] = set()
+    for offset in (0, candidate_limit):
+        candidates = collect_candidates(
+            session,
+            project_id=project_id,
+            query=query,
+            document_ids=scope_ids,
+            limit=candidate_limit,
+            offset=offset,
+        )
+        if strategy == "none" and candidates.strategy != "none":
+            strategy = candidates.strategy
+        rows = [(evidence_id, score) for evidence_id, score in candidates.rows if evidence_id not in seen]
+        if not rows:
+            break
+        seen.update(evidence_id for evidence_id, _ in rows)
+        context = load_evidence_context(
+            session,
+            project_id=project_id,
+            evidence_ids=[evidence_id for evidence_id, _ in rows],
+        )
+        active_document_ids = context.active_document_ids
+        merged_blocks.update(context.blocks)
+        merged_documents.update(context.documents)
+        merged_page_texts.update(context.page_texts)
+        merged_positions.update(context.positions)
+        merged_sections.update(context.sections)
+        batches.append((rows, context))
+        merged = EvidenceContext(
+            evidence={},
+            documents=merged_documents,
+            sections=merged_sections,
+            active_document_ids=active_document_ids,
+            blocks=merged_blocks,
+            page_texts=merged_page_texts,
+            positions=merged_positions,
+        )
+        scored = []
+        filtered = {}
+        for batch_rows, batch_context in batches:
+            for evidence_id, score in batch_rows:
+                evidence = batch_context.evidence.get(evidence_id)
+                if evidence is None or evidence.state != "active":
+                    continue
+                if document_ids and evidence.document_id not in document_ids:
+                    continue
+                if evidence.document_id not in active_document_ids:
+                    continue
+                reason = _filter_reason(merged, evidence)
+                if reason is not None:
+                    filtered[reason] = filtered.get(reason, 0) + 1
+                    continue
+                weight = SECTION_WEIGHT.get(merged.sections.get(evidence.block_id) or "", 1.0)
+                # bm25 is negative-is-better; normalise into a positive rank score.
+                scored.append((weight - score, evidence))
+        if len(apply_per_document_quota(scored, per_document=per_document, limit=limit)) >= limit:
+            break
 
-    if not rows:
+    if not scored:
         trace = _write_trace(
             session,
             project_id=project_id,
@@ -114,40 +219,23 @@ def search(
             document_ids=document_ids,
             candidates=[],
             strategy=strategy,
+            filtered=filtered,
         )
         return {"strategy": strategy, "results": [], "trace_id": trace.id}
 
-    context = load_evidence_context(
-        session,
-        project_id=project_id,
-        evidence_ids=[evidence_id for evidence_id, _ in rows],
-    )
-    scored: list[tuple[float, Evidence]] = []
-    for evidence_id, score in rows:
-        evidence = context.evidence.get(evidence_id)
-        if evidence is None or evidence.state != "active":
-            continue
-        if document_ids and evidence.document_id not in document_ids:
-            continue
-        if evidence.document_id not in context.active_document_ids:
-            continue
-        weight = SECTION_WEIGHT.get(context.sections.get(evidence.block_id) or "", 1.0)
-        # bm25 is negative-is-better; normalise into a positive rank score.
-        scored.append((weight - score, evidence))
     scored.sort(key=lambda item: item[0], reverse=True)
-
     selected = apply_per_document_quota(scored, per_document=per_document, limit=limit)
     results = [
         {
             "evidence_id": evidence.id,
             "document_id": evidence.document_id,
-            "paper_no": context.documents[evidence.document_id].paper_no if evidence.document_id in context.documents else "",
-            "title": context.documents[evidence.document_id].title if evidence.document_id in context.documents else "",
+            "paper_no": merged_documents[evidence.document_id].paper_no if evidence.document_id in merged_documents else "",
+            "title": merged_documents[evidence.document_id].title if evidence.document_id in merged_documents else "",
             "page_index": evidence.page_index,
             "page_number": evidence.page_index + 1,
             "bbox": evidence.bbox_json,
             "quote": evidence.quote_raw,
-            "section": context.sections.get(evidence.block_id),
+            "section": merged_sections.get(evidence.block_id),
             "state": evidence.state,
         }
         for evidence in selected
@@ -160,11 +248,16 @@ def search(
         document_ids=document_ids,
         candidates=[{"evidence_id": item["evidence_id"], "document_id": item["document_id"]} for item in results],
         strategy=strategy,
+        filtered=filtered,
     )
     return {"strategy": strategy, "results": results, "trace_id": trace.id}
 
 
-def candidates_for_document(session: Session, project_id: str, document_id: str, limit: int = 12) -> list[Evidence]:
+def _document_evidence_rows(
+    session: Session,
+    project_id: str,
+    document_id: str,
+) -> tuple[list[tuple[Evidence, Block]], dict[str, PagePosition], list[PagePosition]]:
     rows = session.execute(
         select(Evidence, Block)
         .join(Block, Evidence.block_id == Block.id)
@@ -180,9 +273,62 @@ def candidates_for_document(session: Session, project_id: str, document_id: str,
         .order_by(Evidence.page_index, Evidence.char_start)
     ).all()
     if not rows:
+        return [], {}, []
+    pages = {
+        page.id: page
+        for page in session.execute(
+            select(Page).where(Page.id.in_({evidence.page_id for evidence, _ in rows}))
+        ).scalars().all()
+    }
+    positions = {}
+    for evidence, block in rows:
+        page = pages.get(evidence.page_id)
+        positions[evidence.id] = PagePosition(
+            page.pdf_page_index if page is not None else block.page_index,
+            block.text or "",
+            tuple(block.bbox_json) if block.bbox_json else None,
+            page.height if page is not None else None,
+            (page.text or "") if page is not None else "",
+            evidence.document_id,
+        )
+    return list(rows), positions, list(positions.values())
+
+
+def candidates_for_document(
+    session: Session,
+    project_id: str,
+    document_id: str,
+    limit: int = 12,
+    run_id: str | None = None,
+    record_trace: bool = True,
+) -> list[Evidence]:
+    rows, positions, all_positions = _document_evidence_rows(session, project_id, document_id)
+    if not rows:
+        if record_trace:
+            _write_trace(
+                session,
+                project_id=project_id,
+                run_id=run_id,
+                query="",
+                document_ids=[document_id],
+                candidates=[],
+                strategy="document_candidates",
+                excluded_by_reason={},
+            )
         return []
     buckets: dict[str, list[Evidence]] = {}
+    excluded: dict[str, int] = {}
     for evidence, block in rows:
+        reason = _evidence_filter_reason(
+            block=block,
+            position=positions[evidence.id],
+            positions=all_positions,
+            page_index=evidence.page_index,
+            document_id=evidence.document_id,
+        )
+        if reason is not None:
+            excluded[reason] = excluded.get(reason, 0) + 1
+            continue
         buckets.setdefault(block.section or "body", []).append(evidence)
     priority = ["abstract", "introduction", "methods", "results", "discussion", "conclusion", "limitation", "body"]
     selected: list[Evidence] = []
@@ -204,7 +350,43 @@ def candidates_for_document(session: Session, project_id: str, document_id: str,
                 break
         if not progressed:
             break
+    if record_trace:
+        _write_trace(
+            session,
+            project_id=project_id,
+            run_id=run_id,
+            query="",
+            document_ids=[document_id],
+            candidates=[
+                {"evidence_id": evidence.id, "document_id": evidence.document_id} for evidence in selected
+            ],
+            strategy="document_candidates",
+            excluded_by_reason=excluded,
+        )
     return selected
+
+
+def filtered_evidence_with_kinds(
+    session: Session,
+    project_id: str,
+    document_id: str,
+    *,
+    allow_caption: bool = False,
+) -> list[tuple[Evidence, str]]:
+    rows, positions, all_positions = _document_evidence_rows(session, project_id, document_id)
+    filtered: list[tuple[Evidence, str]] = []
+    for evidence, block in rows:
+        reason = _evidence_filter_reason(
+            block=block,
+            position=positions[evidence.id],
+            positions=all_positions,
+            page_index=evidence.page_index,
+            document_id=evidence.document_id,
+            allow_caption=allow_caption,
+        )
+        if reason is None:
+            filtered.append((evidence, block.kind or "text"))
+    return filtered
 
 
 @dataclass(frozen=True)
@@ -504,6 +686,7 @@ def search_rrf(
 
     context = load_evidence_context(session, project_id=project_id, evidence_ids=list(scores))
     scored: list[tuple[tuple[int, float, float], Evidence]] = []
+    filtered: dict[str, int] = {}
     for evidence_id in scores:
         evidence = context.evidence.get(evidence_id)
         if evidence is None or evidence.state != "active":
@@ -512,6 +695,10 @@ def search_rrf(
             continue
         document = context.documents.get(evidence.document_id)
         if document is None or document.deleted_at is not None:
+            continue
+        reason = _filter_reason(context, evidence)
+        if reason is not None:
+            filtered[reason] = filtered.get(reason, 0) + 1
             continue
         section = context.sections.get(evidence.block_id)
         # Section weight is a tiny tie-breaker, not a score added to FTS.
@@ -559,6 +746,7 @@ def search_rrf(
             "degraded_reason": degraded_reason,
             "vector_ready": vector_ready,
             "vector_reason": vector_reason,
+            "filtered": filtered,
         },
         candidates_json=results,
         strategy="rrf",

@@ -210,7 +210,11 @@ async def test_not_reported_summary_slots_persist_one_claim_linked_check(runtime
             assert len(slot_rows) == 1, f"{slot} has duplicate negative checks"
             assert slot_rows[0].query_json["keywords"] == keywords_for(slot)
             assert slot_rows[0].hit_count == 0
-        trace_count = session.scalar(select(func.count()).select_from(RetrievalTrace))
+        trace_count = session.scalar(
+            select(func.count())
+            .select_from(RetrievalTrace)
+            .where(RetrievalTrace.strategy != "document_candidates")
+        )
         assert trace_count == sum(len(keywords_for(slot)) for slot in SUMMARY_SLOTS)
 
 
@@ -244,7 +248,11 @@ async def test_not_reported_conflict_slot_keeps_one_linked_check_with_keywords(r
         assert by_slot["conclusion_limit"].hit_count > 0
         assert by_slot["conclusion_limit"].query_json["keywords"] == keywords_for("conclusion_limit")
         assert by_slot["problem"].hit_count == 0
-        trace_count = session.scalar(select(func.count()).select_from(RetrievalTrace))
+        trace_count = session.scalar(
+            select(func.count())
+            .select_from(RetrievalTrace)
+            .where(RetrievalTrace.strategy != "document_candidates")
+        )
         assert trace_count == sum(len(keywords_for(slot)) for slot in SUMMARY_SLOTS)
 
 

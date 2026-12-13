@@ -20,10 +20,97 @@ _SCALE_UNIT = r"(?:million(?![A-Za-z0-9²³Ω·/])|k(?![A-Za-z0-9²³Ω·/])|m" 
 # Digits after a caret are exponents (m^2, 10^3), not standalone measurements.
 NUMBER = re.compile(
     r"(?<![A-Za-z0-9_.\[])(?<!\^)(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*"
-    r"(%|％|名|人|岁|组|次|分钟|天|周|个月|月|年|万|千|" + _SCALE_UNIT + r"|participants?|children|students?|years?|points?)?",
+    r"(%|％|名|人|岁|组|次|分钟|天|周|个月|月|年|万|千|分|项|个|条|种|类|"
+    + _SCALE_UNIT
+    + r"|samples?|features?|participants?|subjects?|children|students?|years?|points?"
+    r"|images?|classes?|groups?|conditions?|trials?|sites?|items?)?",
     re.I,
 )
-CRITICAL_UNITS = {"%", "％", "名", "人", "岁", "组", "次", "分钟", "天", "周", "个月", "月", "participant", "participants", "child", "children", "student", "students", "year", "years", "point", "points"}
+CRITICAL_UNITS = {
+    "%",
+    "％",
+    "名",
+    "人",
+    "岁",
+    "组",
+    "次",
+    "分钟",
+    "天",
+    "周",
+    "个月",
+    "月",
+    "分",
+    "项",
+    "个",
+    "条",
+    "种",
+    "类",
+    "participant",
+    "participants",
+    "child",
+    "children",
+    "student",
+    "students",
+    "year",
+    "years",
+    "point",
+    "points",
+    "sample",
+    "samples",
+    "feature",
+    "features",
+    "subject",
+    "subjects",
+    "group",
+    "groups",
+    "image",
+    "images",
+    "class",
+    "classes",
+    "condition",
+    "conditions",
+    "trial",
+    "trials",
+    "site",
+    "sites",
+    "item",
+    "items",
+}
+
+_GLUED_UNIT = (
+    r"(?:samples?|features?|participants?|subjects?|children|students?|years?|points?|"
+    r"images?|classes?|groups?|conditions?|trials?|sites?|items?)"
+)
+_CN_NUMERAL_CHARS = "零〇一二两三四五六七八九十百千万亿"
+_CN_DIGIT_VALUES = {
+    "零": 0,
+    "〇": 0,
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+}
+CN_NUMBER = re.compile(
+    rf"(?<![{_CN_NUMERAL_CHARS}])([{_CN_NUMERAL_CHARS}]+)\s*(组|名|人|项|条|种|类|分|个)"
+)
+_SCORE_CONTEXT = re.compile(r"(?:评分|得分|满分|打分|给分|总分|扣分|分数)\s*$")
+_MODEL_NAME = re.compile(
+    r"(catboost|xgboost|xgb|lgbm|lightgbm|resnet|bert|gpt|vit|roberta|deberta|llama|qwen|"
+    r"mobilenet|efficientnet|yolo|t5|clip|sam|convnext|whisper|version|v)\s*[-–]?\s*$",
+    re.I,
+)
+_PROTECTED_IDENTIFIER = re.compile(
+    r"https?://\S+|www\.\S+|doi:\s*\S+|10\.\d{4,9}/[^\s，。；]+"
+    r"|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"|\b[0-9a-fA-F]{16,}\b",
+    re.I,
+)
 
 # Magnitude suffixes: "110万" and "1.1M" are the same quantity (1,100,000).
 # Normalize them to absolute values so equivalent rewrites are not flagged.
@@ -50,6 +137,74 @@ def _identifier_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _deglue_plain(text: str) -> str:
+    text = re.sub(rf"(?<=[A-Za-z])(?=\d+(?={_GLUED_UNIT}))", " ", text)
+    text = re.sub(rf"(?<=\d)(?={_GLUED_UNIT})", " ", text)
+    text = re.sub(r"(?<=[A-Za-z])(?=\d{1,3}(?:,\d{3})+(?![0-9]))", " ", text)
+    return text
+
+
+def _deglue_measurements(text: str) -> str:
+    spans = [match.span() for match in _PROTECTED_IDENTIFIER.finditer(text)]
+    if not spans:
+        return _deglue_plain(text)
+    chunks: list[str] = []
+    last = 0
+    for start, end in spans:
+        chunks.append(_deglue_plain(text[last:start]))
+        chunks.append(text[start:end])
+        last = end
+    chunks.append(_deglue_plain(text[last:]))
+    return "".join(chunks)
+
+
+def _cn_adverbial_shifen(text: str, match: re.Match[str]) -> bool:
+    if match.group(1) != "十" or match.group(2) != "分":
+        return False
+    rest = text[match.end() :].lstrip()
+    first = rest[0] if rest else ""
+    if _SCORE_CONTEXT.search(text[: match.start()]) and not (
+        first and "\u4e00" <= first <= "\u9fff"
+    ):
+        return False
+    if not rest or first in "钟之制":
+        return False
+    return "\u4e00" <= first <= "\u9fff"
+
+
+def _parse_cn_number(token: str) -> float | None:
+    if token in _CN_DIGIT_VALUES:
+        return float(_CN_DIGIT_VALUES[token])
+    if "十" not in token or token.count("十") != 1:
+        return None
+    left, right = token.split("十")
+    if left and left not in _CN_DIGIT_VALUES:
+        return None
+    if right and right not in _CN_DIGIT_VALUES:
+        return None
+    if left in ("零", "〇") or right in ("零", "〇"):
+        return None
+    tens = _CN_DIGIT_VALUES[left] if left else 1
+    ones = _CN_DIGIT_VALUES[right] if right else 0
+    return float(tens * 10 + ones)
+
+
+def _cn_values(text: str) -> list[tuple[float, str]]:
+    values: list[tuple[float, str]] = []
+    for match in CN_NUMBER.finditer(text):
+        if _cn_adverbial_shifen(text, match):
+            continue
+        value = _parse_cn_number(match.group(1))
+        if value is None:
+            continue
+        values.append((value, match.group(2)))
+    return values
+
+
+def _is_model_version(text: str, start: int) -> bool:
+    return bool(_MODEL_NAME.search(text[max(0, start - 24) : start]))
+
+
 @dataclass
 class NumericIssue:
     token: str
@@ -66,6 +221,8 @@ class NumericReport:
 
 
 def _values(text: str, *, evidence_side: bool = False) -> list[tuple[float, str]]:
+    if evidence_side:
+        text = _deglue_measurements(text)
     values: list[tuple[float, str]] = []
     identifier_spans = _identifier_spans(text) if evidence_side else []
     for match in NUMBER.finditer(text):
@@ -75,6 +232,7 @@ def _values(text: str, *, evidence_side: bool = False) -> list[tuple[float, str]
         ):
             continue
         raw, unit = match.group(1), (match.group(2) or "").lower()
+        source_unit = unit
         try:
             value = float(raw.replace(",", ""))
         except ValueError:
@@ -86,9 +244,12 @@ def _values(text: str, *, evidence_side: bool = False) -> list[tuple[float, str]
         # Years and section numbers are not factual measurements.
         if 1900 <= value <= 2100 and len(raw) == 4 and (not unit or (evidence_side and unit == "年")):
             continue
-        if evidence_side and _is_metadata(text, start, end, value, unit, strict_page=True):
+        if evidence_side and _is_metadata(
+            text, start, end, value, unit, strict_page=True, original_unit=source_unit
+        ):
             continue
         values.append((value, unit))
+    values.extend(_cn_values(text))
     return values
 
 
@@ -116,6 +277,7 @@ def _is_metadata(
     unit: str,
     *,
     strict_page: bool = False,
+    original_unit: str = "",
 ) -> bool:
     before = text[max(0, start - 16) : start]
     after = text[end : end + 16]
@@ -147,8 +309,8 @@ def _is_metadata(
         and (start == 0 or text[start - 1].isspace() or text[start - 1] in "。；;")
     ):
         return True
-    # Document version numbers.
-    if re.search(r"version\s*$", before, re.I):
+    # Document version numbers only for a unitless token.
+    if not original_unit and re.search(r"version\s*$", before, re.I):
         return True
     if re.match(r"-?[dD](?![A-Za-z])", text[end:]):
         return True
@@ -179,6 +341,7 @@ def verify_numbers(text: str, evidence_texts: list[str]) -> NumericReport:
         if any(span_start < end and start < span_end for span_start, span_end in identifier_spans):
             continue
         raw, unit = match.group(1), (match.group(2) or "").lower()
+        source_unit = unit
         try:
             value = float(raw.replace(",", ""))
         except ValueError:
@@ -196,7 +359,9 @@ def verify_numbers(text: str, evidence_texts: list[str]) -> NumericReport:
             continue
         if not unit and 1900 <= value <= 2100:
             continue
-        if _is_metadata(text, start, end, value, unit):
+        if _is_metadata(text, start, end, value, unit, original_unit=source_unit):
+            continue
+        if not source_unit and _is_model_version(text, start):
             continue
         context = text[max(0, start - 30) : end + 30]
         if not _critical(value, unit, context):
@@ -205,6 +370,24 @@ def verify_numbers(text: str, evidence_texts: list[str]) -> NumericReport:
             continue
         token = f"{raw}{unit}" if unit else raw
         issues.append(NumericIssue(token=token, reason=f"引用原文中未找到可对应的数值 {token}"))
+    for match in CN_NUMBER.finditer(text):
+        if _cn_adverbial_shifen(text, match):
+            continue
+        unit = match.group(2)
+        value = _parse_cn_number(match.group(1))
+        if value is None:
+            issues.append(
+                NumericIssue(
+                    token=match.group(0),
+                    reason=f"中文数字无法完整核验 {match.group(0)}",
+                )
+            )
+            continue
+        if _supported(value, unit, evidence_values):
+            continue
+        issues.append(
+            NumericIssue(token=match.group(0), reason=f"引用原文中未找到可对应的数值 {match.group(0)}")
+        )
     return NumericReport(ok=not issues, issues=issues)
 
 

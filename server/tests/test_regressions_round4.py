@@ -376,7 +376,8 @@ def test_chat_numbers_are_marked_pending(client, corpus) -> None:
     assert message and message["status"] == "complete", message
     citations = [block for block in message["content"]["blocks"] if block["type"] == "citation"]
     assert citations and any(block["citation_state"] == "unverified" for block in citations)
-    assert any("待核验" in block["text"] for block in citations)
+    assert any(block.get("verification", {}).get("checks") for block in citations)
+    assert all("待核验" not in block["text"] for block in citations)
 
 
 def test_not_reported_with_search_hits_is_flagged(client, live_server, corpus) -> None:
