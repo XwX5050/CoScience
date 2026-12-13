@@ -2,6 +2,84 @@
 
 日期：2026-12-13
 
+## 0. RELEASE31 最终构建与验收（2026-12-13）
+
+在集成后的 main 顶端 `2f407a1`（M29 旧 AI 内核删除 + PERF32 P6 性能收官）执行完整构建与真实应用验收。本节数字全部来自本工作树 2026-12-13 的实际运行；原始日志、manifest、canary 与产物摘要见 `artifacts/`。
+
+### 0.1 集成测试
+
+| 项目 | 命令 | 结果 |
+| --- | --- | --- |
+| 后端静态检查 | `server/.venv/bin/python -m ruff check server/app server/tests` | 0 问题 |
+| 后端单元 + 集成 | `cd server && .venv/bin/python -m pytest -q` | **2028 collected / 2019 passed / 9 skipped / 0 failed**，443.65s |
+| 前端单元 | `corepack pnpm --dir apps/web test` | **47 files / 245 passed**，15.5s |
+| 前端类型 + 构建 | `corepack pnpm --dir apps/web build` | tsc + vite 通过，141 modules |
+| AI runtime 类型 | `corepack pnpm --dir apps/ai-runtime typecheck` | 通过 |
+| AI runtime 契约 | `corepack pnpm --dir apps/ai-runtime test` | **112 passed / 11 files / 0 failed** |
+| Rust 单测 | `cd apps/desktop/src-tauri && cargo test --lib` | **43 passed / 0 failed** |
+| Rust 编译 | `cd apps/desktop/src-tauri && cargo check` | 通过 |
+| 浏览器 E2E | `corepack pnpm --dir apps/web test:e2e` | **29 passed**（31.7s，真实 sidecar + Mock 模型） |
+
+### 0.2 构建产物与签名
+
+构建顺序为 AI runtime → sidecar → `.app`。等价的单命令是 `python3 scripts/build_release.py`；本轮为把 runtime / sidecar / app 三个阶段分别记录进 manifest，按相同顺序调用其阶段函数（`build_ai_runtime.py`、`build_release.build_sidecar()`、`sign_ai_runtime_dist()` + `build_release.build_app()` + `write_provenance()`），构建记录由同一 `write_provenance` 生成。
+
+| 产物 | 结果 |
+| --- | --- |
+| AI runtime | `0.2.0` / protocol `1` / Bun `1.3.14` / `bun-darwin-arm64`；未签名 sha256 `6b8418d4…`，嵌套签名后二进制 `9c7fa66c…`，目录哈希 `4d4f14ce…` |
+| sidecar（onedir） | 3.1G；目录哈希 `aa6f26d0…` |
+| `CoScience.app` | 4,017,800,675 字节（约 3.8G）；GUI sha256 `ee618a37…`；内置 sidecar 目录哈希 `aa6f26d0…`、内置 runtime 目录哈希 `4d4f14ce…`，均与 dist 产物一致 |
+| 构建记录 | `artifacts/build-provenance.json`：源码指纹 `3d6165c1…`（146 文件）、模型资产 85 文件哈希 `4eecf993…`、`build_complete=true` |
+| 签名 | app 与嵌套 AI runtime 的 `codesign --verify --strict` 均通过，authority 同为 `CoScience Local Development`（本地开发签名，非 Apple Developer ID） |
+
+### 0.3 包内真实工作流（`scripts/verify_bundle.py`）
+
+全部非分发检查通过：
+
+- 源码指纹、模型资产、dist 与 `.app` 内 sidecar/runtime 哈希一致；构建记录可复核。
+- 嵌套 AI runtime 签名验证通过且 authority 与 app 相同；runtime `--self-check` 通过，loopback 配置安装、密钥/header 脱敏、admin token 隔离与日志无 canary 均通过。
+- 随包 sidecar `/ready` 通过；真实 P2 论文：解析前页面 `409 NOT_PARSED` → 解析后页面 `200` 且含正文 → 任务 `complete` → 5 句摘要 → `vector_ready=true`。
+- PyInstaller 子进程参数由 `freeze_support` 接管，无 `unrecognized arguments`。
+- `signed=false` 表示未做 Apple 分发签名与公证，属于本轮明确的未验证边界。
+
+### 0.4 真实应用场景
+
+**Security canary**（`scripts/security_canary.py`，真实 Tauri 二进制 + 真实 Python 子进程环境 + dist runtime）：
+
+- **15/15 required legs、67 checks、`status=passed`、`full_path_verified=true`、0 problems**。
+- 覆盖：preflight；Tauri 启动/设置持久化/系统钥匙串；provider A→B→A 双向热切换；chat；paper card；matrix；materials；report；turn/task 取消；Python 崩溃恢复；runtime 崩溃重启；事件写入；Markdown/CSV/JSON 导出；SQLite/WAL/设置/日志/导出/artifacts 持久面扫描；真实 Python/runtime 子进程环境扫描。
+- 两个 canary 密钥与 header 未出现在任何持久化面或子进程环境；canary 结束后钥匙串条目已清理。
+
+**真实 `.app` WKWebView QA**：
+
+- 初始未解析：canvas 734×949、非空白像素 70483，`hasNotParsed=true`、`hasBlocks=false`、无渲染错误。
+- 自动点击“解析该文献”后：`hasNotParsed=false`、`hasBlocks=true`，canvas 734×949、非空白像素 30420、无渲染错误。
+- 结果写入 `artifacts/desktop-qa.json`，`scripts/verify_desktop_qa.py` 全部检查 passed。
+
+聊天、PDF 解析、卡片/矩阵分析、模型设置热切换、取消与重启场景均由 security canary 经真实桌面路径执行；PDF 自动刷新由上面的 WKWebView QA 单独取证。
+
+### 0.5 检索与基准
+
+- 关键词检索：**6/6 hit_at_12**，P1–P6 排名 1/3/5/2/1/9；Mock 查询重写，不代表真实模型回答质量。
+- 可选向量：`COSCIENCE_VECTOR_SEARCH=1` 同样 **6/6**，6 个问题 `vector_ready=true`，排名同上。
+- Mock 基准：3 轮总耗时 1.212s / 1.199s / 1.179s（中位 1.199s），每轮 48 矩阵单元格、40 次模型调用、任务 `complete`；合成语料 + Mock，不代表真实论文或真实模型性能。
+- live 基准安全闸门：拒绝 Mock 端点，exit 2，`real_model_verified=false`。
+
+### 0.6 清单与日志校验
+
+- `artifacts/manifest.json`：**status=passed**，38 items，missing/failed 均为空。
+- `artifacts/log-verification.json`：37 条原始记录 / **96 项校验 / 0 问题**，security canary 为全路径通过，密钥 canary 0。
+- 历史红基线：在 PERF32 修复前提交 `3a2737d` 上运行本轮新增的 PERF32 回归测试，因缺少 `arbitrate_visual_sample` 在收集阶段失败（exit 2），记录为 `regression-tests-initial`。
+
+### 0.7 未验证边界（不得外推）
+
+- **Windows**：未构建、未运行、未生成安装包、未签名；本机为 macOS arm64，不能验证 Windows 执行或安装。不得声称 Windows 已完成。
+- **Apple 分发签名 / 公证**：仅使用本地开发签名 `CoScience Local Development`，未做 Apple Developer ID 签名与公证，不能分发给外部用户。
+- **DMG**：未生成；未在干净机器上安装验证。
+- **真实供应商与真实模型**：无真实 API 密钥，未做真实模型 smoke，真实供应商成功率与回答质量 unverified；Mock/Replay 只用于自动化。
+- **300 秒真实授权论文性能承诺**：未验证；本轮检索与基准使用开放论文/合成语料与 Mock。
+- **GUI 全流程自动化**：security canary 驱动真实 Tauri 路径但窗口隐藏；QA probe 覆盖 PDF 渲染与解析自动刷新，不是人工点击级全 UI 脚本。
+
 ## 1. 当前产品形态
 
 CoScience 是本地优先的桌面文献研究 Agent。桌面端仅展示和使用用户配置的真实 API 模型；Mock/Replay 只用于离线自动化测试，不会作为产品供应商或缺密钥回退。

@@ -7,7 +7,7 @@
 - **云端边界**：云端只做模型推理；产品端仅使用用户配置的真实 API 模型，Mock/Replay 仅用于自动化测试。
 - **模型不碰引用**：模型只能返回本次调用白名单内的证据别名（E1…），页码与原文由本地证据库渲染；模型输出的 `quote/page/url` 一律被剥离并记违规。
 
-> 当前验证状态（2026-12-13 M29）：后端 **2004 passed / 9 skipped**（另有 1 项既有检索验收 `test_regressions_round7` 在本机与干净 main 基线均失败，见 §5）、前端 **245 passed** 且 build 通过、AI runtime **112 passed** 且 typecheck 通过、ruff 0 问题。前端 E2E 与 Rust 未在 M29 复跑；**真实供应商成功率仍需现场样本验证（unverified）**，性能数字不能替代真实业务成功率。详见 `docs/HANDOFF.md`。
+> 当前验证状态（2026-12-13 RELEASE31 最终验收，集成 tip `2f407a1`）：后端 **2019 passed / 9 skipped / 0 failed**、前端 **245 passed** 且 build 通过、AI runtime **112 passed** 且 typecheck 通过、Rust **43 passed**、Chromium E2E **29 passed**、ruff 0 问题；macOS `.app` 双 sidecar 构建、包内真实 P2 工作流、嵌套签名与 security canary 全路径（15/15 legs、67 checks）通过。**仅本地开发签名、未公证；Windows 构建/运行/签名未验证；真实供应商成功率与真实模型效果 unverified**。详见 `docs/HANDOFF.md` §0。
 
 ## 1. 目录
 
@@ -293,6 +293,7 @@ python3 scripts/run_logged.py --phase A --name backend-tests -- bash -lc "cd ser
 
 | 项目 | 结果 |
 |---|---|
+| RELEASE31 最终构建与验收（2026-12-13，tip `2f407a1`） | ruff 0 问题；后端 **2019 passed / 9 skipped / 0 failed**；前端 **245 passed**/build 通过；AI runtime **112 passed**/typecheck 通过；Rust **43 passed**；Chromium E2E **29 passed**；AI runtime + sidecar + `.app` 重建，bundle-verify 的源码/模型/双 sidecar 指纹、嵌套签名、真实 P2 未解析 409→解析→5 句摘要、`vector_ready=true` 全部通过；security canary **15/15 legs / 67 checks / full_path_verified**；desktop QA passed；检索 6/6（关键词与向量）；manifest 38 items / verify-logs 37 条记录 96 项校验 0 问题；**本地开发签名、未公证、未生成 DMG、Windows 未验证、真实模型未验证** |
 | 后端 `ruff` | 通过，0 问题 |
 | 后端 `pytest` | **204 passed**（R14，含文献筛选与笔记反链回归） |
 | 前端 `vitest` | **66 passed** |
@@ -331,7 +332,7 @@ python3 scripts/run_logged.py --phase A --name backend-tests -- bash -lc "cd ser
 3. **OCR**：无文本层 PDF 会显式标 `PDF_NO_TEXT_LAYER` 并降级为人工翻阅，未接本地 OCR 引擎。
 4. **表格/公式**：支持保守的表格/图注来源分类与证据锚定，但不承诺任意复杂表格单元格或公式语义还原。
 5. **向量检索**：可选本地 embedding 增强已实现，默认关闭并复用本机模型缓存；不支持 rerank，效果未证明优于关键词主线。
-6. **打包**：`dist-sidecar/coscience-sidecar` 与 `apps/desktop/src-tauri/target/release/bundle/macos/CoScience.app` 已生成；**未签名、未公证、未生成 DMG**，也未在干净机器上安装验证。
+6. **打包**：`dist-sidecar/coscience-sidecar` 与 `apps/desktop/src-tauri/target/release/bundle/macos/CoScience.app` 已生成；`.app` 与嵌套 AI runtime 使用本地开发签名 `CoScience Local Development`，**未做 Apple Developer ID 签名与公证、未生成 DMG**，也未在干净机器上安装验证。
 8. **桌面设置 UI**：设置页与 Keychain 逻辑已实现并有 Rust/接口测试，但无 Tauri GUI 自动化，保存→重启的完整链路未自动验证。
 9. **复杂版式**：双栏正文已处理；三栏、跨栏表格/公式、竖排文本仍按文本块降级，未做结构还原。
 10. **桌面自动验收**：通过环境变量 `COSCIENCE_START_ROUTE` + `COSCIENCE_QA_PROBE` 在真实 `.app` 的 WKWebView 内读取 canvas/文本并自动点击解析按钮；这是桌面 PDF/刷新证据，不代表 GUI 全流程自动化。
