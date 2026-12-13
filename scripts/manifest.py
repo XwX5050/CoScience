@@ -8,8 +8,13 @@ import datetime as dt
 import hashlib
 import json
 import pathlib
+import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from security_canary import report_summary  # noqa: E402
+
 LOGS = ROOT / "artifacts" / "logs"
 
 MILESTONES = {
@@ -41,17 +46,34 @@ MILESTONES = {
 
 
 def security_canary_record() -> dict | None:
-    """The executed canary scope, never presented as the full §4.5 path."""
+    """The fail-closed canary view consumed by the manifest.
+
+    ``full_path_verified`` comes from the shared predicate, which only returns
+    true when every required leg executed cleanly and the report's own manifest
+    agrees. A missing/partial/failed report never becomes a permissive default.
+    """
     path = ROOT / "artifacts" / "security-canary.json"
     if not path.exists():
         return None
-    report = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        return {
+            "status": "invalid",
+            "scope": "partial",
+            "full_path_verified": False,
+            "required_legs": [],
+            "executed_legs": [],
+            "failed_legs": [],
+            "unverified_legs": [],
+            "checks": 0,
+            "problems": 1,
+            "error": str(error)[:200],
+            "source": "artifacts/security-canary.json",
+        }
+    summary = report_summary(report)
     return {
-        "status": report.get("status"),
-        "scope": report.get("scope", "partial"),
-        "full_path_verified": False,
-        "executed_legs": report.get("executed_legs", []),
-        "unverified_legs": report.get("unverified_legs", []),
+        **summary,
         "source": "artifacts/security-canary.json",
     }
 
@@ -116,6 +138,22 @@ def load_records() -> list[dict]:
     return records
 
 
+def manifest_status(
+    *,
+    missing: list[str],
+    failed: list[str],
+    runtime_verified: bool,
+    canary_full: bool,
+) -> str:
+    """Fail-closed top-level status: every milestone and the full canary.
+
+    ``summary.unverified`` (currently benchmark-mock) is a visibility caveat,
+    not a build failure: it stays listed and ``real_model_verified`` stays
+    false, but it must not make an otherwise complete build permanently fail.
+    """
+    return "passed" if not missing and not failed and runtime_verified and canary_full else "failed"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", default="artifacts/manifest.json")
@@ -166,8 +204,11 @@ def main() -> int:
     canary = security_canary_record()
     if canary and "security-canary" in latest:
         latest["security-canary"]["scope"] = canary["scope"]
-        latest["security-canary"]["full_path_verified"] = False
-        latest["security-canary"]["unverified_legs"] = [entry.get("leg") for entry in canary["unverified_legs"]]
+        latest["security-canary"]["full_path_verified"] = canary["full_path_verified"]
+        latest["security-canary"]["required_legs"] = canary["required_legs"]
+        latest["security-canary"]["executed_legs"] = canary["executed_legs"]
+        latest["security-canary"]["unverified_legs"] = canary["unverified_legs"]
+        latest["security-canary"]["failed_legs"] = canary["failed_legs"]
 
     if latest.get("benchmark-live-guard", {}).get("status") == "passed":
         # The earlier guard run (before --expect-exit existed) is superseded by
@@ -178,13 +219,30 @@ def main() -> int:
     missing = [key for key in MILESTONES if key not in latest]
     failed = [key for key, item in latest.items() if item["status"] != "passed" and not item.get("baseline_failure")]
     baseline = [key for key, item in latest.items() if item["status"] != "passed" and item.get("baseline_failure")]
+    if canary is not None:
+        # The canary report is the authoritative record for this milestone;
+        # it may be produced without run_logged.py. A partial/failed report is
+        # still a failure, never silently missing or passed.
+        missing = [key for key in missing if key != "security-canary"]
+        failed = [key for key in failed if key != "security-canary"]
+        if not canary["full_path_verified"]:
+            failed.append("security-canary")
     unverified = [key for key in ("benchmark-mock",) if latest.get(key, {}).get("status") == "passed"]
     runtime = ai_runtime_record()
+    runtime_verified = bool(runtime and (runtime.get("self_check") or {}).get("ok"))
+    canary_full = bool(canary and canary["full_path_verified"])
+    manifest_status_value = manifest_status(
+        missing=missing,
+        failed=failed,
+        runtime_verified=runtime_verified,
+        canary_full=canary_full,
+    )
 
     manifest = {
-        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),  # noqa: UP017
         "generator": "scripts/manifest.py",
         "source": "artifacts/logs/run-*.jsonl",
+        "status": manifest_status_value,
         "log_count": len(records),
         "items": items,
         "ai_runtime": runtime,
@@ -195,19 +253,36 @@ def main() -> int:
             "missing": missing,
             "failed": failed,
             "baseline_failures": baseline,
-            "ai_runtime_verified": bool(runtime and (runtime.get("self_check") or {}).get("ok")),
+            "unverified": unverified,
+            "ai_runtime_verified": runtime_verified,
+            "security_canary_status": (canary or {}).get("status", "missing"),
             "security_canary_scope": (canary or {}).get("scope", "unverified"),
-            "security_canary_full_path_verified": False,
-            "security_canary_unverified_legs": [entry.get("leg") for entry in (canary or {}).get("unverified_legs", [])],
+            "security_canary_full_path_verified": canary_full,
+            "security_canary_required_legs": (canary or {}).get("required_legs", []),
+            "security_canary_executed_legs": (canary or {}).get("executed_legs", []),
+            "security_canary_failed_legs": (canary or {}).get("failed_legs", []),
+            "security_canary_unverified_legs": (canary or {}).get("unverified_legs", []),
             "real_model_verified": False,
             "performance_acceptance": "unverified",
-            "note": "状态完全来自原始 JSONL 日志的 exit_code；未运行或失败的里程碑不会被写成通过。真实模型与真实论文现场验收仍为 unverified。",
+            "note": "状态完全来自原始 JSONL 日志的 exit_code 与 security-canary.json 的 fail-closed 全路径判定；未运行、失败或未证明全路径的项不会被写成通过。真实模型与真实论文现场验收仍为 unverified。",
         },
     }
     out = ROOT / args.out
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(json.dumps({"manifest": str(out.relative_to(ROOT)), "items": len(items), "missing": missing, "failed": failed}, ensure_ascii=False))
+    print(
+        json.dumps(
+            {
+                "manifest": str(out.relative_to(ROOT)),
+                "status": manifest_status_value,
+                "items": len(items),
+                "missing": missing,
+                "failed": failed,
+                "security_canary_full_path_verified": canary_full,
+            },
+            ensure_ascii=False,
+        )
+    )
     return 0
 
 

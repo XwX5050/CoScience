@@ -6,6 +6,9 @@ import hashlib
 import importlib.util
 import json
 import pathlib
+import sys
+
+import pytest
 
 
 def _module():
@@ -454,3 +457,248 @@ def test_onedir_sidecar_layout_is_consistent_across_build_bundle_and_verifier() 
     assert 'APP / "Contents/Resources/coscience-sidecar/coscience-sidecar"' in verifier
     assert 'dir.join("coscience-sidecar/coscience-sidecar")' in desktop
     assert config["bundle"]["resources"]["../../../dist-sidecar/coscience-sidecar"] == "coscience-sidecar"
+
+
+def _load_script(name: str):
+    scripts = pathlib.Path(__file__).resolve().parents[2] / "scripts"
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    spec = importlib.util.spec_from_file_location(name, scripts / f"{name}.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _canary_report(canary) -> dict:
+    run = canary.CanaryRun()
+    for key in canary.LEG_KEYS:
+        run.check(key, f"{key}_ok", True, "clean")
+    return run.build_report(
+        canary_key="sk-build-test-a",
+        header_value="header-build-test-a",
+        provider_b_key="sk-build-test-b",
+        provider_b_header="header-build-test-b",
+        runtime={"version": "0.2.0"},
+        tauri={"binary": "/tmp/coscience-desktop"},
+        python={"mode": "source-venv"},
+    )
+
+
+def test_manifest_consumes_the_fail_closed_canary_record(tmp_path: pathlib.Path, monkeypatch) -> None:
+    canary = _load_script("security_canary")
+    manifest = _load_script("manifest")
+    report = _canary_report(canary)
+    path = tmp_path / "artifacts" / "security-canary.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(report), encoding="utf-8")
+    monkeypatch.setattr(manifest, "ROOT", tmp_path)
+
+    record = manifest.security_canary_record()
+    assert record is not None
+    assert record["full_path_verified"] is True
+    assert set(record["required_legs"]) == set(canary.LEG_KEYS)
+    assert set(record["executed_legs"]) == set(canary.LEG_KEYS)
+    assert record["failed_legs"] == []
+    assert record["unverified_legs"] == []
+
+    partial = json.loads(json.dumps(report))
+    partial["status"] = "failed"
+    partial["scope"] = "partial"
+    partial["full_path_verified"] = False
+    partial["manifest"]["status"] = "failed"
+    partial["manifest"]["full_path_verified"] = False
+    path.write_text(json.dumps(partial), encoding="utf-8")
+    record = manifest.security_canary_record()
+    assert record is not None
+    assert record["full_path_verified"] is False
+
+    path.unlink()
+    assert manifest.security_canary_record() is None
+
+
+def test_manifest_status_is_fail_closed() -> None:
+    manifest = _load_script("manifest")
+    assert (
+        manifest.manifest_status(
+            missing=[],
+            failed=[],
+            runtime_verified=True,
+            canary_full=True,
+        )
+        == "passed"
+    )
+    for kwargs in (
+        {"missing": ["web-build"]},
+        {"failed": ["backend-tests"]},
+        {"runtime_verified": False},
+        {"canary_full": False},
+    ):
+        base = {
+            "missing": [],
+            "failed": [],
+            "runtime_verified": True,
+            "canary_full": True,
+            **kwargs,
+        }
+        assert manifest.manifest_status(**base) == "failed"
+
+
+def test_verify_logs_rejects_a_partial_canary() -> None:
+    canary = _load_script("security_canary")
+    verify_logs = _load_script("verify_logs")
+    report = _canary_report(canary)
+
+    summary, problems = verify_logs.security_canary_result(report)
+    assert summary["full_path_verified"] is True
+    assert problems == []
+
+    partial = json.loads(json.dumps(report))
+    partial["status"] = "failed"
+    partial["full_path_verified"] = False
+    partial["manifest"]["status"] = "failed"
+    partial["manifest"]["full_path_verified"] = False
+    summary, problems = verify_logs.security_canary_result(partial)
+    assert summary["full_path_verified"] is False
+    assert problems and "未证明全路径通过" in problems[0]
+
+    summary, problems = verify_logs.security_canary_result(None)
+    assert summary["full_path_verified"] is False
+    assert problems
+
+
+def test_verify_bundle_workflow_environment_has_both_ai_runtime_names(tmp_path: pathlib.Path) -> None:
+    verify_bundle = _load_script("verify_bundle")
+    env = verify_bundle.workflow_environment(
+        data_dir=tmp_path,
+        token="bundle-token",
+        ai_port=12345,
+        ai_token="bundle-ai-token",
+        revision="cfg_bundle",
+    )
+    assert env["COSCIENCE_AI_BASE_URL"] == env["COSCIENCE_AI_RUNTIME_BASE_URL"] == "http://127.0.0.1:12345"
+    assert env["COSCIENCE_AI_TOKEN"] == env["COSCIENCE_AI_RUNTIME_TOKEN"] == "bundle-ai-token"
+    assert env["COSCIENCE_AI_CONFIG_REVISION"] == env["COSCIENCE_AI_RUNTIME_CONFIG_REVISION"] == "cfg_bundle"
+    assert "COSCIENCE_LLM_API_KEY" not in env
+    assert "COSCIENCE_LLM_HEADERS" not in env
+    assert not any("sk-" in value for value in env.values())
+
+
+def test_verify_bundle_requires_a_real_workflow_execution() -> None:
+    verify_bundle = _load_script("verify_bundle")
+    complete = {key: True for key in verify_bundle.WORKFLOW_REQUIRED}
+    assert verify_bundle.workflow_passed(complete) is True
+
+    skipped = {key: True for key in verify_bundle.WORKFLOW_REQUIRED if key != "workflow_executed"}
+    assert verify_bundle.workflow_passed(skipped) is False
+
+    failed = {**complete, "task_ok": False}
+    assert verify_bundle.workflow_passed(failed) is False
+
+
+def test_manifest_invalid_canary_report_fails_closed(tmp_path: pathlib.Path, monkeypatch) -> None:
+    manifest = _load_script("manifest")
+    path = tmp_path / "artifacts" / "security-canary.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("{not-json", encoding="utf-8")
+    monkeypatch.setattr(manifest, "ROOT", tmp_path)
+
+    record = manifest.security_canary_record()
+    assert record is not None
+    assert record["status"] == "invalid"
+    assert record["full_path_verified"] is False
+    assert record["required_legs"] == []
+    assert record["problems"] == 1
+
+
+def test_manifest_does_not_keep_a_stale_passing_canary(tmp_path: pathlib.Path, monkeypatch) -> None:
+    canary = _load_script("security_canary")
+    manifest = _load_script("manifest")
+    report = _canary_report(canary)
+    path = tmp_path / "artifacts" / "security-canary.json"
+    path.parent.mkdir(parents=True)
+    monkeypatch.setattr(manifest, "ROOT", tmp_path)
+
+    path.write_text(json.dumps(report), encoding="utf-8")
+    record = manifest.security_canary_record()
+    assert record is not None and record["full_path_verified"] is True
+
+    contradictory = json.loads(json.dumps(report))
+    contradictory["checks"][0]["ok"] = False
+    path.write_text(json.dumps(contradictory), encoding="utf-8")
+    record = manifest.security_canary_record()
+    assert record is not None
+    assert record["status"] == "failed"
+    assert record["full_path_verified"] is False
+    assert record["claimed_status"] == "passed"
+
+    malformed = json.loads(json.dumps(report))
+    malformed["required_legs"] = 3
+    path.write_text(json.dumps(malformed), encoding="utf-8")
+    record = manifest.security_canary_record()
+    assert record is not None
+    assert record["status"] == "invalid"
+    assert record["full_path_verified"] is False
+    assert record["malformed"] is True
+
+
+def test_verify_logs_rejects_malformed_and_contradictory_canary() -> None:
+    canary = _load_script("security_canary")
+    verify_logs = _load_script("verify_logs")
+    report = _canary_report(canary)
+
+    malformed = json.loads(json.dumps(report))
+    malformed["problems"] = 5
+    summary, problems = verify_logs.security_canary_result(malformed)
+    assert summary["status"] == "invalid"
+    assert summary["full_path_verified"] is False
+    assert problems
+
+    contradictory = json.loads(json.dumps(report))
+    contradictory["problems"].append("contradiction")
+    summary, problems = verify_logs.security_canary_result(contradictory)
+    assert summary["status"] == "failed"
+    assert summary["full_path_verified"] is False
+    assert problems
+
+
+@pytest.mark.parametrize("provider", ["provider_a", "provider_b"])
+@pytest.mark.parametrize("field", ["key_sha256", "header_sha256"])
+@pytest.mark.parametrize("malformed", [[], {}])
+def test_nested_canary_hash_type_guards_fail_closed(
+    tmp_path: pathlib.Path,
+    monkeypatch,
+    provider: str,
+    field: str,
+    malformed,
+) -> None:
+    canary = _load_script("security_canary")
+    manifest = _load_script("manifest")
+    verify_logs = _load_script("verify_logs")
+    report = _canary_report(canary)
+    report["canaries"][provider][field] = malformed
+
+    assert canary.report_full_path_verified(report) is False
+    summary = canary.report_summary(report)
+    assert summary["status"] == "invalid"
+    assert summary["claimed_status"] == "invalid"
+    assert summary["malformed"] is True
+    assert summary["full_path_verified"] is False
+    assert summary["errors"]
+
+    path = tmp_path / "artifacts" / "security-canary.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report), encoding="utf-8")
+    monkeypatch.setattr(manifest, "ROOT", tmp_path)
+    record = manifest.security_canary_record()
+    assert record is not None
+    assert record["status"] == "invalid"
+    assert record["malformed"] is True
+    assert record["full_path_verified"] is False
+
+    log_summary, problems = verify_logs.security_canary_result(report)
+    assert log_summary["status"] == "invalid"
+    assert log_summary["malformed"] is True
+    assert log_summary["full_path_verified"] is False
+    assert problems

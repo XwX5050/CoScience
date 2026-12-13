@@ -541,11 +541,21 @@ fn select_ai_runtime(bundled: Option<PathBuf>, development: PathBuf) -> Option<P
         .or_else(|| development.is_file().then_some(development))
 }
 
+/// The acceptance canary runs against the source tree (venv + `dist-ai`) so it
+/// exercises the current branch, while the packaged app keeps preferring its
+/// bundled binaries.
+fn canary_source_binaries() -> bool {
+    std::env::var("COSCIENCE_CANARY_SOURCE_BINARIES").ok().as_deref() == Some("1")
+}
+
 fn resolve_ai_runtime(app: &AppHandle) -> Option<PathBuf> {
     let development = repo_root()
         .join("dist-ai")
         .join(AI_RUNTIME_DIR)
         .join(ai_runtime_executable_name());
+    if canary_source_binaries() {
+        return development.is_file().then_some(development);
+    }
     select_ai_runtime(bundled_ai_runtime(app), development)
 }
 
@@ -900,6 +910,8 @@ fn build_ai_config_body(
 }
 
 /// Non-secret provider metadata for Python (design §3.2 step 5/§11.3 step 4).
+/// The Python endpoint rejects `api_key`/`headers` keys outright, so the body
+/// carries only public metadata; the key stays in the runtime/keychain.
 fn python_provider_body(runtime: &RuntimeProviderConfig, revision: &str) -> serde_json::Value {
     serde_json::json!({
         "provider_id": runtime.provider_id,
@@ -909,8 +921,6 @@ fn python_provider_body(runtime: &RuntimeProviderConfig, revision: &str) -> serd
         "model": runtime.model,
         "reasoning_effort": runtime.reasoning_effort,
         "config_revision": revision,
-        "headers": {},
-        "api_key": "",
     })
 }
 
@@ -1075,9 +1085,24 @@ fn sidecar_environment(
             "COSCIENCE_AI_BASE_URL".to_string(),
             format!("http://127.0.0.1:{}", spawn.ai_port),
         ),
+        // The Python Settings fields are named ``ai_runtime_*``; pydantic
+        // resolves them from the ``COSCIENCE_AI_RUNTIME_*`` names. Keep the
+        // design-documented short names too so external verifiers keep working.
+        (
+            "COSCIENCE_AI_RUNTIME_BASE_URL".to_string(),
+            format!("http://127.0.0.1:{}", spawn.ai_port),
+        ),
         ("COSCIENCE_AI_TOKEN".to_string(), spawn.ai_token.clone()),
         (
+            "COSCIENCE_AI_RUNTIME_TOKEN".to_string(),
+            spawn.ai_token.clone(),
+        ),
+        (
             "COSCIENCE_AI_CONFIG_REVISION".to_string(),
+            spawn.revision.clone(),
+        ),
+        (
+            "COSCIENCE_AI_RUNTIME_CONFIG_REVISION".to_string(),
             spawn.revision.clone(),
         ),
         (
@@ -1126,7 +1151,7 @@ fn spawn_sidecar(
     let log_file_err = log_file.try_clone().map_err(|error| error.to_string())?;
 
     let root = repo_root();
-    let mut command = if let Some(binary) = bundled_sidecar(app) {
+    let mut command = if let Some(binary) = bundled_sidecar(app).filter(|_| !canary_source_binaries()) {
         Command::new(binary)
     } else {
         let python = root.join("server/.venv/bin/python");
@@ -1413,6 +1438,12 @@ fn launch_locked(app: &AppHandle, state: &AppState) -> Result<BootstrapConfig, S
             .revision
             .lock()
             .map_err(|_| "ai revision lock poisoned")? = Some(installed.revision.clone());
+        if let Ok(mut health) = state.ai.health.lock() {
+            if let Some(health) = health.as_mut() {
+                health.key_configured = installed.key_configured;
+                health.revision = Some(installed.revision.clone());
+            }
+        }
         if installed.key_configured {
             if let Ok(mut warning) = state.ai.warning.lock() {
                 *warning = None;
@@ -1426,6 +1457,12 @@ fn launch_locked(app: &AppHandle, state: &AppState) -> Result<BootstrapConfig, S
             revision: installed.revision,
         };
         let config = spawn_sidecar(app, &state.sidecar, &spawn, &runtime)?;
+        // A restarted Python process reloads the last non-secret provider
+        // metadata from SQLite, which can still hold the pre-restart revision.
+        // Push the revision this launch actually installed so the first model
+        // request after a crash is not rejected as stale.
+        apply_python_provider(spawn.port, &spawn.token, &runtime, &spawn.revision)
+            .map_err(ProviderApplyError::into_message)?;
         *state
             .sidecar
             .config
@@ -1816,6 +1853,16 @@ async fn save_model_provider(
     app: AppHandle,
     payload: SaveProviderPayload,
 ) -> Result<SidecarStatus, String> {
+    save_model_provider_impl(app, payload).await
+}
+
+/// The real settings/keychain/hot-switch path behind the `save_model_provider`
+/// command. The security canary drives this exact function so the acceptance
+/// exercises the shipped code instead of a parallel test-only copy.
+async fn save_model_provider_impl(
+    app: AppHandle,
+    payload: SaveProviderPayload,
+) -> Result<SidecarStatus, String> {
     let provider_id = payload.provider.id.clone();
     let mut stored = read_settings_file(&settings_path(&app)?);
     let previous = stored.clone();
@@ -2042,6 +2089,502 @@ fn store_api_key(key: String) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+// ---------------------------------------------------------------------------
+// SECURITY28 full-workflow canary harness
+// ---------------------------------------------------------------------------
+//
+// `scripts/security_canary.py` starts the real desktop binary with
+// `COSCIENCE_SECURITY_CANARY=<config.json>`. The harness below drives the same
+// implementations the settings page uses: keychain write/read, settings
+// persistence, runtime config hot apply and Python provider metadata. It then
+// keeps both sidecars alive for the Python business workloads and answers
+// restart/shutdown requests from the canary control directory. Only booleans,
+// revisions and PIDs are written back; key/header canaries stay in memory.
+
+#[derive(Clone, Deserialize)]
+struct CanaryProviderConfig {
+    id: String,
+    name: String,
+    base_url: String,
+    model: String,
+}
+
+#[derive(Clone, Deserialize)]
+struct CanaryConfig {
+    control_dir: PathBuf,
+    provider_a: CanaryProviderConfig,
+    provider_b: CanaryProviderConfig,
+    header_name: String,
+    key_env_a: String,
+    key_env_b: String,
+    header_env_a: String,
+    header_env_b: String,
+}
+
+fn canary_config_path() -> Option<PathBuf> {
+    std::env::var_os("COSCIENCE_SECURITY_CANARY")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn canary_env(name: &str) -> Result<String, String> {
+    std::env::var(name).map_err(|_| format!("canary 环境变量缺失: {name}"))
+}
+
+fn canary_write_json(path: &Path, value: &serde_json::Value) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("canary");
+    let temporary = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
+    std::fs::write(&temporary, text).map_err(|error| error.to_string())?;
+    std::fs::rename(&temporary, path).map_err(|error| error.to_string())
+}
+
+fn canary_profile(
+    config: &CanaryConfig,
+    provider: &CanaryProviderConfig,
+    header_env: &str,
+) -> ProviderProfile {
+    let mut headers = serde_json::Map::new();
+    headers.insert(
+        config.header_name.clone(),
+        serde_json::Value::String(format!("{{env:{header_env}}}")),
+    );
+    ProviderProfile {
+        id: provider.id.clone(),
+        name: provider.name.clone(),
+        protocol: "openai-chat".into(),
+        base_url: provider.base_url.clone(),
+        headers: serde_json::Value::Object(headers).to_string(),
+        reasoning_effort: String::new(),
+        models: vec![ProviderModel {
+            id: provider.model.clone(),
+            context: 200_000,
+            display_name: provider.model.clone(),
+        }],
+    }
+}
+
+fn canary_payload(
+    config: &CanaryConfig,
+    provider: &CanaryProviderConfig,
+    key_env: &str,
+    header_env: &str,
+) -> Result<SaveProviderPayload, String> {
+    Ok(SaveProviderPayload {
+        provider: canary_profile(config, provider, header_env),
+        active_model_id: provider.model.clone(),
+        api_key: Some(canary_env(key_env)?),
+    })
+}
+
+fn canary_child_pid(slot: &Mutex<Option<ManagedChild>>) -> Option<u32> {
+    slot.lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|child| child.child.id()))
+}
+
+fn canary_pids(state: &AppState) -> serde_json::Value {
+    serde_json::json!({
+        "python": canary_child_pid(&state.sidecar.child),
+        "runtime": canary_child_pid(&state.ai.child),
+    })
+}
+
+fn canary_settings_text(app: &AppHandle) -> Result<String, String> {
+    std::fs::read_to_string(settings_path(app)?).map_err(|error| error.to_string())
+}
+
+/// Reads the runtime's public config with the admin token and proves the key
+/// and header values are neither echoed nor left unredacted.
+fn canary_public_config(app: &AppHandle, key: &str, header: &str) -> (bool, bool) {
+    let state = app.state::<AppState>();
+    let port = state.ai.port.lock().ok().and_then(|guard| *guard);
+    let admin = state
+        .ai
+        .admin_token
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let Some((port, admin)) = port.zip(admin) else {
+        return (false, false);
+    };
+    let Ok(response) = http_json_request(
+        port,
+        "GET",
+        "/v1/config",
+        &[("X-CoScience-AI-Admin-Token", admin.as_str())],
+        None,
+        Duration::from_secs(3),
+    ) else {
+        return (false, false);
+    };
+    let hidden = response.status == 200 && !response.body.contains(key) && !response.body.contains(header);
+    let redacted = serde_json::from_str::<serde_json::Value>(&response.body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("headers")
+                .and_then(|headers| headers.as_object())
+                .map(|headers| {
+                    !headers.is_empty()
+                        && headers
+                            .values()
+                            .all(|value| value.as_str() == Some("[redacted]"))
+                })
+        })
+        .unwrap_or(false);
+    (hidden, redacted)
+}
+
+fn canary_delete_key(provider_id: &str) -> bool {
+    let Ok(entry) = keyring::Entry::new("com.coscience.local", &keychain_account(provider_id))
+    else {
+        return false;
+    };
+    let _ = entry.delete_credential();
+    provider_keychain_key_with_timeout(provider_id).key.is_none()
+}
+
+fn canary_timestamp() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn run_security_canary_blocking(app: AppHandle, config_path: PathBuf) -> Result<(), String> {
+    let fallback_dir = config_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let result = (|| -> Result<(), String> {
+        let text = std::fs::read_to_string(&config_path).map_err(|error| {
+            format!("无法读取 canary 配置 {}: {error}", config_path.display())
+        })?;
+        let config: CanaryConfig =
+            serde_json::from_str(&text).map_err(|error| format!("canary 配置无法解析: {error}"))?;
+        let status_path = config.control_dir.join("status.json");
+        let write = |phase: &str, extra: serde_json::Value| -> Result<(), String> {
+            let mut payload = serde_json::json!({
+                "phase": phase,
+                "updated_at": canary_timestamp(),
+            });
+            if let (Some(target), Some(extra)) = (payload.as_object_mut(), extra.as_object()) {
+                for (key, value) in extra {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+            canary_write_json(&status_path, &payload)
+        };
+        let mut checks: Vec<serde_json::Value> = Vec::new();
+        macro_rules! check {
+            ($name:expr, $ok:expr, $detail:expr) => {
+                checks.push(serde_json::json!({
+                    "check": $name,
+                    "ok": $ok,
+                    "detail": $detail,
+                }));
+            };
+        }
+
+        write("starting", serde_json::json!({}))?;
+        let key_a = canary_env(&config.key_env_a)?;
+        let key_b = canary_env(&config.key_env_b)?;
+        let header_a = canary_env(&config.header_env_a)?;
+        let header_b = canary_env(&config.header_env_b)?;
+
+        // 1. First save: the runtime is not running, so this persists the key
+        //    to the OS keychain, writes settings and starts both sidecars.
+        let status_a = tauri::async_runtime::block_on(save_model_provider_impl(
+            app.clone(),
+            canary_payload(
+                &config,
+                &config.provider_a,
+                &config.key_env_a,
+                &config.header_env_a,
+            )?,
+        ))?;
+        check!(
+            "tauri_startup_ready",
+            status_a.ready && status_a.ai_runtime.ready,
+            serde_json::to_string(&status_a).unwrap_or_default()
+        );
+        check!(
+            "tauri_startup_protocol",
+            status_a.ai_runtime.protocol_version == Some(AI_PROTOCOL_VERSION),
+            format!(
+                "protocol={:?} revision={:?}",
+                status_a.ai_runtime.protocol_version, status_a.ai_runtime.revision
+            )
+        );
+        check!(
+            "keychain_a_matches",
+            provider_keychain_key_with_timeout(&config.provider_a.id)
+                .key
+                .as_deref()
+                == Some(key_a.as_str()),
+            "系统钥匙串中的 A 密钥与注入值一致"
+        );
+        let settings_a = canary_settings_text(&app)?;
+        check!(
+            "settings_a_hides_key",
+            !settings_a.contains(&key_a),
+            "settings.json 不含 A 密钥明文"
+        );
+        check!(
+            "settings_a_uses_header_env_reference",
+            settings_a.contains(&format!("{{env:{}}}", config.header_env_a)),
+            "settings.json 只保存 header 的环境变量引用"
+        );
+        let (hidden_a, redacted_a) = canary_public_config(&app, &key_a, &header_a);
+        check!(
+            "runtime_public_config_hides_a",
+            hidden_a,
+            "runtime /v1/config 不返回 A 密钥或 header 值"
+        );
+        check!(
+            "runtime_public_config_redacts_a",
+            redacted_a,
+            "runtime /v1/config 将 header 值标为 [redacted]"
+        );
+        if !(status_a.ready && status_a.ai_runtime.ready) {
+            return Err(format!(
+                "Tauri startup not ready: {}",
+                serde_json::to_string(&status_a).unwrap_or_default()
+            ));
+        }
+        let revision_a = status_a.ai_runtime.revision.clone().unwrap_or_default();
+        write(
+            "started",
+            serde_json::json!({
+                "status": status_a,
+                "checks": checks.clone(),
+                "pids": canary_pids(&app.state::<AppState>()),
+                "revision": revision_a,
+            }),
+        )?;
+
+        // 2. Hot switch A -> B through the shipped settings command path.
+        let status_b = tauri::async_runtime::block_on(save_model_provider_impl(
+            app.clone(),
+            canary_payload(
+                &config,
+                &config.provider_b,
+                &config.key_env_b,
+                &config.header_env_b,
+            )?,
+        ))?;
+        let revision_b = status_b.ai_runtime.revision.clone().unwrap_or_default();
+        check!(
+            "hot_switch_b_applied",
+            status_b.hot_applied && status_b.ready && status_b.ai_runtime.ready,
+            serde_json::to_string(&status_b).unwrap_or_default()
+        );
+        check!(
+            "hot_switch_b_revision_changed",
+            !revision_b.is_empty() && revision_b != revision_a,
+            format!("{revision_a} -> {revision_b}")
+        );
+        check!(
+            "keychain_b_matches",
+            provider_keychain_key_with_timeout(&config.provider_b.id)
+                .key
+                .as_deref()
+                == Some(key_b.as_str()),
+            "系统钥匙串中的 B 密钥与注入值一致"
+        );
+        let settings_b = canary_settings_text(&app)?;
+        check!(
+            "settings_b_hides_keys",
+            !settings_b.contains(&key_a) && !settings_b.contains(&key_b),
+            "settings.json 不含 A/B 密钥明文"
+        );
+        check!(
+            "settings_b_hides_header_values",
+            !settings_b.contains(&header_a) && !settings_b.contains(&header_b),
+            "settings.json 不含 A/B header 值"
+        );
+        let (hidden_b, redacted_b) = canary_public_config(&app, &key_b, &header_b);
+        check!(
+            "runtime_public_config_hides_b",
+            hidden_b && redacted_b,
+            "runtime /v1/config 不返回 B 密钥或 header 值"
+        );
+        if !(status_b.hot_applied && status_b.ready && status_b.ai_runtime.ready) {
+            return Err(format!(
+                "provider hot switch A->B not ready: {}",
+                serde_json::to_string(&status_b).unwrap_or_default()
+            ));
+        }
+        write(
+            "switched_b",
+            serde_json::json!({
+                "status": status_b,
+                "checks": checks.clone(),
+                "pids": canary_pids(&app.state::<AppState>()),
+                "revision": revision_b,
+            }),
+        )?;
+
+        // Give the Python canary a real workload window while B is active
+        // before switching back. A shutdown request during the pause wins.
+        loop {
+            if config.control_dir.join("shutdown.json").exists() {
+                let _ = std::fs::remove_file(config.control_dir.join("shutdown.json"));
+                let pids = canary_pids(&app.state::<AppState>());
+                stop_children(&app.state::<AppState>());
+                let cleaned_a = canary_delete_key(&config.provider_a.id);
+                let cleaned_b = canary_delete_key(&config.provider_b.id);
+                check!(
+                    "keychain_cleanup",
+                    cleaned_a && cleaned_b,
+                    "canary 钥匙串条目已删除"
+                );
+                write(
+                    "stopped",
+                    serde_json::json!({"checks": checks.clone(), "pids": pids}),
+                )?;
+                return Ok(());
+            }
+            if config.control_dir.join("continue.json").exists() {
+                let _ = std::fs::remove_file(config.control_dir.join("continue.json"));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // 3. Hot switch B -> A: both directions must be real hot applies.
+        let status_a2 = tauri::async_runtime::block_on(save_model_provider_impl(
+            app.clone(),
+            canary_payload(
+                &config,
+                &config.provider_a,
+                &config.key_env_a,
+                &config.header_env_a,
+            )?,
+        ))?;
+        let revision_a2 = status_a2.ai_runtime.revision.clone().unwrap_or_default();
+        check!(
+            "hot_switch_a_applied",
+            status_a2.hot_applied && status_a2.ready && status_a2.ai_runtime.ready,
+            serde_json::to_string(&status_a2).unwrap_or_default()
+        );
+        check!(
+            "hot_switch_a_revision_changed",
+            !revision_a2.is_empty() && revision_a2 != revision_b,
+            format!("{revision_b} -> {revision_a2}")
+        );
+        let settings_a2 = canary_settings_text(&app)?;
+        check!(
+            "settings_a2_hides_keys",
+            !settings_a2.contains(&key_a) && !settings_a2.contains(&key_b),
+            "settings.json 不含 A/B 密钥明文"
+        );
+        let (hidden_a2, redacted_a2) = canary_public_config(&app, &key_a, &header_a);
+        check!(
+            "runtime_public_config_hides_a2",
+            hidden_a2 && redacted_a2,
+            "runtime /v1/config 不返回 A 密钥或 header 值"
+        );
+        if !(status_a2.hot_applied && status_a2.ready && status_a2.ai_runtime.ready) {
+            return Err(format!(
+                "provider hot switch B->A not ready: {}",
+                serde_json::to_string(&status_a2).unwrap_or_default()
+            ));
+        }
+        write(
+            "ready",
+            serde_json::json!({
+                "status": status_a2,
+                "checks": checks.clone(),
+                "pids": canary_pids(&app.state::<AppState>()),
+                "revision": revision_a2,
+            }),
+        )?;
+
+        // 4. Serve the Python business workload and restart/shutdown requests.
+        let state = app.state::<AppState>();
+        let mut last_live = Instant::now() - Duration::from_secs(10);
+        loop {
+            let shutdown = config.control_dir.join("shutdown.json");
+            if shutdown.exists() {
+                let _ = std::fs::remove_file(&shutdown);
+                let pids = canary_pids(&state);
+                stop_children(&state);
+                let cleaned_a = canary_delete_key(&config.provider_a.id);
+                let cleaned_b = canary_delete_key(&config.provider_b.id);
+                check!(
+                    "keychain_cleanup",
+                    cleaned_a && cleaned_b,
+                    "canary 钥匙串条目已删除"
+                );
+                write(
+                    "stopped",
+                    serde_json::json!({"checks": checks.clone(), "pids": pids}),
+                )?;
+                return Ok(());
+            }
+            let restart = config.control_dir.join("restart.json");
+            if restart.exists() {
+                let request = std::fs::read_to_string(&restart)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let _ = std::fs::remove_file(&restart);
+                write(
+                    "restarting",
+                    serde_json::json!({"request": request, "checks": checks.clone()}),
+                )?;
+                let status = tauri::async_runtime::block_on(restart_sidecar(app.clone()));
+                let pids = canary_pids(&state);
+                check!(
+                    "sidecar_restart_ready",
+                    status.ready && status.ai_runtime.ready,
+                    serde_json::to_string(&status).unwrap_or_default()
+                );
+                canary_write_json(
+                    &config.control_dir.join("restart-result.json"),
+                    &serde_json::json!({
+                        "ok": status.ready && status.ai_runtime.ready,
+                        "status": status,
+                        "pids": pids,
+                        "checks": checks.clone(),
+                    }),
+                )?;
+                write(
+                    "ready",
+                    serde_json::json!({"status": status, "pids": pids, "checks": checks.clone()}),
+                )?;
+            }
+            if last_live.elapsed() >= Duration::from_secs(1) {
+                let _ = canary_write_json(
+                    &config.control_dir.join("live.json"),
+                    &serde_json::json!({
+                        "sidecar": sidecar_status(&state),
+                        "pids": canary_pids(&state),
+                        "updated_at": canary_timestamp(),
+                    }),
+                );
+                last_live = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    })();
+    if let Err(error) = &result {
+        let _ = canary_write_json(
+            &fallback_dir.join("status.json"),
+            &serde_json::json!({"phase": "failed", "error": error, "updated_at": canary_timestamp()}),
+        );
+    }
+    result
+}
+
 pub fn run() {
     let state = AppState::default();
 
@@ -2107,6 +2650,22 @@ pub fn run() {
         }))
         .manage(state)
         .setup(|app| {
+            if let Some(config_path) = canary_config_path() {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    match run_security_canary_blocking(handle.clone(), config_path) {
+                        Ok(()) => handle.exit(0),
+                        Err(error) => {
+                            eprintln!("security canary failed: {error}");
+                            handle.exit(1);
+                        }
+                    }
+                });
+                return Ok(());
+            }
             let handle = app.handle().clone();
             spawn_background_task(move || {
                 let state = handle.state::<AppState>();
@@ -2718,19 +3277,17 @@ mod tests {
     #[test]
     fn python_provider_body_contains_no_secrets() {
         let body = python_provider_body(&runtime_config_for_test(), "cfg_7_zzzz");
-        assert_eq!(
-            body.get("api_key").and_then(|value| value.as_str()),
-            Some("")
+        assert!(
+            body.get("api_key").is_none(),
+            "Python provider payload must not carry an api_key field"
+        );
+        assert!(
+            body.get("headers").is_none(),
+            "Python provider payload must not carry a headers field"
         );
         assert_eq!(
             body.get("config_revision").and_then(|value| value.as_str()),
             Some("cfg_7_zzzz")
-        );
-        assert_eq!(
-            body.get("headers")
-                .and_then(|value| value.as_object())
-                .map(|map| map.len()),
-            Some(0)
         );
         let text = body.to_string();
         assert!(!text.contains("sk-"));
@@ -2826,11 +3383,23 @@ mod tests {
             Some("http://127.0.0.1:8876")
         );
         assert_eq!(
+            map.get("COSCIENCE_AI_RUNTIME_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:8876")
+        );
+        assert_eq!(
             map.get("COSCIENCE_AI_TOKEN").map(String::as_str),
             Some("ai-request-token")
         );
         assert_eq!(
+            map.get("COSCIENCE_AI_RUNTIME_TOKEN").map(String::as_str),
+            Some("ai-request-token")
+        );
+        assert_eq!(
             map.get("COSCIENCE_AI_CONFIG_REVISION").map(String::as_str),
+            Some("cfg_3_abcd")
+        );
+        assert_eq!(
+            map.get("COSCIENCE_AI_RUNTIME_CONFIG_REVISION").map(String::as_str),
             Some("cfg_3_abcd")
         );
         assert_eq!(

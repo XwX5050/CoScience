@@ -1,0 +1,549 @@
+"""SECURITY28 canary unit tests: fail-closed reporting, scans and tool payloads.
+
+These tests do not start the desktop app; the end-to-end acceptance is
+``python3 scripts/security_canary.py``. They pin the pieces that must never
+silently degrade: a missing required leg, a failed check, a leaked canary in
+the report, SQLite/file scans, and the schema-driven faux-provider payloads
+used by the real chat/card/matrix/materials/report workloads.
+"""
+
+from __future__ import annotations
+
+import http.client
+import importlib.util
+import json
+import pathlib
+import sqlite3
+import sys
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts" / "security_canary.py"
+
+
+def _load_canary():
+    spec = importlib.util.spec_from_file_location("security_canary_under_test", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+canary = _load_canary()
+
+
+def _runtime_stub() -> dict:
+    return {"version": "0.2.0", "protocol_version": 1, "sha256": "0" * 64}
+
+
+def _tauri_stub() -> dict:
+    return {"binary": "/tmp/coscience-desktop", "sha256": "0" * 64}
+
+
+def _python_stub() -> dict:
+    return {"interpreter": "/tmp/python", "entry": "/tmp/serve.py", "mode": "source-venv"}
+
+
+A_KEY = "sk-coscience-canary-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+B_KEY = "sk-coscience-canary-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+A_HEADER = "hdr-coscience-canary-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+B_HEADER = "hdr-coscience-canary-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+
+def _mark_all_clean(run) -> None:
+    for key in canary.LEG_KEYS:
+        run.check(key, f"{key}_ok", True, "clean")
+
+
+def _build_report(run, extra: dict | None = None) -> dict:
+    return run.build_report(
+        canary_key=A_KEY,
+        header_value=A_HEADER,
+        provider_b_key=B_KEY,
+        provider_b_header=B_HEADER,
+        runtime=_runtime_stub(),
+        tauri=_tauri_stub(),
+        python=_python_stub(),
+        extra=extra,
+    )
+
+
+def test_report_fails_closed_when_a_required_leg_is_missing() -> None:
+    run = canary.CanaryRun()
+    for key in canary.LEG_KEYS:
+        if key != "python-report":
+            run.check(key, f"{key}_ok", True, "clean")
+
+    report = _build_report(run)
+
+    assert report["status"] == "failed"
+    assert report["scope"] == "partial"
+    assert report["full_path_verified"] is False
+    assert report["manifest"]["status"] == "failed"
+    assert report["manifest"]["full_path_verified"] is False
+    assert [entry["leg"] for entry in report["unverified_legs"]] == ["python-report"]
+    assert "python-report" not in report["executed_legs"]
+
+
+def test_report_passes_only_when_every_required_leg_is_clean() -> None:
+    run = canary.CanaryRun()
+    _mark_all_clean(run)
+
+    report = _build_report(run)
+
+    assert report["status"] == "passed"
+    assert report["scope"] == "full"
+    assert report["full_path_verified"] is True
+    assert report["manifest"]["status"] == "passed"
+    assert report["unverified_legs"] == []
+    assert report["failed_legs"] == []
+    assert sorted(report["executed_legs"]) == sorted(canary.LEG_KEYS)
+    assert set(report["canaries"]) == {"provider_a", "provider_b"}
+
+
+def test_report_fails_when_a_required_check_fails() -> None:
+    run = canary.CanaryRun()
+    _mark_all_clean(run)
+    run.check("durable-scan", "sqlite_wal_clean", False, "canary found in WAL")
+
+    report = _build_report(run)
+
+    assert report["status"] == "failed"
+    assert report["full_path_verified"] is False
+    assert report["failed_legs"] == ["durable-scan"]
+    assert report["unverified_legs"] == []
+    assert any("sqlite_wal_clean" in problem for problem in report["problems"])
+
+
+def test_report_never_contains_a_raw_canary() -> None:
+    run = canary.CanaryRun()
+    _mark_all_clean(run)
+    run.problem(f"leak {A_KEY} {B_KEY} {A_HEADER} {B_HEADER}")
+
+    report = _build_report(
+        run,
+        extra={
+            "child_environments": {
+                "python": {"canary_hits": [A_KEY, B_KEY, A_HEADER, B_HEADER]},
+                "runtime": {"canary_hit_sha256": [A_KEY]},
+            },
+            "other": {"leak": B_KEY, B_HEADER: A_KEY},
+        },
+    )
+
+    text = json.dumps(report, ensure_ascii=False)
+    for value in (A_KEY, B_KEY, A_HEADER, B_HEADER):
+        assert value not in text
+        if len(value) > 16:
+            assert value[:16] not in text
+    assert "[redacted-canary]" in text
+    assert report["status"] == "failed"
+    assert report["full_path_verified"] is False
+    assert "[redacted-canary]" in json.dumps(report["child_environments"], ensure_ascii=False)
+
+
+def test_final_report_validation_rejects_and_minimizes_raw_values() -> None:
+    report = _passing_report()
+    values = [A_KEY, B_KEY, A_HEADER, B_HEADER]
+    assert canary.report_contains_canaries(report, values) is False
+    assert canary.report_contains_canaries({"leak": B_KEY}, values) is True
+    minimal = canary.minimal_canary_report(report["canaries"])
+    assert minimal["status"] == "failed"
+    assert minimal["full_path_verified"] is False
+    assert canary.report_contains_canaries(minimal, values) is False
+
+
+def _passing_report() -> dict:
+    run = canary.CanaryRun()
+    _mark_all_clean(run)
+    return _build_report(run)
+
+
+def test_report_contains_all_four_canary_hashes() -> None:
+    report = _passing_report()
+    canaries = report["canaries"]
+    hashes = [
+        canaries[provider][field]
+        for provider in ("provider_a", "provider_b")
+        for field in ("key_sha256", "header_sha256")
+    ]
+    assert len(hashes) == 4
+    assert len(set(hashes)) == 4
+    assert all(len(value) == 12 and all(character in "0123456789abcdef" for character in value) for value in hashes)
+    assert report["canary"] == canaries["provider_a"]
+    assert report["provider_b_key_sha256"] == canaries["provider_b"]["key_sha256"]
+    assert report["provider_b_header_sha256"] == canaries["provider_b"]["header_sha256"]
+    assert canary.report_full_path_verified(report) is True
+
+
+def test_report_full_path_verified_accepts_a_clean_full_report() -> None:
+    report = _passing_report()
+    assert canary.report_full_path_verified(report) is True
+    summary = canary.report_summary(report)
+    assert summary["full_path_verified"] is True
+    assert summary["status"] == "passed"
+    assert summary["scope"] == "full"
+    assert summary["claimed_status"] == "passed"
+    assert summary["malformed"] is False
+    assert set(summary["required_legs"]) == set(canary.LEG_KEYS)
+    assert set(summary["executed_legs"]) == set(canary.LEG_KEYS)
+    assert summary["failed_legs"] == []
+    assert summary["unverified_legs"] == []
+
+
+def test_report_full_path_verified_rejects_missing_legs_and_inconsistent_manifests() -> None:
+    report = _passing_report()
+
+    missing = json.loads(json.dumps(report))
+    missing["required_legs"] = missing["required_legs"][:-1]
+    missing["manifest"]["required_legs"] = missing["manifest"]["required_legs"][:-1]
+    assert canary.report_full_path_verified(missing) is False
+
+    partial = json.loads(json.dumps(report))
+    partial["scope"] = "partial"
+    partial["manifest"]["scope"] = "partial"
+    assert canary.report_full_path_verified(partial) is False
+
+    failed = json.loads(json.dumps(report))
+    failed["legs"][0]["checks"][0]["ok"] = False
+    failed["legs"][0]["ok"] = False
+    assert canary.report_full_path_verified(failed) is False
+
+    unverified = json.loads(json.dumps(report))
+    unverified["unverified_legs"] = [{"leg": "python-chat", "reason": "not executed"}]
+    assert canary.report_full_path_verified(unverified) is False
+
+    problem = json.loads(json.dumps(report))
+    problem["problems"].append("contradiction")
+    assert canary.report_full_path_verified(problem) is False
+
+    flattened = json.loads(json.dumps(report))
+    flattened["checks"][0]["ok"] = False
+    assert canary.report_full_path_verified(flattened) is False
+
+    manifest_scope = json.loads(json.dumps(report))
+    manifest_scope["manifest"]["scope"] = "partial"
+    assert canary.report_full_path_verified(manifest_scope) is False
+
+    manifest_executed = json.loads(json.dumps(report))
+    manifest_executed["manifest"]["executed_legs"] = []
+    assert canary.report_full_path_verified(manifest_executed) is False
+
+    extra_executed = json.loads(json.dumps(report))
+    extra_executed["executed_legs"].append("extra-leg")
+    assert canary.report_full_path_verified(extra_executed) is False
+
+    manifest_mismatch = json.loads(json.dumps(report))
+    manifest_mismatch["manifest"]["full_path_verified"] = False
+    assert canary.report_full_path_verified(manifest_mismatch) is False
+
+    assert canary.report_full_path_verified(None) is False
+    missing_summary = canary.report_summary(None)
+    assert missing_summary["status"] == "missing"
+    assert missing_summary["full_path_verified"] is False
+    assert missing_summary["required_legs"] == []
+
+
+def test_report_predicate_rejects_missing_or_duplicate_canary_fields() -> None:
+    report = _passing_report()
+
+    no_canaries = json.loads(json.dumps(report))
+    del no_canaries["canaries"]
+    assert canary.report_full_path_verified(no_canaries) is False
+
+    duplicate = json.loads(json.dumps(report))
+    duplicate["canaries"]["provider_b"]["key_sha256"] = duplicate["canaries"]["provider_a"]["key_sha256"]
+    assert canary.report_full_path_verified(duplicate) is False
+
+    legacy_mismatch = json.loads(json.dumps(report))
+    legacy_mismatch["canary"]["key_sha256"] = "000000000000"
+    assert canary.report_full_path_verified(legacy_mismatch) is False
+
+    b_mismatch = json.loads(json.dumps(report))
+    b_mismatch["provider_b_header_sha256"] = "000000000000"
+    assert canary.report_full_path_verified(b_mismatch) is False
+
+    bad_hash = json.loads(json.dumps(report))
+    bad_hash["canaries"]["provider_a"]["header_sha256"] = "not-a-sha"
+    assert canary.report_full_path_verified(bad_hash) is False
+
+
+def test_report_summary_handles_malformed_types_without_raising() -> None:
+    report = _passing_report()
+    cases = (
+        ("required_legs", 3),
+        ("executed_legs", "not-a-list"),
+        ("failed_legs", 1),
+        ("unverified_legs", "not-a-list"),
+        ("checks", 7),
+        ("problems", 5),
+        ("legs", 1),
+        ("manifest", []),
+        ("canaries", []),
+    )
+    for field, value in cases:
+        malformed = json.loads(json.dumps(report))
+        malformed[field] = value
+        assert canary.report_full_path_verified(malformed) is False
+        summary = canary.report_summary(malformed)
+        assert summary["status"] == "invalid"
+        assert summary["claimed_status"] == "invalid"
+        assert summary["full_path_verified"] is False
+        assert summary["malformed"] is True
+        assert summary["checks"] == 0
+        assert summary["problems"] == 0
+        assert summary["required_legs"] == []
+        assert summary["errors"]
+
+
+def test_report_summary_fails_closed_for_contradictory_passed_reports() -> None:
+    report = _passing_report()
+    report["problems"].append("contradiction")
+    summary = canary.report_summary(report)
+    assert summary["status"] == "failed"
+    assert summary["claimed_status"] == "passed"
+    assert summary["full_path_verified"] is False
+    assert summary["malformed"] is False
+    assert summary["problems"] == 1
+
+    flattened = json.loads(json.dumps(_passing_report()))
+    flattened["checks"][0]["ok"] = False
+    summary = canary.report_summary(flattened)
+    assert summary["status"] == "failed"
+    assert summary["claimed_status"] == "passed"
+    assert summary["full_path_verified"] is False
+
+    manifest = json.loads(json.dumps(_passing_report()))
+    manifest["manifest"]["scope"] = "partial"
+    summary = canary.report_summary(manifest)
+    assert summary["status"] == "failed"
+    assert summary["full_path_verified"] is False
+
+
+def test_scan_file_and_tree_detect_the_canary(tmp_path: pathlib.Path) -> None:
+    needle = b"sk-unique-canary-value"
+    leaked = tmp_path / "nested" / "events.jsonl"
+    leaked.parent.mkdir(parents=True)
+    leaked.write_bytes(b'{"event":"ok"}\n' + needle + b"\n")
+    clean = tmp_path / "clean.log"
+    clean.write_text("nothing here\n", encoding="utf-8")
+
+    hits = canary.scan_file(leaked, [needle])
+    assert hits and hits[0]["path"].endswith("events.jsonl")
+    assert canary.scan_file(clean, [needle]) == []
+    tree_hits = canary.scan_tree(tmp_path, [needle])
+    assert len(tree_hits) == 1
+
+
+def test_scan_sqlite_detects_a_canary_in_a_column(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "coscience.sqlite3"
+    connection = sqlite3.connect(path)
+    connection.execute("create table settings (id text, value_json text)")
+    connection.execute("insert into settings values (?, ?)", ("one", '{"api_key":"sk-unique-canary-value"}'))
+    connection.commit()
+    connection.close()
+
+    hits = canary.scan_sqlite(path, [b"sk-unique-canary-value"])
+    assert hits and hits[0]["table"] == "settings" and hits[0]["column"] == "value_json"
+    assert canary.scan_sqlite(path, [b"not-present"]) == []
+
+
+def test_scan_environment_never_serializes_raw_canary(monkeypatch) -> None:
+    values = [A_KEY, B_KEY, A_HEADER, B_HEADER]
+    monkeypatch.setattr(canary, "process_environment", lambda pid: "\n".join(values))
+
+    result = canary.scan_environment(
+        1234,
+        [value.encode() for value in values],
+        ["COSCIENCE_LLM_API_KEY"],
+    )
+
+    text = json.dumps(result, ensure_ascii=False)
+    for value in values:
+        assert value not in text
+        if len(value) > 16:
+            assert value[:16] not in text
+    assert result["canary_hits"] == 4
+    assert len(result["canary_hit_sha256"]) == 4
+
+
+def _assert_schema(schema: dict, value: object, path: str = "$") -> None:
+    if not isinstance(schema, dict):
+        return
+    if "enum" in schema:
+        assert value in schema["enum"], f"{path}: {value!r} not in {schema['enum']}"
+        return
+    kind = schema.get("type")
+    if kind == "object" or "properties" in schema:
+        assert isinstance(value, dict), f"{path}: object expected"
+        properties = schema.get("properties") or {}
+        for required in schema.get("required") or []:
+            assert required in value, f"{path}: missing {required}"
+        if schema.get("additionalProperties") is False:
+            assert set(value) <= set(properties), f"{path}: extra {set(value) - set(properties)}"
+        for key, item in value.items():
+            if key in properties:
+                _assert_schema(properties[key], item, f"{path}.{key}")
+    elif kind == "array":
+        assert isinstance(value, list), f"{path}: array expected"
+        assert len(value) >= schema.get("minItems", 0), f"{path}: too few items"
+        if "maxItems" in schema:
+            assert len(value) <= schema["maxItems"], f"{path}: too many items"
+        for index, item in enumerate(value):
+            _assert_schema(schema.get("items") or {}, item, f"{path}[{index}]")
+    elif kind == "string":
+        assert isinstance(value, str), f"{path}: string expected"
+        assert len(value) >= schema.get("minLength", 0), f"{path}: too short"
+        if "maxLength" in schema:
+            assert len(value) <= schema["maxLength"], f"{path}: too long"
+    elif kind in {"integer", "number"}:
+        assert isinstance(value, (int, float)) and not isinstance(value, bool), f"{path}: number expected"
+    elif kind == "boolean":
+        assert isinstance(value, bool), f"{path}: boolean expected"
+
+
+def _tool_schemas() -> list[tuple[str, dict]]:
+    from app.ai.contracts import ContractContext, build_tool, get_contract
+
+    contexts = {
+        "submit_keywords": ContractContext(stage="query_rewrite"),
+        "submit_answer": ContractContext(
+            stage="chat", alias_map={"E1": "ev1"}, document_ids=("doc1",)
+        ),
+        "submit_understanding": ContractContext(
+            stage="understanding", alias_map={"E1": "ev1"}, document_ids=("doc1",)
+        ),
+        "submit_card_summary": ContractContext(
+            stage="paper_card", document_ids=("doc1",), group_kind="summary"
+        ),
+        "submit_card_group": ContractContext(
+            stage="paper_card",
+            document_ids=("doc1",),
+            group_kind="fields",
+            group_keys=("background_and_problem", "core_contribution", "theoretical_framework"),
+        ),
+        "submit_matrix_cells": ContractContext(
+            stage="matrix",
+            document_ids=("doc1", "doc2"),
+            group_kind="cells",
+            group_keys=("dimension_a", "dimension_b"),
+        ),
+        "submit_matrix_differences": ContractContext(
+            stage="matrix",
+            document_ids=("doc1", "doc2"),
+            group_kind="diffs",
+            group_keys=("dimension_a",),
+            alias_map={"E1": "ev1", "E2": "ev2"},
+        ),
+        "submit_materials_cards": ContractContext(
+            stage="materials", document_ids=("doc1", "doc2"), group_kind="cards"
+        ),
+        "submit_materials_summary": ContractContext(
+            stage="materials",
+            document_ids=("doc1", "doc2"),
+            group_kind="summary",
+            alias_map={"E1": "ev1"},
+        ),
+        "submit_report": ContractContext(
+            stage="report",
+            document_ids=("doc1",),
+            group_kind="report",
+            group_keys=("research_question", "argument_chain", "method_data", "results", "limitations"),
+            alias_map={"E1": "ev1"},
+        ),
+    }
+    stages = {
+        "submit_keywords": "query_rewrite",
+        "submit_answer": "chat",
+        "submit_understanding": "understanding",
+        "submit_card_summary": "paper_card",
+        "submit_card_group": "paper_card",
+        "submit_matrix_cells": "matrix",
+        "submit_matrix_differences": "matrix",
+        "submit_materials_cards": "materials",
+        "submit_materials_summary": "materials",
+        "submit_report": "report",
+    }
+    schemas = []
+    for name, context in contexts.items():
+        tool = build_tool(get_contract(stages[name]), context)
+        schemas.append((tool["name"], tool["parameters"]))
+    return schemas
+
+
+@pytest.mark.parametrize("tool_name,schema", _tool_schemas())
+def test_tool_arguments_fit_the_real_contract_schema(tool_name: str, schema: dict) -> None:
+    arguments = canary.tool_arguments(tool_name, schema)
+    _assert_schema(schema, arguments)
+
+
+def test_tool_arguments_cover_every_matrix_cell_and_card() -> None:
+    schemas = dict(_tool_schemas())
+    cells = canary.tool_arguments("submit_matrix_cells", schemas["submit_matrix_cells"])
+    assert len(cells["cells"]) == 4
+    assert len({(cell["document_id"], cell["dimension_key"]) for cell in cells["cells"]}) == 4
+
+    cards = canary.tool_arguments("submit_materials_cards", schemas["submit_materials_cards"])
+    assert [card["document_id"] for card in cards["cards"]] == ["doc1", "doc2"]
+
+
+def _read_sse(response: http.client.HTTPResponse) -> list[str]:
+    events = []
+    while True:
+        line = response.readline()
+        if not line:
+            break
+        text = line.decode("utf-8", "replace").strip()
+        if text.startswith("data:"):
+            events.append(text.split(":", 1)[1].strip())
+    return events
+
+
+def test_faux_provider_records_auth_header_and_tool_arguments() -> None:
+    provider = canary.FauxProvider("X-Canary", "CANCEL_TEST", "SLOW_TEST")
+    provider.start()
+    try:
+        schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["keywords"],
+            "properties": {"keywords": {"type": "array", "minItems": 2, "maxItems": 6, "items": {"type": "string"}}},
+        }
+        body = {
+            "model": "canary-model-a",
+            "tools": [{"type": "function", "function": {"name": "submit_keywords", "parameters": schema}}],
+        }
+        connection = http.client.HTTPConnection("127.0.0.1", provider.port, timeout=10)
+        connection.request(
+            "POST",
+            "/v1/chat/completions",
+            body=json.dumps(body),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer sk-canary-value",
+                "X-Canary": "header-canary-value",
+            },
+        )
+        response = connection.getresponse()
+        events = _read_sse(response)
+        connection.close()
+
+        calls = provider.since(0)
+        assert len(calls) == 1
+        assert calls[0]["authorization"] == "Bearer sk-canary-value"
+        assert calls[0]["header"] == "header-canary-value"
+        assert calls[0]["tool"] == "submit_keywords"
+        assert calls[0]["model"] == "canary-model-a"
+
+        payloads = [json.loads(event) for event in events if event not in {"[DONE]"}]
+        arguments = "".join(
+            choice.get("delta", {}).get("tool_calls", [{}])[0].get("function", {}).get("arguments", "")
+            for payload in payloads
+            for choice in payload.get("choices", [])
+            if choice.get("delta", {}).get("tool_calls")
+        )
+        assert json.loads(arguments) == {"keywords": ["canary", "audit"]}
+    finally:
+        provider.stop()
