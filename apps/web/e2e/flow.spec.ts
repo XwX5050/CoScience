@@ -143,37 +143,34 @@ test.describe.serial("CoScience 端到端（真实 sidecar + Mock 模型）", ()
     await expect(page).toHaveURL(/\/overview$/);
   });
 
-  test("PDF 选区存为证据卡，并在证据页可见", async ({ page }) => {
+  test("PDF 原生选区存为证据卡，并在证据页可见", async ({ page }) => {
     await page.goto(`/p/${projectId}/pdf/${documentIds[0]}?page=0`);
-    const block = page.locator(".selectable-block").nth(1);
-    await expect(block).toBeVisible();
-    await block.click();
-    await page.evaluate(() => {
-      const element = document.querySelectorAll(".selectable-block")[1];
-      const node = element.firstChild;
-      if (!node) return;
-      const range = document.createRange();
-      range.selectNodeContents(node);
-      const selection = window.getSelection();
-      selection?.removeAllRanges();
-      selection?.addRange(range);
-      element.closest(".pdf-stage")?.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
-    });
-    const readerParagraph = page.locator("[data-paragraph-key] .reader-paragraph").filter({ hasText: /[\p{L}\p{N}][\s\S]{20,}/u }).first();
-    await expect(readerParagraph).toBeVisible();
-    const paragraphBounds = await readerParagraph.boundingBox();
-    expect(paragraphBounds).not.toBeNull();
-    const textStart = { x: paragraphBounds!.x + 4, y: paragraphBounds!.y + 12 };
-    await page.mouse.move(textStart.x, textStart.y);
+    const firstPage = page.locator('[data-page-index="0"]');
+    await expect(firstPage.locator("canvas")).toBeVisible({ timeout: 60_000 });
+    const spans = firstPage.locator(".pdf-text-layer span");
+    await expect(spans.first()).toBeVisible({ timeout: 60_000 });
+    const boxes = [];
+    for (let index = 0; index < Math.min(24, await spans.count()); index += 1) {
+      const box = await spans.nth(index).boundingBox();
+      if (box && box.width > 120 && box.height > 0 && box.y > 0) boxes.push(box);
+    }
+    expect(boxes.length).toBeGreaterThan(0);
+    const line = boxes.sort((left, right) => right.width - left.width)[0];
+    const start = { x: line.x + 2, y: line.y + line.height / 2 };
+    const end = { x: line.x + line.width * 0.7, y: line.y + line.height / 2 };
+    await page.mouse.move(start.x, start.y);
     await page.mouse.down();
-    await page.mouse.move(textStart.x + 180, textStart.y, { steps: 8 });
+    await page.mouse.move(end.x, end.y, { steps: 12 });
     await page.mouse.up();
-    await expect.poll(() => page.evaluate(() => window.getSelection()?.toString().trim().length ?? 0)).toBeGreaterThan(0);
-    await page.mouse.click(textStart.x + 100, textStart.y, { button: "right" });
+    await expect.poll(() => page.evaluate(() => window.getSelection()?.toString().trim().length ?? 0)).toBeGreaterThan(10);
+    await page.mouse.click(end.x, end.y, { button: "right" });
     await expect(page.getByRole("menuitem", { name: "加批注" })).toBeVisible();
     await page.getByRole("menuitem", { name: "加批注" }).click();
-    await page.getByLabel("添加批注").fill("需要复核这段方法与样本设计。");
+    const noteInput = page.getByLabel("批注内容");
+    await expect(noteInput).toBeVisible();
+    await noteInput.fill("需要复核这段方法与样本设计。");
     await page.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(page.getByRole("menu")).toHaveCount(0);
     await page.goto(`/p/${projectId}/evidence`);
     await expect(page.getByRole("heading", { name: "我的批注与证据卡" })).toBeVisible();
     await expect(page.locator("table.table tbody tr").first()).toBeVisible();

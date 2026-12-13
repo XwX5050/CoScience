@@ -1,26 +1,22 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQueries, useQuery } from "@tanstack/react-query";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useIsMutating, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import type { PDFDocumentProxy, RenderTask } from "pdfjs-dist";
+import type { PDFDocumentProxy } from "pdfjs-dist";
 import { api, ApiError } from "../../api/client";
-import { apiUrl, authHeaders } from "../../api/runtime";
 import type { Annotation, DocumentDetail, PagePayload } from "../../api/types";
 import { Icon } from "../../components/Icon";
 import { useChat } from "../chat/ChatContext";
 import { useUiStore } from "../../stores/ui";
-import { buildPdfDocumentOptions, describePdfLoadError } from "./pdfDocument";
 import { MarginNotes } from "./MarginNotes";
+import { OriginalPdfViewer, type ReaderSelection } from "./OriginalPdfViewer";
+import { evidenceMapForBlocks } from "./evidenceBinding";
 import { arrangeReadingPages, type ReaderBlock } from "./readingOrder";
 import { pageSourceBadge, UNAVAILABLE_PAGE_MESSAGE } from "./sourceBadges";
+import { usePdfDocument } from "./usePdfDocument";
 import { useWorkspace } from "../workspace/WorkspaceLayout";
 import "./reader.css";
 
-interface Selection {
-  text: string;
-  evidenceIds: string[];
-}
-
-const PAGE_WINDOW_RADIUS = 1;
+const PAGE_WINDOW_RADIUS = 2;
 const PAGE_STALE_TIME = 5 * 60_000;
 const EMPTY_ANNOTATIONS: Annotation[] = [];
 
@@ -35,16 +31,7 @@ export interface EvidenceMapCacheEntry {
 }
 
 export function buildEvidenceMap(payload: PagePayload): Map<string, string> {
-  const map = new Map<string, string>();
-  payload.blocks.forEach((block) => {
-    const match = payload.evidence.find((evidence) => evidence.quote.trim() === block.text.trim());
-    if (match) map.set(block.id, match.id);
-  });
-  return map;
-}
-
-function toReaderBlock(block: PagePayload["blocks"][number]): ReaderBlock {
-  return { id: block.id, text: block.text, section: block.section, blockType: block.block_type ?? null };
+  return evidenceMapForBlocks(payload, payload.blocks);
 }
 
 export function collectEvidenceMaps(
@@ -67,50 +54,75 @@ export function collectEvidenceMaps(
   return maps;
 }
 
+function toReaderBlock(block: PagePayload["blocks"][number]): ReaderBlock {
+  return { id: block.id, text: block.text, section: block.section, blockType: block.block_type ?? null };
+}
+
+interface ReflowPage {
+  pageIndex: number;
+  blocks: ReaderBlock[];
+  textSource: string;
+}
+
 export function PdfPage() {
   const { projectId = "", paperId = "" } = useParams();
   const { project } = useWorkspace();
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const [params, setParams] = useSearchParams();
   const requestedPageRaw = params.get("page");
   const requestedPage = Number(requestedPageRaw ?? 0);
   const requestedPageIndex = Number.isInteger(requestedPage) && requestedPage >= 0 ? requestedPage : 0;
   const focusEvidence = params.get("evidence");
-  const scrollRef = useRef<HTMLElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const overlayRef = useRef<HTMLDivElement>(null);
-  const pdfDocRef = useRef<PDFDocumentProxy | null>(null);
-  const observedUrlPage = useRef<number | null>(null);
-  const lastScrollKey = useRef("");
-  const positionedNavigationKey = useRef("");
-  const deepLinkGuardPage = useRef<number | null>(null);
-  const deepLinkGuardNavigationKey = useRef("");
-  const deepLinkOperationId = useRef(0);
-  const deepLinkCleanup = useRef<(() => void) | null>(null);
-  const pendingObservedPage = useRef<number | null>(null);
-  const targetScrollTop = useRef(0);
+  const [zoom, setZoom] = useState(1);
+  const [scrollTo, setScrollTo] = useState({ index: 0, token: 0 });
+  const [selection, setSelection] = useState<ReaderSelection | null>(null);
+  const [readerMode, setReaderMode] = useState<"ai" | "notes">("ai");
+  const [reflowOpen, setReflowOpen] = useState(false);
+  const [reflowPageIndex, setReflowPageIndex] = useState(0);
+  const [noteOpen, setNoteOpen] = useState(false);
+  const [draft, setDraft] = useState("");
+  const reflowRef = useRef<HTMLDialogElement>(null);
+  const reflowBodyRef = useRef<HTMLDivElement>(null);
+  const reflowPageIndexRef = useRef(0);
+  const reflowTriggerRef = useRef<HTMLButtonElement>(null);
   const pageIndexRef = useRef(0);
-  const setParamsRef = useRef(setParams);
-  setParamsRef.current = setParams;
-  const deepLinkScrolledAt = useRef(0);
-  const deepLinkScrolling = useRef(false);
-  const [pdfDocVersion, setPdfDocVersion] = useState(0);
-  const [scale, setScale] = useState(1.2);
-  const [selection, setSelection] = useState<Selection | null>(null);
-  const [readerMode, setReaderMode] = useState<"pdf" | "chat">("pdf");
-  const [pdfError, setPdfError] = useState<string | null>(null);
-  const [retryToken, setRetryToken] = useState(0);
+  const skipScrollForIndex = useRef<number | null>(null);
+  const initialScrollDoc = useRef<PDFDocumentProxy | null>(null);
+  const lastQueuedProgressPage = useRef<number | null>(null);
+  const progressReadyRef = useRef(false);
   const chat = useChat();
   const setDrawerOpen = useUiStore((state) => state.setDrawerOpen);
   const pushToast = useUiStore((state) => state.pushToast);
+  const pdf = usePdfDocument(paperId);
 
   const documentInfo = useQuery({ queryKey: ["document", paperId], queryFn: () => api.get<DocumentDetail>(`/api/v1/documents/${paperId}`) });
-  const pageCount = documentInfo.data?.page_count ?? 0;
-  const pageIndex = pageCount > 0 ? Math.min(requestedPageIndex, pageCount - 1) : 0;
+  const pageCount = documentInfo.data?.page_count || pdf.doc?.numPages || 0;
+  const progressQueryKey = useMemo(() => ["progress", paperId] as const, [paperId]);
+  const progressMutationKey = useMemo(() => ["progress-save", paperId] as const, [paperId]);
+  const pendingProgressSaves = useIsMutating({ mutationKey: progressMutationKey });
+  const progress = useQuery({
+    queryKey: progressQueryKey,
+    queryFn: () => api.get<{ last_page_index: number }>(`/api/v1/documents/${paperId}/progress`),
+    retry: false,
+    staleTime: 0,
+    refetchOnMount: "always",
+    enabled: requestedPageRaw !== null || pendingProgressSaves === 0,
+  });
+  const progressPage = progress.data?.last_page_index ?? 0;
+  const progressReady =
+    requestedPageRaw !== null ||
+    (progress.isFetchedAfterMount && progress.isSuccess && !progress.isFetching && !progress.isRefetchError);
+  progressReadyRef.current = progressReady;
+  const requested = requestedPageRaw !== null ? requestedPageIndex : progressPage;
+  const pageIndex = pageCount > 0 ? Math.min(Math.max(0, requested), pageCount - 1) : 0;
   pageIndexRef.current = pageIndex;
 
   const windowStart = Math.max(0, pageIndex - PAGE_WINDOW_RADIUS);
   const windowEnd = Math.min(pageCount - 1, pageIndex + PAGE_WINDOW_RADIUS);
+  const reflowPage = Math.min(Math.max(0, reflowPageIndex), Math.max(0, pageCount - 1));
+  const reflowStart = reflowOpen ? Math.max(0, reflowPage - PAGE_WINDOW_RADIUS) : -1;
+  const reflowEnd = reflowOpen ? Math.min(pageCount - 1, reflowPage + PAGE_WINDOW_RADIUS) : -2;
   const pageQueryOptions = useMemo(
     () => ({
       queries: Array.from({ length: pageCount }, (_, index) => ({
@@ -118,37 +130,46 @@ export function PdfPage() {
         queryFn: () => api.get<PagePayload>(`/api/v1/documents/${paperId}/pages/${index}`),
         retry: false,
         staleTime: PAGE_STALE_TIME,
-        enabled: index >= windowStart && index <= windowEnd,
+        enabled: (index >= windowStart && index <= windowEnd) || (reflowOpen && index >= reflowStart && index <= reflowEnd),
       })),
     }),
-    [paperId, pageCount, windowStart, windowEnd],
+    [paperId, pageCount, windowStart, windowEnd, reflowOpen, reflowStart, reflowEnd],
   );
   const pageQueries = useQueries(pageQueryOptions);
-  const page = pageQueries[pageIndex];
-  const targetPageUpdatedAt = pageQueries[pageIndex]?.dataUpdatedAt ?? 0;
+  const currentQuery = pageQueries[pageIndex];
+  const currentPage = currentQuery?.data;
+  const pageError =
+    currentQuery?.error instanceof ApiError
+      ? currentQuery.error
+      : currentQuery?.error && typeof currentQuery.error === "object" && "code" in currentQuery.error
+        ? (currentQuery.error as ApiError)
+        : null;
 
   const annotations = useQuery({
     queryKey: ["annotations", projectId, paperId],
     queryFn: () => api.get<{ items: Annotation[] }>(`/api/v1/projects/${projectId}/annotations?document_id=${paperId}`),
   });
 
-  const loadedPagesKey = pageQueries.map((query) => `${query.data?.page_index ?? "-"}:${query.dataUpdatedAt}`).join("|");
-  const loadedPages = useMemo(
-    () => pageQueries.flatMap((query, index) => (query.data ? [{ pageIndex: index, payload: query.data }] : [])),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [paperId, loadedPagesKey],
-  );
-  const reading = useMemo(
+  const pages = useMemo(() => {
+    const map = new Map<number, PagePayload>();
+    pageQueries.forEach((query, index) => {
+      if (query.data) map.set(index, query.data);
+    });
+    return map;
+  }, [pageQueries]);
+
+  const reflowPages = useMemo<ReflowPage[]>(
     () =>
-      arrangeReadingPages(
-        loadedPages.map(({ pageIndex: index, payload }) => ({
+      [...pages.entries()]
+        .sort(([left], [right]) => left - right)
+        .map(([index, payload]) => ({
           pageIndex: index,
           blocks: payload.blocks.map(toReaderBlock),
           textSource: payload.text_source,
         })),
-      ),
-    [loadedPages],
+    [pages],
   );
+  const reading = useMemo(() => arrangeReadingPages(reflowPages), [reflowPages]);
   const bodyByPage = useMemo(() => new Map(reading.bodyPages.map((item) => [item.pageIndex, item])), [reading]);
   const unavailablePages = useMemo(() => new Set(reading.unavailablePages), [reading]);
   const referenceGroups = useMemo(() => {
@@ -165,21 +186,28 @@ export function PdfPage() {
     reading.auxiliary.forEach(({ pageIndex: index, block }) => map.set(`${index}:${block.id}`, [block]));
     return map;
   }, [reading]);
+
   const evidenceCache = useRef(new Map<string, EvidenceMapCacheEntry>());
   useEffect(() => {
     evidenceCache.current.clear();
   }, [paperId]);
+  const loadedPages = useMemo(() => [...pages.entries()].map(([index, payload]) => ({ pageIndex: index, payload })), [pages]);
   const evidenceMaps = useMemo(
     () => collectEvidenceMaps(paperId, loadedPages, evidenceCache.current),
     [paperId, loadedPages],
   );
 
   const annotationItems = annotations.data?.items ?? EMPTY_ANNOTATIONS;
-  const onAnnotationCreated = useCallback(() => {
-    void annotations.refetch();
-  }, [annotations.refetch]);
+  const onAnnotationCreated = useMemo(() => () => void annotations.refetch(), [annotations.refetch]);
+  const pageNotes = annotationItems.filter((note) => (note.locator?.page_index ?? 0) === pageIndex);
+  const currentEvidenceIds = useMemo(
+    () => new Set([...pages.values()].flatMap((payload) => payload.evidence.map((evidence) => evidence.id))),
+    [pages],
+  );
+  const focusMissing = Boolean(
+    focusEvidence && currentPage && !currentPage.evidence.some((evidence) => evidence.id === focusEvidence),
+  );
 
-  const pageError = page?.error instanceof ApiError ? page.error : null;
   const currentPaperIndex = Math.max(0, project.documents.findIndex((item) => item.id === paperId));
   const openPaper = (index: number) => {
     const next = project.documents[index];
@@ -188,276 +216,155 @@ export function PdfPage() {
 
   const startParse = useMutation({
     mutationFn: () => api.post(`/api/v1/documents/${paperId}/reprocess`, { stage: "parse" }),
-    onSuccess: () => pushToast("已启动解析，完成后本页文本与证据会可用", "info"),
+    onSuccess: () => {
+      pushToast("已启动解析，完成后本页文本与证据会可用", "info");
+      void queryClient.invalidateQueries({ queryKey: ["document", paperId] });
+      void queryClient.invalidateQueries({ queryKey: ["page", paperId] });
+      void queryClient.invalidateQueries({ queryKey: ["annotations", projectId, paperId] });
+    },
     onError: (error) => pushToast(error instanceof Error ? error.message : "启动解析失败", "error"),
   });
   const { mutate: saveProgress } = useMutation({
-    mutationFn: (index: number) => api.put(`/api/v1/documents/${paperId}/progress`, { page_index: index }),
+    mutationKey: progressMutationKey,
+    mutationFn: (index: number) =>
+      api.put<{ last_page_index: number }>(`/api/v1/documents/${paperId}/progress`, { page_index: index }),
     scope: { id: `reader-progress-${paperId}` },
+    onSuccess: (saved) => {
+      if (saved && typeof saved.last_page_index === "number") {
+        queryClient.setQueryData(progressQueryKey, saved);
+      }
+    },
     onError: (error) => pushToast(error instanceof Error ? `阅读进度保存失败：${error.message}` : "阅读进度保存失败", "error"),
   });
 
-  const navigationKey = `${paperId}:${pageIndex}:${focusEvidence ?? ""}`;
-  const positionKey =
-    positionedNavigationKey.current === navigationKey ? navigationKey : `${navigationKey}:${targetPageUpdatedAt}`;
-  if (lastScrollKey.current !== positionKey) deepLinkScrolling.current = true;
-
-  const applyObservedPage = (next: number) => {
-    if (!Number.isInteger(next) || next === pageIndexRef.current) return;
-    observedUrlPage.current = next;
-    setParamsRef.current((current) => {
-      const nextParams = new URLSearchParams(current);
-      nextParams.set("page", String(next));
-      return nextParams;
-    }, { replace: true });
+  const queueProgressSave = (index: number) => {
+    if (lastQueuedProgressPage.current === index) return;
+    lastQueuedProgressPage.current = index;
+    void queryClient.cancelQueries({ queryKey: progressQueryKey });
+    saveProgress(index);
   };
-
-  const cancelDeepLinkGuard = () => {
-    deepLinkOperationId.current += 1;
-    deepLinkCleanup.current?.();
-    deepLinkCleanup.current = null;
-    deepLinkGuardPage.current = null;
-    deepLinkGuardNavigationKey.current = "";
-    pendingObservedPage.current = null;
-  };
-
-  const finishDeepLinkGuard = (operation: number) => {
-    if (deepLinkOperationId.current !== operation) return;
-    deepLinkGuardPage.current = null;
-    deepLinkCleanup.current?.();
-    deepLinkCleanup.current = null;
-    const pending = pendingObservedPage.current;
-    pendingObservedPage.current = null;
-    const currentTop = scrollRef.current?.scrollTop ?? 0;
-    if (pending !== null && Math.abs(currentTop - targetScrollTop.current) > 1) {
-      applyObservedPage(pending);
-    }
-  };
-
-  const startDeepLinkGuard = (targetPage: number, key: string) => {
-    deepLinkOperationId.current += 1;
-    const operation = deepLinkOperationId.current;
-    deepLinkCleanup.current?.();
-    deepLinkCleanup.current = null;
-    deepLinkGuardPage.current = targetPage;
-    if (deepLinkGuardNavigationKey.current !== key) {
-      pendingObservedPage.current = null;
-      deepLinkGuardNavigationKey.current = key;
-    }
-    return operation;
-  };
-
-  const attachScrollCompletion = (operation: number) => {
-    const root = scrollRef.current;
-    let timer = 0;
-    const finish = () => finishDeepLinkGuard(operation);
-    const cleanup = () => {
-      window.clearTimeout(timer);
-      root?.removeEventListener("scroll", onScroll);
-      root?.removeEventListener("scrollend", onEnd);
-      if (deepLinkCleanup.current === cleanup) deepLinkCleanup.current = null;
-    };
-    const onScroll = () => {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(finish, 100);
-    };
-    const onEnd = () => finish();
-    if (root) {
-      root.addEventListener("scroll", onScroll);
-      root.addEventListener("scrollend", onEnd);
-    }
-    timer = window.setTimeout(finish, 100);
-    deepLinkCleanup.current = cleanup;
-  };
+  const createNote = useMutation({
+    mutationFn: (body: Record<string, unknown>) => api.post(`/api/v1/documents/${paperId}/annotations`, body),
+    onSuccess: () => {
+      void annotations.refetch();
+      setNoteOpen(false);
+      setDraft("");
+      setSelection(null);
+    },
+    onError: (error) => pushToast(error instanceof Error ? error.message : "保存批注失败", "error"),
+  });
 
   useEffect(() => {
-    observedUrlPage.current = null;
-    lastScrollKey.current = "";
-    positionedNavigationKey.current = "";
-    deepLinkScrolledAt.current = 0;
-    deepLinkScrolling.current = true;
-    cancelDeepLinkGuard();
+    if (documentInfo.isSuccess && pageCount > 0 && requestedPageRaw !== null && requestedPageRaw !== String(pageIndex)) {
+      const next = new URLSearchParams(params);
+      next.set("page", String(pageIndex));
+      setParams(next, { replace: true });
+    }
+  }, [documentInfo.isSuccess, pageCount, pageIndex, params, requestedPageRaw, setParams]);
+
+  useEffect(() => {
+    lastQueuedProgressPage.current = null;
   }, [paperId]);
 
-  useEffect(() => () => {
-    deepLinkOperationId.current += 1;
-    deepLinkCleanup.current?.();
-    deepLinkCleanup.current = null;
-    deepLinkGuardPage.current = null;
-    pendingObservedPage.current = null;
-  }, []);
-
   useEffect(() => {
-    if (!documentInfo.isSuccess || pageCount === 0) return;
-    const timer = window.setTimeout(() => saveProgress(pageIndex), 300);
+    if (!documentInfo.isSuccess || pageCount === 0 || !progressReady) return;
+    if (lastQueuedProgressPage.current === pageIndex) return;
+    if (requestedPageRaw === null && pendingProgressSaves > 0) return;
+    const timer = window.setTimeout(() => {
+      if (requestedPageRaw === null) {
+        if (queryClient.isMutating({ mutationKey: progressMutationKey }) > 0) return;
+        if (!progressReadyRef.current) return;
+      }
+      queueProgressSave(pageIndex);
+    }, 300);
     return () => window.clearTimeout(timer);
-  }, [documentInfo.isSuccess, pageCount, paperId, pageIndex, saveProgress]);
+  }, [
+    documentInfo.isSuccess,
+    pageCount,
+    paperId,
+    pageIndex,
+    saveProgress,
+    progressReady,
+    pendingProgressSaves,
+    requestedPageRaw,
+    queryClient,
+    progressMutationKey,
+    progressQueryKey,
+  ]);
 
   useEffect(() => {
-    if (!documentInfo.isSuccess || pageCount === 0 || requestedPageRaw === null) return;
-    const normalized = String(pageIndex);
-    if (requestedPageRaw === normalized) return;
-    const next = new URLSearchParams(params);
-    next.set("page", normalized);
-    setParamsRef.current(next, { replace: true });
-  }, [documentInfo.isSuccess, pageCount, pageIndex, params, requestedPageRaw]);
+    if (skipScrollForIndex.current === pageIndex) {
+      skipScrollForIndex.current = null;
+      return;
+    }
+    setScrollTo((current) => (current.index === pageIndex ? current : { index: pageIndex, token: current.token + 1 }));
+  }, [pageIndex]);
 
   useEffect(() => {
-    let cancelled = false;
-    setPdfError(null);
-    const canvas = canvasRef.current;
-    if (canvas) canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+    if (!pdf.doc || initialScrollDoc.current === pdf.doc) return;
+    initialScrollDoc.current = pdf.doc;
+    setScrollTo((current) => ({ index: pageIndexRef.current, token: current.token + 1 }));
+  }, [pdf.doc, pageCount]);
 
-    (async () => {
-      try {
-        const pdfjs = await import("pdfjs-dist");
-        const workerUrl = (await import("pdfjs-dist/build/pdf.worker.min.mjs?url")).default;
-        pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
-        const options = buildPdfDocumentOptions(apiUrl(`/api/v1/documents/${paperId}/file`), authHeaders());
-        const doc = await pdfjs.getDocument(options).promise;
-        if (cancelled) {
-          await doc.destroy();
-          return;
-        }
-        pdfDocRef.current = doc;
-        setPdfDocVersion((value) => value + 1);
-      } catch (error) {
-        if (cancelled) return;
-        setPdfError(describePdfLoadError(error));
-      }
-    })();
+  useEffect(() => {
+    if (!reflowOpen) return;
+    const dialog = reflowRef.current;
+    if (!dialog || dialog.open) return;
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
+    const target = dialog.querySelector<HTMLElement>(`[data-reflow-page="${reflowPageIndexRef.current}"]`);
+    if (typeof target?.scrollIntoView === "function") target.scrollIntoView({ block: "start" });
+  }, [reflowOpen]);
 
+  const closeReflow = () => {
+    const dialog = reflowRef.current;
+    if (dialog?.open) {
+      dialog.close();
+      return;
+    }
+    setReflowOpen(false);
+  };
+
+  useLayoutEffect(() => {
+    if (!reflowOpen) return;
+    const dialog = reflowRef.current;
     return () => {
-      cancelled = true;
-      const doc = pdfDocRef.current;
-      pdfDocRef.current = null;
-      if (doc) void doc.destroy();
+      if (dialog?.open) dialog.close();
     };
-  }, [paperId, retryToken]);
+  }, [reflowOpen]);
 
-  useEffect(() => {
-    if (readerMode !== "pdf") return;
-    const doc = pdfDocRef.current;
-    if (!doc) return;
-    let cancelled = false;
-    let renderTask: RenderTask | null = null;
-    setPdfError(null);
+  const openReflow = () => {
+    const index = Math.min(Math.max(0, pageIndex), Math.max(0, pageCount - 1));
+    reflowPageIndexRef.current = index;
+    setReflowPageIndex(index);
+    setReflowOpen(true);
+  };
 
-    (async () => {
-      try {
-        const pdfPage = await doc.getPage(pageIndex + 1);
-        if (cancelled || pdfDocRef.current !== doc) return;
-        const viewport = pdfPage.getViewport({ scale });
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-        const context = canvas.getContext("2d");
-        if (!context) return;
-        canvas.width = Math.floor(viewport.width);
-        canvas.height = Math.floor(viewport.height);
-        renderTask = pdfPage.render({ canvasContext: context, viewport });
-        await renderTask.promise;
-      } catch (error) {
-        if (cancelled || pdfDocRef.current !== doc) return;
-        if (error instanceof Error && error.name === "RenderingCancelledException") return;
-        setPdfError(describePdfLoadError(error));
+  const updateReflowVisible = () => {
+    const body = reflowBodyRef.current;
+    if (!body) return;
+    const bodyTop = body.getBoundingClientRect().top;
+    let next = reflowPageIndexRef.current;
+    for (const section of body.querySelectorAll<HTMLElement>("[data-reflow-page]")) {
+      if (section.getBoundingClientRect().bottom > bodyTop + 8) {
+        next = Number(section.dataset.reflowPage);
+        break;
       }
-    })();
+    }
+    if (Number.isInteger(next) && next !== reflowPageIndexRef.current) {
+      reflowPageIndexRef.current = next;
+      setReflowPageIndex(next);
+    }
+  };
 
-    return () => {
-      cancelled = true;
-      renderTask?.cancel();
-    };
-  }, [pageIndex, scale, pdfDocVersion, retryToken, readerMode]);
-
-  useEffect(() => {
-    const root = scrollRef.current;
-    if (!root || pageCount === 0) return;
-    const observer = new IntersectionObserver((entries) => {
-      if (deepLinkScrolling.current) return;
-      const fresh = entries.filter((entry) => entry.isIntersecting && entry.time > deepLinkScrolledAt.current);
-      const visible = fresh.sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
-      if (!visible) return;
-      const next = Number((visible.target as HTMLElement).dataset.pageIndex);
-      const guardPage = deepLinkGuardPage.current;
-      if (guardPage !== null) {
-        if (next === guardPage) {
-          pendingObservedPage.current = null;
-        } else {
-          pendingObservedPage.current = next;
-        }
-        return;
-      }
-      applyObservedPage(next);
-    }, { root, rootMargin: "-15% 0px -65% 0px", threshold: 0 });
-    root.querySelectorAll("[data-page-index]").forEach((element) => observer.observe(element));
-    return () => observer.disconnect();
-  }, [paperId, pageCount]);
-
-  useEffect(() => {
-    const key =
-      positionedNavigationKey.current === navigationKey ? navigationKey : `${navigationKey}:${targetPageUpdatedAt}`;
-    if (lastScrollKey.current === key) {
-      deepLinkScrolling.current = false;
-      return;
-    }
-    const target = scrollRef.current?.querySelector<HTMLElement>(`[data-page-index="${pageIndex}"]`);
-    if (!target) return;
-    lastScrollKey.current = key;
-    deepLinkScrolling.current = false;
-    if (observedUrlPage.current === pageIndex) {
-      observedUrlPage.current = null;
-      positionedNavigationKey.current = navigationKey;
-      lastScrollKey.current = navigationKey;
-      cancelDeepLinkGuard();
-      return;
-    }
-    observedUrlPage.current = null;
-    deepLinkScrolledAt.current = performance.now();
-    const root = scrollRef.current;
-    const scrollMarginTop = root
-      ? Number.parseFloat(window.getComputedStyle(target).scrollMarginTop) || 0
-      : 0;
-    const desiredTop = root
-      ? root.scrollTop + target.getBoundingClientRect().top - root.getBoundingClientRect().top - scrollMarginTop
-      : 0;
-    const maxTop = root ? Math.max(0, root.scrollHeight - root.clientHeight) : 0;
-    targetScrollTop.current = Math.min(Math.max(desiredTop, 0), maxTop);
-    const operation = startDeepLinkGuard(pageIndex, navigationKey);
-    const scrollResult = target.scrollIntoView({ block: "start" }) as unknown;
-    if (scrollResult && typeof (scrollResult as PromiseLike<unknown>).then === "function") {
-      const settle = () => finishDeepLinkGuard(operation);
-      void Promise.resolve(scrollResult).then(settle, settle);
-    } else {
-      attachScrollCompletion(operation);
-    }
-    if (targetPageUpdatedAt > 0) {
-      positionedNavigationKey.current = navigationKey;
-      lastScrollKey.current = navigationKey;
-    }
-  }, [navigationKey, pageIndex, targetPageUpdatedAt, pageCount]);
-
-  const focusedRect = useMemo(() => {
-    if (!focusEvidence) return null;
-    return page?.data?.evidence.find((evidence) => evidence.id === focusEvidence)?.bbox ?? null;
-  }, [focusEvidence, page]);
-
-  const onMouseUp = () => {
-    const current = window.getSelection();
-    if (!current || current.isCollapsed) {
-      setSelection(null);
-      return;
-    }
-    const text = current.toString().trim();
-    if (!text) {
-      setSelection(null);
-      return;
-    }
-    const range = current.getRangeAt(0);
-    const ids = new Set<string>();
-    overlayRef.current?.querySelectorAll<HTMLElement>("[data-evidence-id]").forEach((element) => {
-      if (range.intersectsNode(element) && element.dataset.evidenceId) ids.add(element.dataset.evidenceId);
-    });
-    setSelection({ text, evidenceIds: [...ids] });
+  const goToPage = (index: number, explicit = true) => {
+    const next = Math.max(0, Math.min(Math.max(0, pageCount - 1), index));
+    setParams((current) => {
+      const updated = new URLSearchParams(current);
+      updated.set("page", String(next));
+      return updated;
+    }, { replace: true });
+    if (explicit) setScrollTo((current) => ({ index: next, token: current.token + 1 }));
   };
 
   const askAboutSelection = async (mode: "explain" | "followup" | "compare") => {
@@ -472,9 +379,12 @@ export function PdfPage() {
     await chat.ask(question, { projectId, scope: { evidence_ids: selection.evidenceIds, query: selection.text.slice(0, 40) } });
   };
 
+  const menuLeft = selection ? Math.min(Math.max(selection.pointer.x, 12), window.innerWidth - 220) : 0;
+  const menuTop = selection ? Math.min(Math.max(selection.pointer.y, 12), window.innerHeight - 220) : 0;
+
   return (
     <div className="reader-layout">
-      <section className="reader-document" aria-label="解析后的正文" ref={scrollRef} tabIndex={0}>
+      <section className="reader-document" aria-label="文献原文">
         <header className="reader-toolbar">
           <div className="reader-paper-control">
             <label htmlFor="reader-paper-select">当前文章</label>
@@ -519,20 +429,39 @@ export function PdfPage() {
               <Icon name="arrow-left" size={14} />
               <span>返回</span>
             </Link>
-            <span className="paper-no">第 {pageIndex + 1} 页</span>
-            <label className="small row" style={{ gap: 6 }}>
-              <span className="sr-only">缩放</span>
-              <input
-                type="range"
-                min={0.8}
-                max={2.4}
-                step={0.1}
-                value={scale}
-                onChange={(event) => setScale(Number(event.target.value))}
-                aria-label="页面缩放"
-              />
-            </label>
+            <button type="button" className="btn btn-sm" aria-label="上一页" disabled={pageIndex <= 0} onClick={() => goToPage(pageIndex - 1)}>
+              上一页
+            </button>
+            <span className="paper-no">
+              第 {pageIndex + 1} / {pageCount || "…"} 页
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              aria-label="下一页"
+              disabled={pageCount === 0 || pageIndex >= pageCount - 1}
+              onClick={() => goToPage(pageIndex + 1)}
+            >
+              下一页
+            </button>
+            <input
+              aria-label="页面缩放"
+              type="range"
+              min={0.5}
+              max={3}
+              step={0.1}
+              value={zoom}
+              onChange={(event) => setZoom(Number(event.target.value))}
+            />
+            <button ref={reflowTriggerRef} type="button" className="btn btn-sm" onClick={openReflow}>
+              重排（辅助）
+            </button>
           </div>
+        </header>
+
+        <header className="reader-document-meta">
+          <h1>{documentInfo.data?.title ?? "文献原文"}</h1>
+          <span className="small muted">{(documentInfo.data?.authors ?? []).join(" · ") || "本地文献"}</span>
         </header>
 
         <div className="reader-alerts">
@@ -544,10 +473,10 @@ export function PdfPage() {
               </button>
             </div>
           ) : null}
-          {pdfError ? (
+          {pdf.error ? (
             <div className="error-block" role="alert">
-              <span>{pdfError}</span>
-              <button type="button" className="btn btn-sm" onClick={() => setRetryToken((value) => value + 1)}>
+              <span>{pdf.error}</span>
+              <button type="button" className="btn btn-sm" onClick={pdf.retry}>
                 重试渲染
               </button>
             </div>
@@ -570,33 +499,155 @@ export function PdfPage() {
           ) : null}
         </div>
 
-        <article className="reader-article">
-          <div className="reader-article-core">
-            <div className="reader-article-kicker">RESEARCH ARTICLE</div>
-            <h1>{documentInfo.data?.title ?? "文献原文"}</h1>
-            <div className="reader-authors">
-              <span>{(documentInfo.data?.authors ?? []).join(" · ") || "本地文献"}</span>
-              <span className="mono">第 {pageIndex + 1} 页</span>
+        <div className="reader-original">
+          {pdf.doc ? (
+            <OriginalPdfViewer
+              doc={pdf.doc}
+              pageCount={pageCount}
+              pageIndex={pageIndex}
+              zoom={zoom}
+              pages={pages}
+              focusEvidence={focusEvidence}
+              scrollTo={scrollTo}
+              onFitWidth={(fit) => setZoom((current) => (Math.abs(current - fit) < 0.005 ? current : fit))}
+              onPageChange={(index) => {
+                if (index === pageIndexRef.current) return;
+                skipScrollForIndex.current = index;
+                goToPage(index, false);
+              }}
+              onSelection={(next) => {
+                setSelection(next);
+                setNoteOpen(false);
+              }}
+            />
+          ) : (
+            <p className="small muted">{pdf.error ? "PDF 原文加载失败，请重试。" : "正在加载 PDF 原文…"}</p>
+          )}
+          {focusMissing ? <div className="notice">该引用在本页没有可定位坐标，可能已失效。</div> : null}
+        </div>
+      </section>
+
+      <aside className="reader-side" aria-label="阅读辅助">
+        <div className="reader-tabs" role="tablist" aria-label="阅读辅助模式">
+          <button className="reader-tab" type="button" role="tab" aria-selected={readerMode === "ai"} onClick={() => setReaderMode("ai")}>
+            AI
+          </button>
+          <button className="reader-tab" type="button" role="tab" aria-selected={readerMode === "notes"} onClick={() => setReaderMode("notes")}>
+            批注
+          </button>
+        </div>
+        {readerMode === "notes" ? (
+          <section className="reader-notes" aria-label="当前文档批注">
+            {pageNotes.length ? (
+              pageNotes.map((note) => (
+                <article className="margin-note" key={note.id}>
+                  <p>{note.comment}</p>
+                  {note.evidence_id && !currentEvidenceIds.has(note.evidence_id) ? <span className="tiny muted">基于旧解析</span> : null}
+                  <button className="btn btn-ghost btn-sm" type="button" onClick={() => goToPage(note.locator?.page_index ?? 0)}>
+                    第 {(note.locator?.page_index ?? 0) + 1} 页
+                  </button>
+                </article>
+              ))
+            ) : (
+              <p className="small muted">本页还没有批注。</p>
+            )}
+          </section>
+        ) : (
+          <section className="reader-chat-view" aria-label="选中文字问答">
+            <div className="reader-quote">
+              <strong>当前引用的正文</strong>
+              <blockquote>{selection?.text ?? "尚未选择正文。请先在主区 PDF 上选中一句话。"}</blockquote>
             </div>
+            <div className="reader-chat-actions">
+              <button className="btn btn-primary btn-sm" type="button" disabled={!selection} onClick={() => void askAboutSelection("explain")}>
+                解释
+              </button>
+              <button className="btn btn-sm" type="button" disabled={!selection} onClick={() => void askAboutSelection("followup")}>
+                追问
+              </button>
+              <button className="btn btn-sm" type="button" disabled={!selection} onClick={() => void askAboutSelection("compare")}>
+                比较
+              </button>
+            </div>
+          </section>
+        )}
+      </aside>
 
-            {documentInfo.isLoading ? <p className="small muted">正在读取文档…</p> : null}
-            {!documentInfo.isLoading && !documentInfo.isError && pageCount === 0 ? <p className="small muted">暂无页内文本。</p> : null}
+      {selection ? (
+        <div className="reader-selection-menu" role="menu" style={{ left: menuLeft, top: menuTop }}>
+          <button role="menuitem" type="button" onClick={() => void askAboutSelection("explain")}>
+            问 AI
+          </button>
+          <button
+            role="menuitem"
+            type="button"
+            disabled={!selection.blockId && selection.evidenceIds.length === 0}
+            onClick={() => setNoteOpen(true)}
+          >
+            加批注
+          </button>
+          {noteOpen ? <textarea aria-label="批注内容" value={draft} onChange={(event) => setDraft(event.target.value)} /> : null}
+          {noteOpen ? (
+            <button
+              type="button"
+              disabled={!draft.trim() || createNote.isPending}
+              onClick={() =>
+                createNote.mutate({
+                  evidence_id: selection.evidenceIds[0] ?? null,
+                  kind: "support",
+                  comment: draft.trim(),
+                  quote: selection.text,
+                  locator: { page_index: selection.pageIndex, block_id: selection.blockId, evidence_ids: selection.evidenceIds },
+                })
+              }
+            >
+              保存
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => {
+              setSelection(null);
+              setNoteOpen(false);
+            }}
+          >
+            取消
+          </button>
+        </div>
+      ) : null}
 
+      {reflowOpen ? (
+        <dialog
+          ref={reflowRef}
+          className="reader-reflow"
+          aria-label="重排（辅助，非原文）"
+          onCancel={(event) => {
+            event.preventDefault();
+            closeReflow();
+          }}
+          onClose={() => setReflowOpen(false)}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              closeReflow();
+            }
+          }}
+        >
+          <header className="reader-reflow-head">
+            <h2>重排（辅助，非原文）</h2>
+            <button type="button" className="btn btn-sm" onClick={closeReflow} aria-label="关闭重排">
+              关闭
+            </button>
+          </header>
+          <div className="reader-reflow-body" ref={reflowBodyRef} onScroll={updateReflowVisible}>
+            {pageCount === 0 ? <p className="small muted">正在读取页内文本…</p> : null}
             {pageQueries.map((query, index) => {
               const bodyPage = bodyByPage.get(index);
-              const deferred = index > 1;
-              const placeholder = !query.data && !query.isError && !query.isFetching;
-              const sourceBadge = query.data ? pageSourceBadge(query.data.text_source) : null;
               const unavailable = unavailablePages.has(index);
+              const sourceBadge = query.data ? pageSourceBadge(query.data.text_source) : null;
               return (
-                <section
-                  className={`reader-page-continuous${deferred ? " reader-page-deferred" : ""}`}
-                  data-page-index={index}
-                  data-page-placeholder={placeholder ? index : undefined}
-                  key={index}
-                  style={deferred ? { contentVisibility: "auto", containIntrinsicSize: "auto 900px" } : undefined}
-                >
-                  <div className="reader-page-label" aria-label={`第 ${index + 1} 页`}>
+                <section className="reader-reflow-page" data-reflow-page={index} key={index}>
+                  <div className="reader-page-label" aria-label={`重排第 ${index + 1} 页`}>
                     <span>第 {index + 1} 页</span>
                     {sourceBadge ? (
                       <span className={`reader-source-badge reader-source-badge-${sourceBadge.tone}`} title={sourceBadge.title}>
@@ -606,7 +657,7 @@ export function PdfPage() {
                   </div>
                   {query.data ? (
                     <>
-                      {query.isError || query.isRefetchError ? (
+                      {query.isRefetchError ? (
                         <div className="notice" role="status">
                           本页刷新失败，正在显示缓存内容。
                           <button type="button" className="btn btn-sm" onClick={() => void query.refetch()}>
@@ -643,7 +694,7 @@ export function PdfPage() {
                   ) : query.isFetching ? (
                     <p className="small muted">正在读取第 {index + 1} 页…</p>
                   ) : (
-                    <p className="small muted reader-page-placeholder">滚动到此处后加载第 {index + 1} 页…</p>
+                    <p className="small muted">滚动到此处后加载第 {index + 1} 页…</p>
                   )}
                 </section>
               );
@@ -692,94 +743,8 @@ export function PdfPage() {
               </details>
             ) : null}
           </div>
-        </article>
-      </section>
-
-      <aside className="reader-side" aria-label="阅读辅助">
-        <div className="reader-tabs" role="tablist" aria-label="阅读辅助模式">
-          <button className="reader-tab" type="button" role="tab" aria-selected={readerMode === "pdf"} onClick={() => setReaderMode("pdf")}>
-            PDF
-          </button>
-          <button className="reader-tab" type="button" role="tab" aria-selected={readerMode === "chat"} onClick={() => setReaderMode("chat")}>
-            AI
-          </button>
-        </div>
-        {readerMode === "pdf" ? (
-          <section className="reader-pdf-view" aria-label="PDF 原文">
-            <div className="pdf-meta">
-              <span>
-                P{pageIndex + 1} / {pageCount || "…"}
-              </span>
-            </div>
-            <div className="pdf-stage" onMouseUp={onMouseUp}>
-              <div className="pdf-canvas-wrap">
-                <canvas ref={canvasRef} aria-label={`${page?.data?.text ? "PDF 页面" : "PDF 页面（无文本层）"}`} />
-                <div ref={overlayRef} className="selection-overlay" aria-hidden="false">
-                  {page?.data?.blocks.map((block) => {
-                    const [x0, y0, x1, y1] = block.bbox;
-                    return (
-                      <div
-                        key={block.id}
-                        className="selectable-block"
-                        data-block-type={block.block_type ?? undefined}
-                        data-evidence-id={evidenceMaps.get(pageIndex)?.get(block.id) ?? ""}
-                        style={{
-                          left: `${x0 * 100}%`,
-                          top: `${y0 * 100}%`,
-                          width: `${(x1 - x0) * 100}%`,
-                          height: `${(y1 - y0) * 100}%`,
-                          fontSize: `${Math.max(6, (y1 - y0) * 900)}px`,
-                        }}
-                      >
-                        {block.text}
-                      </div>
-                    );
-                  })}
-                  {page?.data?.evidence.map((evidence) => {
-                    const [x0, y0, x1, y1] = evidence.bbox;
-                    const active = evidence.id === focusEvidence;
-                    return (
-                      <div
-                        key={`hl-${evidence.id}`}
-                        className={`highlight${active ? " is-active" : ""}`}
-                        style={{
-                          left: `${x0 * 100}%`,
-                          top: `${y0 * 100}%`,
-                          width: `${(x1 - x0) * 100}%`,
-                          height: `${(y1 - y0) * 100}%`,
-                          background: active ? "rgba(37, 99, 235, 0.22)" : "rgba(37, 99, 235, 0.035)",
-                          outline: active ? "1.5px solid rgba(37, 99, 235, 0.72)" : "none",
-                        }}
-                        data-testid={active ? "evidence-highlight" : undefined}
-                      />
-                    );
-                  })}
-                </div>
-              </div>
-              {focusedRect ? null : focusEvidence ? <div className="notice">该引用在本页没有可定位坐标，可能已失效。</div> : null}
-            </div>
-          </section>
-        ) : (
-          <section className="reader-chat-view" aria-label="选中文字问答">
-            <div className="reader-quote">
-              <strong>当前引用的正文</strong>
-              <blockquote>{selection?.text ?? "尚未选择正文。请先在中间文章中选中一句话。"}</blockquote>
-            </div>
-            <div className="reader-chat-empty">回答只针对当前选中的句子和当前项目文献。</div>
-            <div className="reader-chat-actions">
-              <button type="button" className="btn btn-primary btn-sm" disabled={!selection} onClick={() => void askAboutSelection("explain")}>
-                解释
-              </button>
-              <button type="button" className="btn btn-sm" disabled={!selection} onClick={() => void askAboutSelection("followup")}>
-                追问
-              </button>
-              <button type="button" className="btn btn-sm" disabled={!selection} onClick={() => void askAboutSelection("compare")}>
-                比较
-              </button>
-            </div>
-          </section>
-        )}
-      </aside>
+        </dialog>
+      ) : null}
     </div>
   );
 }

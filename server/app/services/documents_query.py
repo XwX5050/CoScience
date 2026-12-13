@@ -302,7 +302,8 @@ def page_payload(session: Session, document_id: str, page_index: int) -> dict[st
             for b in blocks
         ],
         "evidence": [
-            {"id": e.id, "bbox": e.bbox_json, "quote": e.quote_raw, "state": e.state} for e in evidence
+            {"id": e.id, "block_id": e.block_id, "bbox": e.bbox_json, "quote": e.quote_raw, "state": e.state}
+            for e in evidence
         ],
     }
 

@@ -23,7 +23,7 @@ test("未解析文献仍可阅读 PDF，但页内文本明确提示尚未解析"
   await expect(page.getByText("PDF 已损坏")).toHaveCount(0);
 
   await page.waitForFunction(() => {
-    const element = document.querySelector("canvas") as HTMLCanvasElement | null;
+    const element = document.querySelector('[data-page-index="0"] canvas') as HTMLCanvasElement | null;
     return Boolean(element && element.width > 300);
   }, undefined, { timeout: 20_000 });
 });
