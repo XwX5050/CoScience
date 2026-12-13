@@ -1,6 +1,6 @@
 # CoScience 交接说明
 
-日期：2026-12-12
+日期：2026-12-13
 
 ## 1. 当前产品形态
 
@@ -41,6 +41,7 @@ golden 只记录路由/原因、`block_type`/`kind`、`reading_order`、`indexed
 
 - P2 第 1/2 页左右栏不交错，header 在正文前、footer/page_number 在正文后；
 - P1 第 10 页恢复 Table 2，第 11 页公式非空，References 之后 `indexed=True` 为 0；
+- P3 第 5 页参与者分组句完整落在单个 `indexed` body 块（flash 把续行误判为空公式，`basic` 恢复），`quality=good`；
 - P4 标题含副标题；P5 第 10 页 4 个非空公式；P6 第 4/8/9/11 页恢复图片表格；
 - 中文双栏、混合扫描、旋转页和 legacy P2 的结构摘要。
 
@@ -53,28 +54,29 @@ golden 只记录路由/原因、`block_type`/`kind`、`reading_order`、`indexed
 - 计时包含探针、路由、所有分档、合并、适配器修正和元数据；不含任务调度/LLM。
 - 输出 `artifacts/parsing-benchmark.json`，包含每篇 cold/warm、路由分布、chunks、探针占比、正确性断言和目标判定。
 
-实测（macOS arm64，2026-12-12，MinerU 4.2.3，`server/.venv`）：
+实测（macOS arm64，2026-12-13，MinerU 4.2.3，`server/.venv`）：
 
 | 文档 | 页数 | tiered warm | standard warm | warm 加速 | cold 加速 | 路由 | 质量 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| P1 | 15 | 5.01s | 11.08s | 2.21x | 1.40x | native 13 + structured 2 | partial |
-| P2 | 6 | 0.71s | 5.60s | 7.85x | 6.53x | native 6 | good |
-| P3 | 18 | 2.74s | 14.93s | 5.44x | 3.13x | native 18（1 页升级后保留） | partial |
-| P4 | 11 | 0.71s | 6.06s | 8.57x | 7.02x | native 11 | good |
-| P5 | 25 | 6.81s | 26.75s | 3.93x | 2.55x | native 23 + structured 2 | good |
-| P6 | 16 | 16.47s | 50.20s | 3.05x | 2.91x | native 10 + structured 6 | good |
+| P1 | 15 | 4.80s | 10.46s | 2.18x | 1.28x | native 13 + structured 2 | partial |
+| P2 | 6 | 0.70s | 5.46s | 7.85x | 6.42x | native 6 | good |
+| P3 | 18 | 1.92s | 14.15s | 7.37x | 3.79x | native 17 + structured 1 | good |
+| P4 | 11 | 0.68s | 5.81s | 8.51x | 7.09x | native 11 | good |
+| P5 | 25 | 6.55s | 24.65s | 3.76x | 2.43x | native 23 + structured 2 | good |
+| P6 | 16 | 15.35s | 46.75s | 3.04x | 2.80x | native 10 + structured 6 | good |
 
-汇总：warm 中位加速 **4.69x**，最低 **2.21x**，native 文档中位 **7.85x**，探针开销最大 **2.21%**；cold 进程因首次 basic 模型装载，P1 为 1.40x、其余 2.55–7.02x。所有 P1–P6 的正确性断言（偏移、bbox、索引、references、Table 2/公式/图片表格）通过；P1/P3 的 `quality=partial` 来自下列门禁误报。
+汇总：warm 中位加速 **5.56x**，最低 **2.18x**，native 文档中位 **8.18x**，探针开销最大 **1.96%**；cold 进程因首次 basic 模型装载，P1 为 1.28x、其余 2.43–7.09x。所有 P1–P6 的正确性断言（偏移、bbox、索引、references、Table 2/公式/图片表格/P3 单块参与者句）通过；P1 的 `quality=partial` 来自下列 G1 门禁误报。P3 修复后 warm 1.92s，本身已满足“≤20 页 native 典型 ≤2s”，但因第 5 页有一个 `structured` 页，不再计入 benchmark 的“全 native”文档集合。
 
 ### 2.4 已知问题与未验证项
 
 - P1 第 6 页 G1 文本召回 0.837（图片页误报），升级 basic+standard 未改善，`quality=partial`；已通过 `.tower` finding 上报。
-- P3 第 5 页空公式门禁误报，basic/standard 未填，`quality=partial`；已通过 `.tower` finding 上报。
-- P1 冷进程首次 basic 模型装载使 cold 加速 1.40x（低于 1.5x）；warm 为 2.21x。冷/热必须分开解读。
-- P3 warm 2.74s 超过 “native ≤20 页 ≤2s” 目标，原因是第 5 页空公式误报触发了 basic+standard；warm 加速仍为 5.44x。
-- P6 warm 16.47s 超过 15s 目标（basic 页段 3.87s + 10.89s，standard 0.75s）；按“性能未达标、功能正确”记录，不修改正确性阈值。
-- P3 检索验收失败：`Participants were randomly assigned ... II-deferred (N = 24).` 被切成两个 indexed body 块，没有单条 Evidence 包含完整 expected fragment，导致 `test_regressions_round7.py::test_real_papers_are_retrievable_for_all_detail_questions` 失败（已上报 high finding）。
-- 首次全量回归还出现 `test_build_provenance.py::test_sidecar_fingerprint_includes_model_files`，仅因当前工作树没有 `server/runtime/models`；软链模型后该用例通过，最终只剩 P3 检索失败。
+- P3 第 5 页原先是 flash 把参与者分组续行误判为 `equation` 且 `content` 为空；G2 触发后 `basic` 已把该行恢复为正文，但旧仲裁只认可“非空公式数/公式字符增加”，把这次恢复判为 `escalation_failed` 并回退到丢字的 flash。现已在 G2 仲裁中增加“升级后无空公式且页面内容增加”的判定：`basic` 结果被接受，第 5 页恢复完整句 `Participants were randomly assigned ... II-deferred (N = 24).` 且该句位于单个 `indexed` body 块，`quality` 由 `partial` 变为 `good`，golden 仅此页发生变化。
+- P1 冷进程首次 basic 模型装载使 cold 加速 1.28x（低于 1.5x）；warm 为 2.18x。冷/热必须分开解读。
+- P3 修复后 warm **1.92s**，本身已低于 2s；修复前的 2.74s 来自第 5 页空公式误报触发 basic+standard 且仲裁拒绝 basic。P3 现在含 1 个 `structured` 页，因此不计入 benchmark 的“全 native”集合，但单看 1.92s 也满足 ≤20 页≤2s。P3 warm 加速 7.37x，满足 P2/P3 ≥5x。
+- P6 warm 15.35s 超过 15s 目标 0.35s（basic 页段 3.56s + 10.10s，standard 0.71s）；按“性能未达标、功能正确”记录，不修改正确性阈值。
+- P3 检索验收：修复前 `test_regressions_round7.py::test_real_papers_are_retrievable_for_all_detail_questions` 因第 5 页正文丢失而未命中；修复后该用例通过，`scripts/retrieval_acceptance.py` 为 **6/6 hit_at_12**（P3 排名第 5），见 §3。
+- `scripts/retrieval_acceptance.py` 增加了与 `server/tests/conftest.py` 相同的 `NO_PROXY=127.0.0.1,localhost` 回环绕过；否则本机系统 HTTP 代理会把 sidecar 请求变成 502 空响应。
+- 首次全量回归还出现 `test_build_provenance.py::test_sidecar_fingerprint_includes_model_files`，仅因当前工作树没有 `server/runtime/models`；软链模型后该用例通过。
 - `unverified`：真实中文期刊双栏、100+ 页书籍/报告、旋转性能、ACL BERT 参考语料；不得用合成样本冒充。
 - OpenAPI 页面响应仍是无模型 dict，`block_type` 由 `apps/web/src/api/types.ts` 维护；`artifacts/openapi.json` 是生成物且被 `.gitignore` 忽略。
 
@@ -95,11 +97,12 @@ MINERU_HOME=server/runtime/models/mineru server/.venv/bin/python scripts/retriev
 ## 3. 已验证结果
 
 - 分层 golden：6 passed（P1–P6、中文双栏、混合扫描、旋转、legacy）。
-- 后端完整回归：2072 passed，9 skipped，1 failed（失败为 P3 检索验收，详见下方）。
-- 前端单元测试：47 files / 240 tests passed；`pnpm --dir apps/web build` 通过。
+- 性能（本轮重建，`--cold`）：warm 中位 **5.56x**、最低 **2.18x**、native 中位 **8.18x**、探针最大 **1.96%**；P3 warm **1.92s / 7.37x** 且 `quality=good`；唯一失败目标为 P6 warm **15.35s > 15s**，P1 cold **1.28x** 单独记录（首次 basic 模型装载）。
+- 后端完整回归：**2077 passed，9 skipped，0 failed**（含新增的仲裁单元测试和 P3 直接 parser 回归）。
+- 前端单元测试：47 files / **245 tests passed**；`pnpm --dir apps/web build` 通过。
 - Rust：未在本包重新运行（本包未改 Rust；上一轮 30 passed）。
-- Chromium E2E：29 passed（真实 sidecar + Mock 模型，31.5s）。
-- 真实应用检索验收：`scripts/retrieval_acceptance.py` 5/6 hit_at_12；P3 的参与者数量问题未命中，原因是句块切分，已上报 high finding。
+- Chromium E2E：29 passed（真实 sidecar + Mock 模型，30.8s）。
+- 真实应用检索验收：`scripts/retrieval_acceptance.py` **6/6 hit_at_12**（P3 排名第 5）；`test_regressions_round7.py::test_real_papers_are_retrievable_for_all_detail_questions` 通过。
 - Ruff：通过。
 - onedir 包内真实工作流：passed（沿用上一轮）。
 - 最终 sidecar 直接启动实测约 0.49–0.59 秒，包含全新数据目录；旧单文件每次约 15 秒。

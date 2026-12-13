@@ -296,7 +296,7 @@ Tauri 启动时创建只有当前用户可读的 handshake 文件，包含 `pid 
 
 - 逐页探针：pypdfium2 只读文本层、图片面积、页尺寸与旋转，不加载模型；按页判定文本、扫描、稀疏、空白/矢量页。禁止用文档级 `classify()` 代替页级判断，避免混合文档里的扫描页被静默丢掉。
 - 默认层：`flash + txt` 使用 PDFium/docvortex 原生文本层和 MinerU 阅读顺序，不加载 ONNX/OCR/VLM。保留原生块顺序，只允许把 `header` 移到页首、`footer`/`page_number` 移到页尾；正文块相对顺序永不被 x/y 阈值重排。
-- 结构升级：空公式、表格标题无表格、空表格、未标注大图、顺序/bbox/文本召回门禁触发的页升级到 `basic + txt`；图片表格先用 1–2 页样本校准，再决定批量升级，避免对没有表格的大图页盲目升级。
+- 结构升级：空公式、表格标题无表格、空表格、未标注大图、顺序/bbox/文本召回门禁触发的页升级到 `basic + txt`；图片表格先用 1–2 页样本校准，再决定批量升级，避免对没有表格的大图页盲目升级。空公式升级后，若 `basic` 把被误判为公式的正文恢复成文本块（空公式消失且页面内容增加），仲裁接受升级结果，避免保留丢失正文的 flash 页；若升级只留下空占位或没有新增内容，则保留占位块并继续 `standard` 兜底。
 - OCR 与兜底：扫描/稀疏页走 `basic + auto`；仍不可读的页升级 `standard + auto`；旋转文档整篇保留 `normalise_rotated_pdf + standard/ocr` 路径。每页最多一个最终结果，不跨档拼接块。
 - 输出契约：`Page → Block → Evidence`；块保留 `kind`（`text`/`table`/`figure_caption`）并新增 `block_type` 闭集（`title`、`heading`、`body`、`reference`、`header`、`footer`、`page_number`、`table`、`table_caption`、`figure_caption`、`equation`、`list`、`code`、`footnote`、`aside` 等）；字符偏移相对 `Page.text`，bbox 为 0–1 归一化、左上原点。references/acknowledgements 不进入索引，appendix/supplementary 可索引但不继承 references。
 - 诊断与版本：解析 artifact 记录 `routing`（document_route、逐页 route/reason、chunks、warnings、版本），不保存正文、bbox 或路径；`PARSER_MAJOR=3`、`PARSER_VERSION=4.2.3-adapter-4` 是检查点身份。旧 pdfplumber/adapter-3 结果保留可读，下一次分析/重解析按现有 supersede/Revision 机制迁移，不回填历史行。

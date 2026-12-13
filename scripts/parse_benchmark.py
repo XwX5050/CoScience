@@ -452,6 +452,15 @@ def structural_failures(parsed: dict[str, Any], paper_no: str) -> list[str]:
     elif paper_no == "P3":
         if sum(len(_nonempty_tables(page)) for page in pages) < 3:
             failures.append("P3: fewer than three non-empty table blocks")
+        participant_sentence = (
+            "participantswererandomlyassignedtoeachofthefourconditions:"
+            "ud-immediate(n=20),ud-deferred(n=21),ii-immediate(n=20),andii-deferred(n=24)."
+        )
+        if not any(
+            block["indexed"] and participant_sentence in "".join(block["text"].split()).lower()
+            for block in pages[4]["blocks"]
+        ):
+            failures.append("P3 page 5: participant sentence is not inside one indexed block")
     elif paper_no == "P4":
         if parsed["title"] != source_for("P4")["title"]:
             failures.append("P4: title is not the full subtitle-bearing layout title")

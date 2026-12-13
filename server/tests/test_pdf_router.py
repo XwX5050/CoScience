@@ -5,6 +5,8 @@ from __future__ import annotations
 from app.parsing.pdf_probe import PageProbe
 from app.parsing.pdf_router import (
     MAX_CHUNKS_PER_DOC,
+    PageScore,
+    arbitrate,
     classify_probe,
     initial_plan,
     page_range_for,
@@ -97,3 +99,54 @@ def test_page_range_helper_is_one_based() -> None:
     assert parse_page_range("2-3", 3) == [1, 2]
     assert page_range_for([1, 2]) == "2-3"
     assert page_range_for([0, 2]) == "1,3"
+
+
+def _score(**overrides: object) -> PageScore:
+    values: dict[str, object] = {
+        "recall": None,
+        "body_chars": 100,
+        "table_chars": 0,
+        "equation_chars": 0,
+        "caption_chars": 0,
+        "content_chars": 100,
+        "order_violations": 0,
+        "bbox_invalid": 0,
+        "tables": 0,
+        "nonempty_tables": 0,
+        "equations": 0,
+        "nonempty_equations": 0,
+        "alnum_chars": 100,
+    }
+    values.update(overrides)
+    return PageScore(**values)  # type: ignore[arg-type]
+
+
+def test_empty_equation_resolved_by_reclassification_wins_arbitration() -> None:
+    # flash swallowed a prose line into an empty equation; basic returned it as
+    # body text, so no equation remains and the page gained content.
+    original = _score(equations=1, content_chars=100)
+    upgraded = _score(equations=0, content_chars=140)
+
+    decision = arbitrate(original, upgraded, ["empty_equation"])
+
+    assert decision.accepted is True
+    assert decision.outcome == "kept_higher"
+
+
+def test_empty_equation_filled_by_basic_wins_arbitration() -> None:
+    original = _score(equations=1, content_chars=100)
+    upgraded = _score(equations=1, nonempty_equations=1, equation_chars=40, content_chars=140)
+
+    decision = arbitrate(original, upgraded, ["empty_equation"])
+
+    assert decision.accepted is True
+    assert decision.outcome == "kept_higher"
+
+
+def test_empty_equation_placeholder_is_kept_when_upgrade_recovers_nothing() -> None:
+    original = _score(equations=1, content_chars=100)
+    upgraded = _score(equations=1, content_chars=100)
+    dropped = _score(equations=0, content_chars=100)
+
+    assert arbitrate(original, upgraded, ["empty_equation"]).outcome == "escalation_failed"
+    assert arbitrate(original, dropped, ["empty_equation"]).outcome == "escalation_failed"

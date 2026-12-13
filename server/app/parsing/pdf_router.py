@@ -593,8 +593,17 @@ class Arbitration:
 
 
 def _trigger_satisfied(triggers: frozenset[str], original: PageScore, upgraded: PageScore) -> bool:
-    if "empty_equation" in triggers and upgraded.nonempty_equations <= original.nonempty_equations:
-        if upgraded.equation_chars <= original.equation_chars:
+    if "empty_equation" in triggers:
+        # G2 can also be resolved by reclassification: flash sometimes swallows a
+        # prose line into an empty equation, and basic correctly returns it as a
+        # text block.  Accept that only when no empty equation remains and the
+        # page gained content; otherwise the placeholder must stay for diagnostics.
+        recovered = upgraded.equations == upgraded.nonempty_equations and upgraded.content_chars > original.content_chars
+        improved = (
+            upgraded.nonempty_equations > original.nonempty_equations
+            or upgraded.equation_chars > original.equation_chars
+        )
+        if not (recovered or improved):
             return False
     if triggers & {"table_caption_without_table", "empty_table", "visual_sample_table"}:
         if upgraded.nonempty_tables <= original.nonempty_tables and upgraded.table_chars <= original.table_chars:

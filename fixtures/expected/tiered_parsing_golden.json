@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "provenance": {
-    "generated_at_utc": "2026-12-12T15:07:51.610606Z",
+    "generated_at_utc": "2026-12-13T03:16:48.012590Z",
     "generator": "scripts/parse_benchmark.py --write-golden",
     "command": "server/.venv/bin/python scripts/parse_benchmark.py --write-golden",
     "versions": {
@@ -6461,13 +6461,13 @@
       ],
       "doi": "10.1371/journal.pone.0313726",
       "year": 2025,
-      "quality": "partial",
+      "quality": "good",
       "page_count": 18,
       "routing": {
-        "document_route": "native",
+        "document_route": "tiered",
         "counts": {
-          "native": 18,
-          "structured": 0,
+          "native": 17,
+          "structured": 1,
           "ocr": 0,
           "standard": 0,
           "rotated": 0,
@@ -6478,7 +6478,7 @@
           "native",
           "native",
           "native",
-          "native",
+          "structured",
           "native",
           "native",
           "native",
@@ -7489,11 +7489,10 @@
         },
         {
           "page_index": 4,
-          "text_source": "mineru_native",
-          "text_length": 3774,
+          "text_source": "mineru_basic",
+          "text_length": 3873,
           "reasons": [
-            "empty_equation",
-            "empty_equation_unverified"
+            "empty_equation"
           ],
           "blocks": [
             {
@@ -7506,10 +7505,10 @@
               "char_start": 0,
               "char_end": 8,
               "bbox": [
-                0.057,
-                0.046,
-                0.15,
-                0.061
+                0.054,
+                0.045,
+                0.154,
+                0.062
               ]
             },
             {
@@ -7522,10 +7521,10 @@
               "char_start": 9,
               "char_end": 55,
               "bbox": [
-                0.671,
-                0.049,
-                0.941,
-                0.061
+                0.666,
+                0.048,
+                0.944,
+                0.062
               ]
             },
             {
@@ -7538,10 +7537,10 @@
               "char_start": 56,
               "char_end": 68,
               "bbox": [
-                0.324,
+                0.319,
                 0.094,
-                0.446,
-                0.112
+                0.449,
+                0.113
               ]
             },
             {
@@ -7554,10 +7553,10 @@
               "char_start": 69,
               "char_end": 695,
               "bbox": [
-                0.324,
-                0.117,
-                0.94,
-                0.233
+                0.317,
+                0.118,
+                0.945,
+                0.235
               ]
             },
             {
@@ -7570,10 +7569,10 @@
               "char_start": 696,
               "char_end": 873,
               "bbox": [
-                0.324,
-                0.233,
-                0.94,
-                0.266
+                0.317,
+                0.235,
+                0.945,
+                0.268
               ]
             },
             {
@@ -7586,10 +7585,10 @@
               "char_start": 874,
               "char_end": 881,
               "bbox": [
-                0.324,
-                0.279,
-                0.395,
-                0.3
+                0.319,
+                0.281,
+                0.4,
+                0.297
               ]
             },
             {
@@ -7600,12 +7599,12 @@
               "section": "methods",
               "indexed": true,
               "char_start": 882,
-              "char_end": 1454,
+              "char_end": 1456,
               "bbox": [
-                0.324,
-                0.303,
-                0.916,
-                0.419
+                0.318,
+                0.304,
+                0.921,
+                0.418
               ]
             },
             {
@@ -7615,29 +7614,29 @@
               "kind": "text",
               "section": "methods",
               "indexed": true,
-              "char_start": 1455,
-              "char_end": 1635,
+              "char_start": 1457,
+              "char_end": 1731,
               "bbox": [
-                0.324,
-                0.418,
-                0.931,
-                0.451
+                0.318,
+                0.419,
+                0.936,
+                0.483
               ]
             },
             {
               "block_no": 8,
               "reading_order": 8,
-              "block_type": "equation",
+              "block_type": "body",
               "kind": "text",
               "section": "methods",
-              "indexed": false,
-              "char_start": 1636,
-              "char_end": 1636,
+              "indexed": true,
+              "char_start": 1732,
+              "char_end": 2403,
               "bbox": [
-                0.324,
-                0.451,
-                0.936,
-                0.484
+                0.318,
+                0.484,
+                0.944,
+                0.607
               ]
             },
             {
@@ -7647,13 +7646,13 @@
               "kind": "text",
               "section": "methods",
               "indexed": true,
-              "char_start": 1636,
-              "char_end": 2307,
+              "char_start": 2404,
+              "char_end": 2537,
               "bbox": [
-                0.324,
-                0.483,
-                0.941,
-                0.607
+                0.318,
+                0.607,
+                0.944,
+                0.631
               ]
             },
             {
@@ -7663,124 +7662,108 @@
               "kind": "text",
               "section": "methods",
               "indexed": true,
-              "char_start": 2308,
-              "char_end": 2441,
+              "char_start": 2538,
+              "char_end": 2905,
               "bbox": [
-                0.324,
-                0.607,
-                0.941,
-                0.632
+                0.318,
+                0.632,
+                0.934,
+                0.699
               ]
             },
             {
               "block_no": 11,
               "reading_order": 11,
-              "block_type": "body",
-              "kind": "text",
+              "block_type": "table_caption",
+              "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 2442,
-              "char_end": 2809,
+              "char_start": 2906,
+              "char_end": 3014,
               "bbox": [
-                0.324,
-                0.631,
-                0.93,
-                0.698
+                0.054,
+                0.723,
+                0.652,
+                0.736
               ]
             },
             {
               "block_no": 12,
               "reading_order": 12,
-              "block_type": "table_caption",
+              "block_type": "table",
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 2810,
-              "char_end": 2918,
+              "char_start": 3015,
+              "char_end": 3217,
               "bbox": [
-                0.059,
-                0.723,
-                0.649,
-                0.737
+                0.055,
+                0.737,
+                0.942,
+                0.82
               ]
             },
             {
               "block_no": 13,
               "reading_order": 13,
-              "block_type": "table",
-              "kind": "table",
+              "block_type": "body",
+              "kind": "text",
               "section": "methods",
               "indexed": true,
-              "char_start": 2919,
-              "char_end": 3577,
+              "char_start": 3218,
+              "char_end": 3746,
               "bbox": [
-                0.059,
-                0.738,
-                0.941,
-                0.867
+                0.054,
+                0.829,
+                0.943,
+                0.881
               ]
             },
             {
               "block_no": 14,
               "reading_order": 14,
-              "block_type": "table",
-              "kind": "table",
+              "block_type": "body",
+              "kind": "text",
               "section": "methods",
               "indexed": true,
-              "char_start": 3578,
-              "char_end": 3647,
+              "char_start": 3747,
+              "char_end": 3796,
               "bbox": [
-                0.059,
-                0.867,
-                0.941,
-                0.881
+                0.055,
+                0.886,
+                0.325,
+                0.9
               ]
             },
             {
               "block_no": 15,
               "reading_order": 15,
-              "block_type": "body",
+              "block_type": "footer",
               "kind": "text",
               "section": "methods",
-              "indexed": true,
-              "char_start": 3648,
-              "char_end": 3697,
+              "indexed": false,
+              "char_start": 3797,
+              "char_end": 3866,
               "bbox": [
-                0.059,
-                0.887,
-                0.322,
-                0.9
+                0.055,
+                0.944,
+                0.473,
+                0.958
               ]
             },
             {
               "block_no": 16,
               "reading_order": 16,
-              "block_type": "footer",
-              "kind": "text",
-              "section": "methods",
-              "indexed": false,
-              "char_start": 3698,
-              "char_end": 3767,
-              "bbox": [
-                0.059,
-                0.944,
-                0.47,
-                0.958
-              ]
-            },
-            {
-              "block_no": 17,
-              "reading_order": 17,
               "block_type": "page_number",
               "kind": "text",
               "section": "methods",
               "indexed": false,
-              "char_start": 3768,
-              "char_end": 3774,
+              "char_start": 3867,
+              "char_end": 3873,
               "bbox": [
-                0.91,
+                0.906,
                 0.945,
-                0.941,
+                0.944,
                 0.957
               ]
             }
