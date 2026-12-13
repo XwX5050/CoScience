@@ -372,3 +372,96 @@ def test_unavailable_standard_never_replaces_failed_fast(monkeypatch) -> None:
     assert "fallback" not in parsed["routing"]["fidelity"]
     failure = _fidelity_failure(parsed, "doc_test")
     assert failure is not None and failure.code == "PARSE_FIDELITY_FAILED"
+
+
+def test_standard_cannot_hide_a_fast_failed_page_as_unavailable(monkeypatch) -> None:
+    import app.parsing.mineru_adapter as adapter
+    from app.services.documents_persist import _fidelity_failure
+
+    calls: list[bool] = []
+
+    def fake_parse_tiered(probes, probe_failed, page_count, page_sizes, executor, *, force_standard: bool = False):
+        calls.append(force_standard)
+        pages = []
+        for index in range(page_count):
+            text = ""
+            text_source = "unavailable"
+            if index == 0:
+                text = "healthy page body"
+                text_source = "mineru_standard" if force_standard else "mineru_native"
+            elif index == 1 and not force_standard:
+                text = "fast failed page body"
+                text_source = "mineru_native"
+            pages.append(
+                {
+                    "page_index": index,
+                    "width": 612.0,
+                    "height": 792.0,
+                    "rotation": 0,
+                    "text": text,
+                    "text_source": text_source,
+                    "blocks": [],
+                }
+            )
+        if force_standard:
+            routes = ["standard" if index == 0 else "unavailable" for index in range(page_count)]
+            fidelity = {
+                "status": "passed",
+                "score": 1.0,
+                "source_pages": 1,
+                "failed_pages": [],
+                "reason_counts": {},
+                "metrics": [
+                    {
+                        "page_index": 0,
+                        "word_boundary": 1.0,
+                        "text_recall": 1.0,
+                        "table_recall": None,
+                        "table_rows": [0, 0],
+                        "table_columns": [0, 0],
+                        "reasons": [],
+                    }
+                ],
+            }
+        else:
+            routes = ["native" if index < 2 else "unavailable" for index in range(page_count)]
+            fidelity = {
+                "status": "failed",
+                "score": 0.5,
+                "source_pages": 2,
+                "failed_pages": [1],
+                "reason_counts": {"text_loss": 1},
+                "metrics": [
+                    {
+                        "page_index": 0,
+                        "word_boundary": 1.0,
+                        "text_recall": 1.0,
+                        "table_recall": None,
+                        "table_rows": [0, 0],
+                        "table_columns": [0, 0],
+                        "reasons": [],
+                    },
+                    {
+                        "page_index": 1,
+                        "word_boundary": 0.5,
+                        "text_recall": 0.5,
+                        "table_recall": None,
+                        "table_rows": [0, 0],
+                        "table_columns": [0, 0],
+                        "reasons": ["text_loss"],
+                    },
+                ],
+            }
+        routing = {"version": "tiered-1", "adapter_version": "4.2.3-adapter-6", "fidelity": fidelity}
+        return pages, routes, routing, {"quality": "partial", "text_layer_ratio": 0.5}
+
+    monkeypatch.setattr(adapter, "_parse_tiered", fake_parse_tiered)
+    entry = next(item for item in SOURCES if item["paper_no"] == "P1")
+    parsed = parse_pdf_file(str(OPEN_PAPERS / entry["file"]))
+
+    assert calls == [False, True]
+    assert parsed["routing"]["fidelity"]["status"] == "failed"
+    assert "fallback" not in parsed["routing"]["fidelity"]
+    assert parsed["pages"][1]["text"] == "fast failed page body"
+    failure = _fidelity_failure(parsed, "doc_test")
+    assert failure is not None and failure.code == "PARSE_FIDELITY_FAILED"

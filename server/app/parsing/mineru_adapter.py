@@ -258,19 +258,41 @@ def _block_records(block: Mapping[str, Any]) -> list[AdapterRecord]:
     return [AdapterRecord(parent_type, text, bbox, not valid)]
 
 
+def _chunk_table_text(text: str, limit: int = 700) -> list[str]:
+    """Split table text at row boundaries so tabs/rows are never merged."""
+    lines = text.splitlines()
+    chunks: list[str] = []
+    buffer: list[str] = []
+    size = 0
+    for line in lines:
+        if buffer and size + len(line) + 1 > limit:
+            chunks.append("\n".join(buffer))
+            buffer = []
+            size = 0
+        buffer.append(line)
+        size += len(line) + 1
+    if buffer:
+        chunks.append("\n".join(buffer))
+    return chunks
+
+
 def _chunk_record(record: AdapterRecord) -> list[AdapterRecord]:
     if not record.text.strip():
         return [record]
-    bbox = record.bbox
-    paragraph = {"text": record.text, "x0": bbox[0], "top": bbox[1], "x1": bbox[2], "bottom": bbox[3]}
-    chunks = _chunk_paragraph(paragraph)
-    if len(chunks) <= 1:
+    if record.native_type == "table_body":
+        texts = _chunk_table_text(record.text)
+    else:
+        bbox = record.bbox
+        paragraph = {"text": record.text, "x0": bbox[0], "top": bbox[1], "x1": bbox[2], "bottom": bbox[3]}
+        texts = [chunk["text"] for chunk in _chunk_paragraph(paragraph)]
+    if len(texts) <= 1:
         return [record]
-    total = sum(len(chunk["text"]) for chunk in chunks) or 1
+    bbox = record.bbox
+    total = sum(len(text) for text in texts) or 1
     result: list[AdapterRecord] = []
     offset = 0
-    for chunk in chunks:
-        length = len(chunk["text"])
+    for text in texts:
+        length = len(text)
         start = bbox[1] + (bbox[3] - bbox[1]) * offset / total
         offset += length
         end = bbox[1] + (bbox[3] - bbox[1]) * offset / total
@@ -278,7 +300,7 @@ def _chunk_record(record: AdapterRecord) -> list[AdapterRecord]:
         result.append(
             AdapterRecord(
                 native_type=record.native_type,
-                text=chunk["text"],
+                text=text,
                 bbox=chunk_bbox,
                 bbox_invalid=record.bbox_invalid or not valid,
                 section=record.section,

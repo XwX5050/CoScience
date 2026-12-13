@@ -41,6 +41,9 @@ def _body(text: str) -> list[dict]:
     return [{"block_type": "body", "kind": "text", "text": text}]
 
 
+_TABLE_BBOX = [0.05, 0.1, 0.95, 0.3]
+
+
 def test_word_glue_fails_but_spacing_passes() -> None:
     source = (
         "datasets with up to 10,000 samples and 500 features were used in the experiment "
@@ -121,6 +124,7 @@ def test_table_shape_requires_kind_table_and_real_columns() -> None:
         "blocks": [
             {
                 "type": "table",
+                "bbox": _TABLE_BBOX,
                 "content": [
                     {
                         "type": "table_body",
@@ -130,11 +134,11 @@ def test_table_shape_requires_kind_table_and_real_columns() -> None:
             }
         ]
     }
-    flattened = _page("Model k Spiking 1", [{"block_type": "table", "kind": "table", "text": "Model k Spiking 1"}])
+    flattened = _page("Model k Spiking 1", [{"block_type": "table", "kind": "table", "bbox": _TABLE_BBOX, "text": "Model k Spiking 1"}])
     report = evaluate_fidelity([flattened], [_probe("Model k Spiking 1")], {0: raw}, ["native"])
     assert "table_structure" in report.pages[0].reasons
 
-    tabbed = _page("Model\tk\nSpiking\t1", [{"block_type": "table", "kind": "table", "text": "Model\tk\nSpiking\t1"}])
+    tabbed = _page("Model\tk\nSpiking\t1", [{"block_type": "table", "kind": "table", "bbox": _TABLE_BBOX, "text": "Model\tk\nSpiking\t1"}])
     passed = evaluate_fidelity([tabbed], [_probe("Model k Spiking 1")], {0: raw}, ["native"])
     assert passed.status == "passed"
 
@@ -144,6 +148,7 @@ def test_table_text_without_kind_table_does_not_count_as_structure() -> None:
         "blocks": [
             {
                 "type": "table",
+                "bbox": _TABLE_BBOX,
                 "content": [
                     {
                         "type": "table_body",
@@ -166,8 +171,8 @@ def test_table_caption_does_not_inflate_table_shape() -> None:
 
 
 def test_table_parent_html_content_is_expected_table() -> None:
-    raw = {"blocks": [{"type": "table", "content": "<table><tr><td>Model</td><td>k</td></tr><tr><td>Spiking</td><td>1</td></tr></table>"}]}
-    page = _page("Model\tk\nSpiking\t1", [{"block_type": "table", "kind": "table", "text": "Model\tk\nSpiking\t1"}])
+    raw = {"blocks": [{"type": "table", "bbox": _TABLE_BBOX, "content": "<table><tr><td>Model</td><td>k</td></tr><tr><td>Spiking</td><td>1</td></tr></table>"}]}
+    page = _page("Model\tk\nSpiking\t1", [{"block_type": "table", "kind": "table", "bbox": _TABLE_BBOX, "text": "Model\tk\nSpiking\t1"}])
     report = evaluate_fidelity([page], [_probe("Model k Spiking 1")], {0: raw}, ["native"])
     assert report.status == "passed"
 
@@ -434,9 +439,13 @@ def test_single_equation_without_a_bbox_is_unverified() -> None:
 @pytest.mark.parametrize(("expected_rows", "found_rows"), [(2, 1), (3, 2), (4, 3)])
 def test_table_row_threshold_is_not_floored(expected_rows: int, found_rows: int) -> None:
     html = "".join(f"<tr><td>r{index}</td><td>{index}</td></tr>" for index in range(expected_rows))
-    raw = {"blocks": [{"type": "table", "content": [{"type": "table_body", "content": f"<table>{html}</table>"}]}]}
+    raw = {
+        "blocks": [
+            {"type": "table", "bbox": _TABLE_BBOX, "content": [{"type": "table_body", "content": f"<table>{html}</table>"}]}
+        ]
+    }
     found_text = "\n".join(f"r{index}\t{index}" for index in range(found_rows))
-    page = _page(found_text, [{"block_type": "table", "kind": "table", "text": found_text}])
+    page = _page(found_text, [{"block_type": "table", "kind": "table", "bbox": _TABLE_BBOX, "text": found_text}])
     report = evaluate_fidelity([page], [_probe("r 0 r 1 r 2 r 3")], {0: raw}, ["native"])
     assert "table_structure" in report.pages[0].reasons
 
@@ -446,13 +455,129 @@ def test_two_row_table_with_one_row_fails_even_when_token_recall_is_none() -> No
         "blocks": [
             {
                 "type": "table",
+                "bbox": _TABLE_BBOX,
                 "content": [
                     {"type": "table_body", "content": "<table><tr><td>A</td><td>1</td></tr><tr><td>B</td><td>2</td></tr></table>"}
                 ],
             }
         ]
     }
-    page = _page("A\t1", [{"block_type": "table", "kind": "table", "text": "A\t1"}])
+    page = _page("A\t1", [{"block_type": "table", "kind": "table", "bbox": _TABLE_BBOX, "text": "A\t1"}])
     report = evaluate_fidelity([page], [_probe("A 1 B 2")], {0: raw}, ["native"])
     assert report.pages[0].table_recall is None
     assert "table_structure" in report.pages[0].reasons
+
+
+def test_natural_language_line_with_two_commands_is_not_whole_line_masked() -> None:
+    from app.parsing.fidelity import _looks_like_formula_line, _mask_formula_lines
+
+    line = "where \\alpha and \\beta control learning rates"
+    assert not _looks_like_formula_line(line)
+    masked = _mask_formula_lines(line)
+    assert "where" in masked
+    assert "control learning rates" in masked
+    assert "alpha" not in masked
+
+
+def test_loss_of_a_natural_line_with_two_commands_still_fails() -> None:
+    body = (
+        "participants completed the main experiment and the results were compared "
+        "across all conditions for every participant within the research study"
+    )
+    lost = "where \\alpha and \\beta control learning rates"
+    report = evaluate_fidelity(
+        [_page(body, _body(body))],
+        [_probe(f"{body}\n{lost}")],
+        {0: {"blocks": []}},
+        ["native"],
+    )
+    assert "text_loss" in report.pages[0].reasons
+
+
+def test_one_flattened_row_in_a_table_fails_structure() -> None:
+    raw = {
+        "blocks": [
+            {
+                "type": "table",
+                "bbox": _TABLE_BBOX,
+                "content": [
+                    {"type": "table_body", "content": "<table><tr><td>A</td><td>1</td></tr><tr><td>B</td><td>2</td></tr></table>"}
+                ],
+            }
+        ]
+    }
+    page = _page(
+        "A\t1\nB 2",
+        [{"block_type": "table", "kind": "table", "bbox": _TABLE_BBOX, "text": "A\t1\nB 2"}],
+    )
+    report = evaluate_fidelity([page], [_probe("A 1 B 2")], {0: raw}, ["native"])
+    assert report.pages[0].table_recall is None
+    assert "table_structure" in report.pages[0].reasons
+
+
+def test_a_flattened_second_table_is_not_compensated_by_the_first() -> None:
+    first = [0.05, 0.1, 0.45, 0.3]
+    second = [0.55, 0.1, 0.95, 0.3]
+    raw = {
+        "blocks": [
+            {
+                "type": "table",
+                "bbox": first,
+                "content": [{"type": "table_body", "content": "<table><tr><td>A</td><td>1</td></tr><tr><td>B</td><td>2</td></tr></table>"}],
+            },
+            {
+                "type": "table",
+                "bbox": second,
+                "content": [{"type": "table_body", "content": "<table><tr><td>C</td><td>3</td></tr><tr><td>D</td><td>4</td></tr></table>"}],
+            },
+        ]
+    }
+    page = _page(
+        "A\t1\nB\t2\nC 3\nD 4",
+        [
+            {"block_type": "table", "kind": "table", "bbox": first, "text": "A\t1\nB\t2"},
+            {"block_type": "table", "kind": "table", "bbox": second, "text": "C 3\nD 4"},
+        ],
+    )
+    report = evaluate_fidelity([page], [_probe("A 1 B 2 C 3 D 4")], {0: raw}, ["native"])
+    assert "table_structure" in report.pages[0].reasons
+
+
+def test_table_mapping_without_reliable_geometry_is_unverified() -> None:
+    raw = {
+        "blocks": [
+            {
+                "type": "table",
+                "bbox": [0.05, 0.1, 0.45, 0.3],
+                "content": [{"type": "table_body", "content": "<table><tr><td>A</td><td>1</td></tr><tr><td>B</td><td>2</td></tr></table>"}],
+            }
+        ]
+    }
+    page = _page(
+        "A\t1\nB\t2",
+        [{"block_type": "table", "kind": "table", "bbox": [0.55, 0.5, 0.95, 0.9], "text": "A\t1\nB\t2"}],
+    )
+    report = evaluate_fidelity([page], [_probe("A 1 B 2")], {0: raw}, ["native"])
+    assert report.status == "unverified"
+    assert "geometry_unverified" in report.pages[0].reasons
+
+
+def test_plain_table_body_row_count_does_not_guess_columns() -> None:
+    raw = {
+        "blocks": [
+            {
+                "type": "image",
+                "bbox": [0.05, 0.1, 0.95, 0.3],
+                "content": [
+                    {"type": "image_caption", "content": [{"type": "text", "content": "Table 1. Fit."}]},
+                    {"type": "image_body", "bbox": [0.05, 0.1, 0.95, 0.3], "content": "Model\nSpiking 1 4319.86"},
+                ],
+            }
+        ]
+    }
+    page = _page(
+        "Model\nSpiking 1 4319.86",
+        [{"block_type": "table", "kind": "table", "bbox": [0.05, 0.1, 0.95, 0.3], "text": "Model\nSpiking 1 4319.86"}],
+    )
+    report = evaluate_fidelity([page], [_probe("Model Spiking 1 4319.86")], {0: raw}, ["native"])
+    assert report.status == "passed"

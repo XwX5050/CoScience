@@ -17,7 +17,7 @@ from typing import Any
 
 from .pdf_probe import PageProbe
 from .pdf_router import TABLE_CAPTION_TEXT
-from .table_text import html_table_text, looks_like_table_body
+from .table_text import html_table_rows, html_table_text, looks_like_table_body
 
 MIN_SOURCE_WORDS = 20
 MIN_SOURCE_TOKENS = 30
@@ -154,45 +154,52 @@ def _missing_examples(source: str, body_texts: Sequence[str], formula: str) -> t
     return examples[:5], total_missing
 
 
-def _expected_table(raw_page: Mapping[str, Any]) -> tuple[str, bool]:
-    parts: list[str] = []
-    has_html_columns = False
+def _table_value(value: Any) -> tuple[str, tuple[tuple[str, ...], ...], bool]:
+    """Return (text, cell rows, has_html_columns) for one raw table body."""
+    if isinstance(value, str) and "<table" in value.lower():
+        raw_rows = html_table_rows(value)
+        rows = tuple(tuple(cell for cell in row) for row in raw_rows)
+        text = "\n".join("\t".join(row) for row in raw_rows)
+        return text, rows, bool(rows)
+    text = _plain(value).strip()
+    rows = tuple((line.strip(),) for line in text.splitlines() if line.strip())
+    return text, rows, False
+
+
+def _expected_tables(raw_page: Mapping[str, Any]) -> tuple[ExpectedTable, ...]:
+    tables: list[ExpectedTable] = []
     for block in raw_page.get("blocks") or []:
-        if not isinstance(block, Mapping) or block.get("type") not in {"image", "chart", "table"}:
+        if not isinstance(block, Mapping):
             continue
-        content = block.get("content")
-        if block.get("type") == "table" and isinstance(content, str):
-            text = html_table_text(content)
-            if text.strip():
-                parts.append(text)
-                has_html_columns = True
-            continue
-        children = [child for child in (content or []) if isinstance(child, Mapping)]
-        caption_is_table = any(
-            child.get("type") in {"image_caption", "chart_caption", "table_caption"}
-            and TABLE_CAPTION_TEXT.match(_plain(child.get("content")))
-            for child in children
-        )
-        for child in children:
-            child_type = str(child.get("type") or "")
-            raw = child.get("content")
-            if child_type == "table_body":
-                if isinstance(raw, str) and "<table" in raw.lower():
-                    text = html_table_text(raw)
-                    has_html_columns = True
-                else:
-                    text = _plain(raw)
+        block_type = block.get("type")
+        parent_bbox = _valid_region(block.get("bbox"))
+        if block_type == "table":
+            content = block.get("content")
+            if isinstance(content, str):
+                text, rows, has_html = _table_value(content)
                 if text.strip():
-                    parts.append(text)
-            elif child_type in {"image_body", "chart_body"} and caption_is_table:
-                if isinstance(raw, str) and "<table" in raw.lower():
-                    text = html_table_text(raw)
-                    has_html_columns = True
-                else:
-                    text = _plain(raw)
-                if text.strip():
-                    parts.append(text)
-    return "\n".join(parts), has_html_columns
+                    tables.append(ExpectedTable(text, rows, has_html, parent_bbox))
+                continue
+            for child in _raw_children(block):
+                if child.get("type") != "table_body":
+                    continue
+                text, rows, has_html = _table_value(child.get("content"))
+                if not text.strip():
+                    continue
+                anchor = _valid_region(child.get("bbox")) or parent_bbox
+                tables.append(ExpectedTable(text, rows, has_html, anchor))
+        elif block_type in {"image", "chart"}:
+            if not _is_table_figure(block):
+                continue
+            for child in _raw_children(block):
+                if child.get("type") not in {"image_body", "chart_body"}:
+                    continue
+                text, rows, has_html = _table_value(child.get("content"))
+                if not text.strip():
+                    continue
+                anchor = _valid_region(child.get("bbox")) or parent_bbox
+                tables.append(ExpectedTable(text, rows, has_html, anchor))
+    return tuple(tables)
 
 
 def _shape(text: str) -> tuple[int, int]:
@@ -212,6 +219,102 @@ def _page_table_shape(blocks: Sequence[Mapping[str, Any]]) -> tuple[int, int]:
         rows += block_rows
         columns = max(columns, block_columns)
     return rows, columns
+
+
+def _region_overlap_ratio(
+    left: tuple[float, float, float, float], right: tuple[float, float, float, float]
+) -> float:
+    width = max(0.0, min(left[2], right[2]) - max(left[0], right[0]))
+    height = max(0.0, min(left[3], right[3]) - max(left[1], right[1]))
+    overlap = width * height
+    smaller = min((left[2] - left[0]) * (left[3] - left[1]), (right[2] - right[0]) * (right[3] - right[1]))
+    return overlap / smaller if smaller > 0 else 0.0
+
+
+def _table_blocks_in_anchor(
+    blocks: Sequence[Mapping[str, Any]], anchor: tuple[float, float, float, float]
+) -> list[Mapping[str, Any]] | None:
+    group: list[Mapping[str, Any]] = []
+    margin = 0.01
+    for block in blocks:
+        bbox = _valid_region(block.get("bbox"))
+        if bbox is None:
+            return None
+        centre_x = (bbox[0] + bbox[2]) / 2
+        centre_y = (bbox[1] + bbox[3]) / 2
+        if (
+            anchor[0] - margin <= centre_x <= anchor[2] + margin
+            and anchor[1] - margin <= centre_y <= anchor[3] + margin
+        ):
+            group.append(block)
+    return group or None
+
+
+def _cell_norm(text: str) -> str:
+    return " ".join(str(text).split()).casefold()
+
+
+def _html_rows_present(rows: Sequence[Sequence[str]], lines: Sequence[str]) -> bool:
+    cursor = 0
+    for row in rows:
+        wanted = [_cell_norm(cell) for cell in row]
+        found = False
+        for index in range(cursor, len(lines)):
+            cells = [_cell_norm(cell) for cell in lines[index].split("\t")]
+            if cells == wanted:
+                cursor = index + 1
+                found = True
+                break
+        if not found:
+            return False
+    return True
+
+
+def _table_structure_reason(
+    tables: Sequence[ExpectedTable], blocks: Sequence[Mapping[str, Any]]
+) -> str | None:
+    """Per-table column/row structure; never let tables compensate each other."""
+    if not tables:
+        return None
+    anchors = [table.anchor for table in tables if table.anchor is not None]
+    for index, left in enumerate(anchors):
+        for right in anchors[index + 1 :]:
+            if _region_overlap_ratio(left, right) > 0.5:
+                return "geometry_unverified"
+    final_blocks = [
+        block
+        for block in blocks
+        if block.get("kind") == "table"
+        and block.get("block_type") == "table"
+        and str(block.get("text") or "").strip()
+    ]
+    if not final_blocks:
+        # The expected table is present in the source but no table body block
+        # survived; this is structure loss, not merely uncertain geometry.
+        return "table_structure"
+    for table in tables:
+        if table.anchor is None:
+            return "geometry_unverified"
+        group = _table_blocks_in_anchor(final_blocks, table.anchor)
+        if group is None:
+            return "geometry_unverified"
+        if table.has_html_columns:
+            lines = [
+                line
+                for block in group
+                for line in str(block.get("text") or "").splitlines()
+                if line.strip()
+            ]
+            if not _html_rows_present(table.rows, lines):
+                return "table_structure"
+        else:
+            found_rows = sum(
+                len([line for line in str(block.get("text") or "").splitlines() if line.strip()])
+                for block in group
+            )
+            if table.rows and found_rows < len(table.rows) * MIN_TABLE_SHAPE:
+                return "table_structure"
+    return None
 
 
 def _raw_children(block: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -318,17 +421,25 @@ def _valid_char_box(value: Any) -> tuple[float, float, float, float] | None:
 
 
 def _looks_like_formula_line(text: str) -> bool:
-    """A whole source line that is a formula, not prose containing one symbol."""
+    """A whole source line that is a formula, not prose containing formula spans.
+
+    Two LaTeX commands in a natural-language clause must not hide the clause:
+    any prose word outside the explicit spans keeps the line as text and only
+    the spans are blanked.
+    """
     stripped = (text or "").strip()
     if not stripped:
         return False
-    words = _words(stripped)
-    if _SENTENCE_END.search(stripped) and len(words) >= 8:
+    spans = list(_INLINE_FORMULA.finditer(stripped))
+    if not spans:
         return False
-    markers = len(_LATEX.findall(stripped)) + len(re.findall(r"\\tag\s*\{", stripped))
+    remainder = _INLINE_FORMULA.sub(" ", stripped)
+    if _words(remainder):
+        return False
+    covered = sum(match.end() - match.start() for match in spans) / len(stripped)
     symbols = sum(1 for char in stripped if char in _MATH_CHARS)
     ratio = symbols / max(1, len(stripped))
-    return markers >= 2 or (markers >= 1 and ratio >= 0.10) or ratio >= 0.25
+    return covered >= 0.5 or ratio >= 0.10 or symbols >= 2
 
 
 def _blank(text: str) -> str:
@@ -378,6 +489,14 @@ def _masked_source(probe: PageProbe, regions: Sequence[tuple[float, float, float
         if any(rx0 <= centre_x <= rx1 and ry0 <= centre_y <= ry1 for rx0, ry0, rx1, ry1 in regions):
             chars[index] = " "
     return "".join(chars), True
+
+
+@dataclass(frozen=True)
+class ExpectedTable:
+    text: str
+    rows: tuple[tuple[str, ...], ...]
+    has_html_columns: bool
+    anchor: tuple[float, float, float, float] | None
 
 
 @dataclass(frozen=True)
@@ -462,8 +581,13 @@ def evaluate_fidelity(
         raw = raw_by_page.get(probe.page_index) or {}
         regions, mask_reliable = _source_masks(raw)
         source_text, masked_ok = _masked_source(probe, regions)
-        table_text, table_has_html_columns = _expected_table(raw)
-        expected_rows, expected_columns = _shape(table_text)
+        expected_tables = _expected_tables(raw)
+        table_text = "\n".join(table.text for table in expected_tables)
+        expected_rows = sum(len(table.rows) for table in expected_tables)
+        expected_columns = max(
+            (max((len(row) for row in table.rows), default=0) for table in expected_tables if table.has_html_columns),
+            default=0,
+        )
         found_rows, found_columns = _page_table_shape(blocks)
         reasons: list[str] = []
         geometry_unverified = (not mask_reliable) or (bool(regions) and not masked_ok)
@@ -490,10 +614,11 @@ def evaluate_fidelity(
                 table_recall = sum(1 for token in table_tokens if token in body_tokens) / len(table_tokens)
                 if table_recall < MIN_TABLE_RECALL:
                     reasons.append("table_loss")
-        if expected_rows >= 2 and found_rows < expected_rows * MIN_TABLE_SHAPE:
+        structure_reason = _table_structure_reason(expected_tables, blocks)
+        if structure_reason == "table_structure":
             reasons.append("table_structure")
-        elif table_has_html_columns and expected_columns >= 2 and found_columns < 2:
-            reasons.append("table_structure")
+        elif structure_reason == "geometry_unverified" and "geometry_unverified" not in reasons:
+            reasons.append("geometry_unverified")
 
         if boundary is None and recall is None and table_recall is None and not table_text and not reasons:
             continue
@@ -535,8 +660,41 @@ def fidelity_rank(payload: Mapping[str, Any]) -> tuple[int, int, float]:
     return (status_rank, failed, -score)
 
 
+def _standard_covers_failed_pages(fast: Mapping[str, Any], standard: Mapping[str, Any]) -> bool:
+    """Every fast-failed page must be evaluated and pass in the standard result.
+
+    A page that the standard parse skips as unavailable/ocr/rotated has no
+    metric; that is not an improvement and must never let the fallback replace
+    the failed fast result.
+    """
+    failed_pages = [
+        page
+        for page in (fast.get("failed_pages") or [])
+        if isinstance(page, int) and not isinstance(page, bool)
+    ]
+    if not failed_pages:
+        return True
+    metrics = {
+        metric.get("page_index"): metric
+        for metric in (standard.get("metrics") or [])
+        if isinstance(metric, Mapping)
+    }
+    for page in failed_pages:
+        metric = metrics.get(page)
+        if not isinstance(metric, Mapping):
+            return False
+        reasons = metric.get("reasons")
+        if not isinstance(reasons, list) or reasons:
+            return False
+    return True
+
+
 def choose_fidelity_candidate(fast: Mapping[str, Any], standard: Mapping[str, Any]) -> str:
-    return "standard" if fidelity_rank(standard) < fidelity_rank(fast) else "fast"
+    if fidelity_rank(standard) >= fidelity_rank(fast):
+        return "fast"
+    if not _standard_covers_failed_pages(fast, standard):
+        return "fast"
+    return "standard"
 
 
 __all__ = [

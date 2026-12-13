@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "provenance": {
-    "generated_at_utc": "2026-12-13T12:31:21.165162Z",
+    "generated_at_utc": "2026-12-13T14:51:11.690012Z",
     "generator": "scripts/parse_benchmark.py --write-golden",
     "command": "server/.venv/bin/python scripts/parse_benchmark.py --write-golden",
     "versions": {
@@ -8506,12 +8506,12 @@
               "section": "methods",
               "indexed": true,
               "char_start": 171,
-              "char_end": 842,
+              "char_end": 366,
               "bbox": [
                 0.324,
                 0.11,
                 0.941,
-                0.299
+                0.165
               ]
             },
             {
@@ -8521,11 +8521,11 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 843,
+              "char_start": 367,
               "char_end": 955,
               "bbox": [
                 0.324,
-                0.299,
+                0.165,
                 0.941,
                 0.331
               ]
@@ -9122,12 +9122,12 @@
               "section": "methods",
               "indexed": true,
               "char_start": 171,
-              "char_end": 858,
+              "char_end": 404,
               "bbox": [
                 0.324,
                 0.123,
                 0.941,
-                0.31
+                0.186
               ]
             },
             {
@@ -9137,11 +9137,11 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 859,
+              "char_start": 405,
               "char_end": 980,
               "bbox": [
                 0.324,
-                0.31,
+                0.186,
                 0.941,
                 0.343
               ]
@@ -20759,17 +20759,65 @@
               "section": "methods",
               "indexed": true,
               "char_start": 1633,
-              "char_end": 3302,
+              "char_end": 2033,
               "bbox": [
                 0.059,
                 0.471,
                 0.761,
-                0.857
+                0.564
               ]
             },
             {
               "block_no": 8,
               "reading_order": 8,
+              "block_type": "table",
+              "kind": "table",
+              "section": "methods",
+              "indexed": true,
+              "char_start": 2034,
+              "char_end": 2459,
+              "bbox": [
+                0.059,
+                0.564,
+                0.761,
+                0.662
+              ]
+            },
+            {
+              "block_no": 9,
+              "reading_order": 9,
+              "block_type": "table",
+              "kind": "table",
+              "section": "methods",
+              "indexed": true,
+              "char_start": 2460,
+              "char_end": 2771,
+              "bbox": [
+                0.059,
+                0.662,
+                0.761,
+                0.734
+              ]
+            },
+            {
+              "block_no": 10,
+              "reading_order": 10,
+              "block_type": "table",
+              "kind": "table",
+              "section": "methods",
+              "indexed": true,
+              "char_start": 2772,
+              "char_end": 3302,
+              "bbox": [
+                0.059,
+                0.734,
+                0.761,
+                0.857
+              ]
+            },
+            {
+              "block_no": 11,
+              "reading_order": 11,
               "block_type": "table_caption",
               "kind": "table",
               "section": "methods",
@@ -20784,8 +20832,8 @@
               ]
             },
             {
-              "block_no": 9,
-              "reading_order": 9,
+              "block_no": 12,
+              "reading_order": 12,
               "block_type": "table_footnote",
               "kind": "table",
               "section": "methods",
@@ -20800,8 +20848,8 @@
               ]
             },
             {
-              "block_no": 10,
-              "reading_order": 10,
+              "block_no": 13,
+              "reading_order": 13,
               "block_type": "footer",
               "kind": "text",
               "section": "methods",
@@ -20816,8 +20864,8 @@
               ]
             },
             {
-              "block_no": 11,
-              "reading_order": 11,
+              "block_no": 14,
+              "reading_order": 14,
               "block_type": "page_number",
               "kind": "text",
               "section": "methods",
@@ -21001,12 +21049,12 @@
               "section": "methods",
               "indexed": true,
               "char_start": 10,
-              "char_end": 564,
+              "char_end": 550,
               "bbox": [
                 0.061,
                 0.123,
                 0.921,
-                0.178
+                0.177
               ]
             },
             {
@@ -21016,13 +21064,13 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 565,
-              "char_end": 937,
+              "char_start": 551,
+              "char_end": 1323,
               "bbox": [
                 0.061,
-                0.178,
+                0.177,
                 0.921,
-                0.216
+                0.254
               ]
             },
             {
@@ -21032,13 +21080,13 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 938,
-              "char_end": 1538,
+              "char_start": 1324,
+              "char_end": 1801,
               "bbox": [
                 0.061,
-                0.216,
+                0.254,
                 0.921,
-                0.276
+                0.302
               ]
             },
             {
@@ -21048,13 +21096,13 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 1539,
-              "char_end": 2194,
+              "char_start": 1802,
+              "char_end": 2559,
               "bbox": [
                 0.061,
-                0.276,
+                0.302,
                 0.921,
-                0.341
+                0.377
               ]
             },
             {
@@ -21064,13 +21112,13 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 2195,
-              "char_end": 2831,
+              "char_start": 2560,
+              "char_end": 3028,
               "bbox": [
                 0.061,
-                0.341,
+                0.377,
                 0.921,
-                0.405
+                0.424
               ]
             },
             {
@@ -21080,13 +21128,13 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 2832,
-              "char_end": 3453,
+              "char_start": 3029,
+              "char_end": 3438,
               "bbox": [
                 0.061,
-                0.405,
+                0.424,
                 0.921,
-                0.467
+                0.465
               ]
             },
             {
@@ -21096,11 +21144,11 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 3454,
+              "char_start": 3439,
               "char_end": 3818,
               "bbox": [
                 0.061,
-                0.467,
+                0.465,
                 0.921,
                 0.503
               ]
@@ -21315,12 +21363,12 @@
               "section": "methods",
               "indexed": true,
               "char_start": 10,
-              "char_end": 673,
+              "char_end": 68,
               "bbox": [
                 0.058,
                 0.122,
                 0.92,
-                0.187
+                0.128
               ]
             },
             {
@@ -21330,11 +21378,11 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 674,
+              "char_start": 69,
               "char_end": 1079,
               "bbox": [
                 0.058,
-                0.187,
+                0.128,
                 0.92,
                 0.226
               ]
@@ -21363,12 +21411,12 @@
               "section": "methods",
               "indexed": true,
               "char_start": 1405,
-              "char_end": 2031,
+              "char_end": 1928,
               "bbox": [
                 0.058,
                 0.258,
                 0.92,
-                0.319
+                0.309
               ]
             },
             {
@@ -21378,11 +21426,11 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 2032,
+              "char_start": 1929,
               "char_end": 2697,
               "bbox": [
                 0.058,
-                0.319,
+                0.309,
                 0.92,
                 0.384
               ]
@@ -21395,12 +21443,12 @@
               "section": "methods",
               "indexed": true,
               "char_start": 2698,
-              "char_end": 3342,
+              "char_end": 3127,
               "bbox": [
                 0.058,
                 0.384,
                 0.92,
-                0.448
+                0.426
               ]
             },
             {
@@ -21410,13 +21458,13 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 3343,
-              "char_end": 4023,
+              "char_start": 3128,
+              "char_end": 3577,
               "bbox": [
                 0.058,
-                0.448,
+                0.426,
                 0.92,
-                0.514
+                0.47
               ]
             },
             {
@@ -21426,11 +21474,11 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 4024,
+              "char_start": 3578,
               "char_end": 4085,
               "bbox": [
                 0.058,
-                0.514,
+                0.47,
                 0.92,
                 0.52
               ]
@@ -21616,7 +21664,7 @@
         {
           "page_index": 7,
           "text_source": "mineru_basic",
-          "text_length": 3383,
+          "text_length": 3394,
           "reasons": [
             "visual_sample_table"
           ],
@@ -21661,12 +21709,12 @@
               "section": "methods",
               "indexed": true,
               "char_start": 12,
-              "char_end": 694,
+              "char_end": 643,
               "bbox": [
                 0.062,
                 0.144,
                 0.701,
-                0.269
+                0.259
               ]
             },
             {
@@ -21676,13 +21724,13 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 695,
-              "char_end": 1386,
+              "char_start": 644,
+              "char_end": 1272,
               "bbox": [
                 0.062,
-                0.269,
+                0.259,
                 0.701,
-                0.396
+                0.373
               ]
             },
             {
@@ -21692,11 +21740,11 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 1387,
-              "char_end": 1464,
+              "char_start": 1273,
+              "char_end": 1475,
               "bbox": [
                 0.062,
-                0.396,
+                0.373,
                 0.701,
                 0.41
               ]
@@ -21708,8 +21756,8 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 1465,
-              "char_end": 1466,
+              "char_start": 1476,
+              "char_end": 1477,
               "bbox": [
                 0.061,
                 0.435,
@@ -21724,13 +21772,13 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 1467,
-              "char_end": 2142,
+              "char_start": 1478,
+              "char_end": 2056,
               "bbox": [
                 0.061,
                 0.456,
                 0.703,
-                0.588
+                0.569
               ]
             },
             {
@@ -21740,11 +21788,11 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 2143,
-              "char_end": 2576,
+              "char_start": 2057,
+              "char_end": 2587,
               "bbox": [
                 0.061,
-                0.588,
+                0.569,
                 0.703,
                 0.672
               ]
@@ -21756,8 +21804,8 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 2577,
-              "char_end": 2745,
+              "char_start": 2588,
+              "char_end": 2756,
               "bbox": [
                 0.054,
                 0.685,
@@ -21772,8 +21820,8 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 2746,
-              "char_end": 2795,
+              "char_start": 2757,
+              "char_end": 2806,
               "bbox": [
                 0.055,
                 0.718,
@@ -21788,8 +21836,8 @@
               "kind": "text",
               "section": "methods",
               "indexed": true,
-              "char_start": 2796,
-              "char_end": 2820,
+              "char_start": 2807,
+              "char_end": 2831,
               "bbox": [
                 0.055,
                 0.752,
@@ -21804,8 +21852,8 @@
               "kind": "text",
               "section": "methods",
               "indexed": true,
-              "char_start": 2821,
-              "char_end": 3058,
+              "char_start": 2832,
+              "char_end": 3069,
               "bbox": [
                 0.054,
                 0.774,
@@ -21820,8 +21868,8 @@
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 3059,
-              "char_end": 3066,
+              "char_start": 3070,
+              "char_end": 3077,
               "bbox": [
                 0.055,
                 0.822,
@@ -21836,8 +21884,8 @@
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 3067,
-              "char_end": 3099,
+              "char_start": 3078,
+              "char_end": 3110,
               "bbox": [
                 0.055,
                 0.845,
@@ -21852,8 +21900,8 @@
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 3100,
-              "char_end": 3306,
+              "char_start": 3111,
+              "char_end": 3317,
               "bbox": [
                 0.054,
                 0.868,
@@ -21868,8 +21916,8 @@
               "kind": "text",
               "section": "results",
               "indexed": false,
-              "char_start": 3307,
-              "char_end": 3376,
+              "char_start": 3318,
+              "char_end": 3387,
               "bbox": [
                 0.055,
                 0.944,
@@ -21884,8 +21932,8 @@
               "kind": "text",
               "section": "results",
               "indexed": false,
-              "char_start": 3377,
-              "char_end": 3383,
+              "char_start": 3388,
+              "char_end": 3394,
               "bbox": [
                 0.906,
                 0.945,
@@ -21898,7 +21946,7 @@
         {
           "page_index": 8,
           "text_source": "mineru_basic",
-          "text_length": 3216,
+          "text_length": 3217,
           "reasons": [
             "visual_sample_table"
           ],
@@ -21943,7 +21991,7 @@
               "section": "results",
               "indexed": true,
               "char_start": 11,
-              "char_end": 669,
+              "char_end": 667,
               "bbox": [
                 0.061,
                 0.142,
@@ -21958,8 +22006,8 @@
               "kind": "table",
               "section": "results",
               "indexed": true,
-              "char_start": 670,
-              "char_end": 1288,
+              "char_start": 668,
+              "char_end": 1289,
               "bbox": [
                 0.061,
                 0.285,
@@ -21974,8 +22022,8 @@
               "kind": "table",
               "section": "results",
               "indexed": true,
-              "char_start": 1289,
-              "char_end": 1290,
+              "char_start": 1290,
+              "char_end": 1291,
               "bbox": [
                 0.061,
                 0.429,
@@ -21990,13 +22038,13 @@
               "kind": "table",
               "section": "results",
               "indexed": true,
-              "char_start": 1291,
-              "char_end": 1957,
+              "char_start": 1292,
+              "char_end": 1910,
               "bbox": [
                 0.061,
                 0.448,
                 0.74,
-                0.605
+                0.594
               ]
             },
             {
@@ -22006,11 +22054,11 @@
               "kind": "table",
               "section": "results",
               "indexed": true,
-              "char_start": 1958,
-              "char_end": 2159,
+              "char_start": 1911,
+              "char_end": 2160,
               "bbox": [
                 0.061,
-                0.605,
+                0.594,
                 0.74,
                 0.653
               ]
@@ -22022,8 +22070,8 @@
               "kind": "table",
               "section": "results",
               "indexed": true,
-              "char_start": 2160,
-              "char_end": 2332,
+              "char_start": 2161,
+              "char_end": 2333,
               "bbox": [
                 0.054,
                 0.668,
@@ -22038,8 +22086,8 @@
               "kind": "table",
               "section": "results",
               "indexed": true,
-              "char_start": 2333,
-              "char_end": 2382,
+              "char_start": 2334,
+              "char_end": 2383,
               "bbox": [
                 0.055,
                 0.7,
@@ -22054,8 +22102,8 @@
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 2383,
-              "char_end": 2897,
+              "char_start": 2384,
+              "char_end": 2898,
               "bbox": [
                 0.054,
                 0.74,
@@ -22070,8 +22118,8 @@
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 2898,
-              "char_end": 2936,
+              "char_start": 2899,
+              "char_end": 2937,
               "bbox": [
                 0.055,
                 0.845,
@@ -22086,8 +22134,8 @@
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 2937,
-              "char_end": 3139,
+              "char_start": 2938,
+              "char_end": 3140,
               "bbox": [
                 0.053,
                 0.867,
@@ -22102,8 +22150,8 @@
               "kind": "text",
               "section": "results",
               "indexed": false,
-              "char_start": 3140,
-              "char_end": 3209,
+              "char_start": 3141,
+              "char_end": 3210,
               "bbox": [
                 0.055,
                 0.944,
@@ -22118,8 +22166,8 @@
               "kind": "text",
               "section": "results",
               "indexed": false,
-              "char_start": 3210,
-              "char_end": 3216,
+              "char_start": 3211,
+              "char_end": 3217,
               "bbox": [
                 0.906,
                 0.945,
@@ -22425,12 +22473,12 @@
               "section": "results",
               "indexed": true,
               "char_start": 9,
-              "char_end": 584,
+              "char_end": 570,
               "bbox": [
                 0.062,
                 0.12,
                 0.761,
-                0.265
+                0.261
               ]
             },
             {
@@ -22440,13 +22488,13 @@
               "kind": "table",
               "section": "results",
               "indexed": true,
-              "char_start": 585,
-              "char_end": 1240,
+              "char_start": 571,
+              "char_end": 1217,
               "bbox": [
                 0.062,
-                0.265,
+                0.261,
                 0.761,
-                0.43
+                0.424
               ]
             },
             {
@@ -22456,13 +22504,13 @@
               "kind": "table",
               "section": "results",
               "indexed": true,
-              "char_start": 1241,
-              "char_end": 1866,
+              "char_start": 1218,
+              "char_end": 1850,
               "bbox": [
                 0.062,
-                0.43,
+                0.424,
                 0.761,
-                0.587
+                0.583
               ]
             },
             {
@@ -22472,11 +22520,11 @@
               "kind": "table",
               "section": "results",
               "indexed": true,
-              "char_start": 1867,
+              "char_start": 1851,
               "char_end": 2102,
               "bbox": [
                 0.062,
-                0.587,
+                0.583,
                 0.761,
                 0.646
               ]

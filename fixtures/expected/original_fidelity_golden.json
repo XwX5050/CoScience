@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "provenance": {
     "reviewed": true,
-    "generated_at_utc": "2026-12-13T13:33:31.215573Z",
+    "generated_at_utc": "2026-12-13T14:54:57.302822Z",
     "generator": "scripts/original_fidelity.py --write-golden",
     "parser_version": "4.2.3-adapter-6",
     "python": "3.12.13",
@@ -342,7 +342,7 @@
               7
             ],
             "table_columns": [
-              1,
+              0,
               1
             ],
             "reasons": []
@@ -396,9 +396,9 @@
             "page_index": 9,
             "word_boundary": 1.0,
             "text_recall": 1.0,
-            "table_recall": null,
+            "table_recall": 1.0,
             "table_rows": [
-              0,
+              19,
               19
             ],
             "table_columns": [
@@ -731,7 +731,7 @@
             "table_recall": 1.0,
             "table_rows": [
               10,
-              11
+              10
             ],
             "table_columns": [
               7,
@@ -776,7 +776,7 @@
             "table_recall": 1.0,
             "table_rows": [
               10,
-              11
+              10
             ],
             "table_columns": [
               7,
@@ -1544,11 +1544,11 @@
             "table_recall": 1.0,
             "table_rows": [
               8,
-              10
+              8
             ],
             "table_columns": [
               5,
-              6
+              5
             ],
             "reasons": []
           },
@@ -1559,11 +1559,11 @@
             "table_recall": 1.0,
             "table_rows": [
               8,
-              9
+              8
             ],
             "table_columns": [
               5,
-              9
+              5
             ],
             "reasons": []
           },
@@ -1574,7 +1574,7 @@
             "table_recall": 1.0,
             "table_rows": [
               28,
-              29
+              28
             ],
             "table_columns": [
               6,
@@ -1589,7 +1589,7 @@
             "table_recall": 1.0,
             "table_rows": [
               24,
-              26
+              24
             ],
             "table_columns": [
               5,
@@ -1619,7 +1619,7 @@
             "table_recall": 1.0,
             "table_rows": [
               15,
-              18
+              15
             ],
             "table_columns": [
               7,

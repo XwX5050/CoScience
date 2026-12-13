@@ -55,3 +55,20 @@ def test_direct_parent_table_html_keeps_rows_and_columns() -> None:
     records = _block_records(block)
     assert [record.native_type for record in records] == ["table_body"]
     assert records[0].text == "Model\tk\nSpiking\t1"
+
+
+def test_long_table_chunks_keep_complete_rows_and_tabs() -> None:
+    from app.parsing.mineru_adapter import _chunk_record
+
+    rows = [f"{index}. Question text {index}\tAnswer {index}" for index in range(40)]
+    html = "<table>" + "".join(
+        f"<tr><td>{index}. Question text {index}</td><td>Answer {index}</td></tr>" for index in range(40)
+    ) + "</table>"
+    record = _block_records(
+        {"type": "table", "bbox": [0.05, 0.1, 0.95, 0.9], "content": [{"type": "table_body", "content": html}]}
+    )[0]
+    chunks = _chunk_record(record)
+    assert len(chunks) > 1
+    lines = [line for chunk in chunks for line in chunk.text.splitlines() if line.strip()]
+    assert lines == rows
+    assert all("\t" in line for line in lines)
