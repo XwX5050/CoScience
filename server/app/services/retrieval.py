@@ -13,8 +13,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..ids import new_id
-from ..models import Block, Document, Evidence, NegativeCheck, RetrievalTrace
+from ..models import Block, Document, Evidence, NegativeCheck, Page, RetrievalTrace
+from .page_filters import PagePosition, cover_page, evidence_allowed
 from .retrieval_candidates import (
+    EvidenceContext,
     apply_per_document_quota,
     collect_candidates,
     empty_scope,
@@ -52,18 +54,39 @@ def _write_trace(
     document_ids: list[str] | None,
     candidates: list[Any],
     strategy: str,
+    filtered: dict[str, int] | None = None,
 ) -> RetrievalTrace:
     trace = RetrievalTrace(
         id=new_id("rt"),
         project_id=project_id,
         run_id=run_id,
         query=query,
-        filters_json={"document_ids": document_ids or []},
+        filters_json={"document_ids": document_ids or [], "filtered": filtered or {}},
         candidates_json=candidates,
         strategy=strategy,
     )
     session.add(trace)
     return trace
+
+
+def _filter_reason(context: EvidenceContext, evidence: Evidence) -> str | None:
+    block = context.blocks.get(evidence.block_id)
+    if block is None:
+        return "missing_block"
+    position = context.positions.get(evidence.block_id)
+    positions = list(context.positions.values())
+    if position is not None and evidence.page_index == 0 and cover_page(position.page_text):
+        return "cover_page"
+    if not evidence_allowed(
+        block_kind=block.kind,
+        block_type=block.block_type,
+        section=block.section,
+        text=block.text or "",
+        position=position,
+        positions=positions,
+    ):
+        return "furniture_or_heading"
+    return None
 
 
 def _active_scope_ids(session: Session, *, project_id: str, document_ids: list[str] | None) -> list[str]:
@@ -95,17 +118,51 @@ def search(
     query = (query or "").strip()
     if not query:
         return {"strategy": "none", "results": [], "trace_id": None}
-    candidates = collect_candidates(
-        session,
-        project_id=project_id,
-        query=query,
-        document_ids=_active_scope_ids(session, project_id=project_id, document_ids=document_ids),
-        limit=limit,
-    )
-    strategy = candidates.strategy
-    rows = list(candidates.rows)
+    candidate_limit = min(400, max(limit * 4, 48))
+    scope_ids = _active_scope_ids(session, project_id=project_id, document_ids=document_ids)
+    strategy = "none"
+    scored: list[tuple[float, Evidence]] = []
+    filtered: dict[str, int] = {}
+    seen: set[str] = set()
+    for offset in (0, candidate_limit):
+        candidates = collect_candidates(
+            session,
+            project_id=project_id,
+            query=query,
+            document_ids=scope_ids,
+            limit=candidate_limit,
+            offset=offset,
+        )
+        if strategy == "none" and candidates.strategy != "none":
+            strategy = candidates.strategy
+        rows = [(evidence_id, score) for evidence_id, score in candidates.rows if evidence_id not in seen]
+        if not rows:
+            break
+        seen.update(evidence_id for evidence_id, _ in rows)
+        context = load_evidence_context(
+            session,
+            project_id=project_id,
+            evidence_ids=[evidence_id for evidence_id, _ in rows],
+        )
+        for evidence_id, score in rows:
+            evidence = context.evidence.get(evidence_id)
+            if evidence is None or evidence.state != "active":
+                continue
+            if document_ids and evidence.document_id not in document_ids:
+                continue
+            if evidence.document_id not in context.active_document_ids:
+                continue
+            reason = _filter_reason(context, evidence)
+            if reason is not None:
+                filtered[reason] = filtered.get(reason, 0) + 1
+                continue
+            weight = SECTION_WEIGHT.get(context.sections.get(evidence.block_id) or "", 1.0)
+            # bm25 is negative-is-better; normalise into a positive rank score.
+            scored.append((weight - score, evidence))
+        if len(scored) >= limit:
+            break
 
-    if not rows:
+    if not scored:
         trace = _write_trace(
             session,
             project_id=project_id,
@@ -114,28 +171,11 @@ def search(
             document_ids=document_ids,
             candidates=[],
             strategy=strategy,
+            filtered=filtered,
         )
         return {"strategy": strategy, "results": [], "trace_id": trace.id}
 
-    context = load_evidence_context(
-        session,
-        project_id=project_id,
-        evidence_ids=[evidence_id for evidence_id, _ in rows],
-    )
-    scored: list[tuple[float, Evidence]] = []
-    for evidence_id, score in rows:
-        evidence = context.evidence.get(evidence_id)
-        if evidence is None or evidence.state != "active":
-            continue
-        if document_ids and evidence.document_id not in document_ids:
-            continue
-        if evidence.document_id not in context.active_document_ids:
-            continue
-        weight = SECTION_WEIGHT.get(context.sections.get(evidence.block_id) or "", 1.0)
-        # bm25 is negative-is-better; normalise into a positive rank score.
-        scored.append((weight - score, evidence))
     scored.sort(key=lambda item: item[0], reverse=True)
-
     selected = apply_per_document_quota(scored, per_document=per_document, limit=limit)
     results = [
         {
@@ -160,6 +200,7 @@ def search(
         document_ids=document_ids,
         candidates=[{"evidence_id": item["evidence_id"], "document_id": item["document_id"]} for item in results],
         strategy=strategy,
+        filtered=filtered,
     )
     return {"strategy": strategy, "results": results, "trace_id": trace.id}
 
@@ -181,8 +222,34 @@ def candidates_for_document(session: Session, project_id: str, document_id: str,
     ).all()
     if not rows:
         return []
+    pages = {
+        page.id: page
+        for page in session.execute(
+            select(Page).where(Page.id.in_({evidence.page_id for evidence, _ in rows}))
+        ).scalars().all()
+    }
+    positions = {}
+    for evidence, block in rows:
+        page = pages.get(evidence.page_id)
+        positions[evidence.id] = PagePosition(
+            page.pdf_page_index if page is not None else block.page_index,
+            block.text or "",
+            tuple(block.bbox_json) if block.bbox_json else None,
+            page.height if page is not None else None,
+            (page.text or "") if page is not None else "",
+        )
+    all_positions = list(positions.values())
     buckets: dict[str, list[Evidence]] = {}
     for evidence, block in rows:
+        if not evidence_allowed(
+            block_kind=block.kind,
+            block_type=block.block_type,
+            section=block.section,
+            text=block.text or "",
+            position=positions[evidence.id],
+            positions=all_positions,
+        ):
+            continue
         buckets.setdefault(block.section or "body", []).append(evidence)
     priority = ["abstract", "introduction", "methods", "results", "discussion", "conclusion", "limitation", "body"]
     selected: list[Evidence] = []
@@ -504,6 +571,7 @@ def search_rrf(
 
     context = load_evidence_context(session, project_id=project_id, evidence_ids=list(scores))
     scored: list[tuple[tuple[int, float, float], Evidence]] = []
+    filtered: dict[str, int] = {}
     for evidence_id in scores:
         evidence = context.evidence.get(evidence_id)
         if evidence is None or evidence.state != "active":
@@ -512,6 +580,10 @@ def search_rrf(
             continue
         document = context.documents.get(evidence.document_id)
         if document is None or document.deleted_at is not None:
+            continue
+        reason = _filter_reason(context, evidence)
+        if reason is not None:
+            filtered[reason] = filtered.get(reason, 0) + 1
             continue
         section = context.sections.get(evidence.block_id)
         # Section weight is a tiny tie-breaker, not a score added to FTS.
@@ -559,6 +631,7 @@ def search_rrf(
             "degraded_reason": degraded_reason,
             "vector_ready": vector_ready,
             "vector_reason": vector_reason,
+            "filtered": filtered,
         },
         candidates_json=results,
         strategy="rrf",
