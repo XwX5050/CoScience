@@ -3468,6 +3468,7 @@ const PAGE_WINDOW_RADIUS = 2;
 const [zoom, setZoom] = useState(1);
 const [scrollTo, setScrollTo] = useState({ index: 0, token: 0 });
 const [selection, setSelection] = useState<(ReaderSelection & { text: string }) | null>(null);
+const [readerMode, setReaderMode] = useState<"ai" | "notes">("ai");
 const [reflowOpen, setReflowOpen] = useState(false);
 const [noteOpen, setNoteOpen] = useState(false);
 const [draft, setDraft] = useState("");
