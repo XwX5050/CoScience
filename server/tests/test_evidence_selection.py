@@ -748,3 +748,71 @@ def test_search_backfills_until_post_quota_limit(session: Session) -> None:
     payload = search(session, project_id="p1", query="样本", limit=12, per_document=1)
 
     assert len({item["document_id"] for item in payload["results"]}) == 12
+
+
+def test_matrix_payload_and_stored_citations_exclude_cover_sources(session: Session) -> None:
+    from app.services.evidence import AliasMap
+    from app.services.matrices import _matrix_payload
+
+    _document(session)
+    cover = _evidence(
+        session,
+        "d1",
+        0,
+        "引用本文 封面表格 在线阅读 您可能感兴趣",
+        page_index=0,
+        page_text="引用本文 封面表格 在线阅读 您可能感兴趣",
+        kind="table",
+        block_type="table",
+        section=None,
+    )
+    body = _evidence(
+        session,
+        "d1",
+        1,
+        "Table body 96 cells",
+        page_index=1,
+        page_text="Table body 96 cells",
+        kind="table",
+        block_type="table",
+        section="results",
+    )
+    project = session.get(Project, "p1")
+    document = session.get(Document, "d1")
+    cards = {
+        "d1": {
+            "template_fields": {
+                "table_dim": [
+                    {
+                        "text": "表格数据",
+                        "evidence_ids": [cover.id, body.id],
+                        "statement_type": "direct",
+                    }
+                ]
+            }
+        }
+    }
+    alias_map = AliasMap()
+
+    payload = _matrix_payload(
+        session,
+        project,
+        [document],
+        cards,
+        alias_map,
+        [{"key": "table_dim", "label": "表格", "source": "table"}],
+    )
+
+    document_payload = payload["documents"][0]
+    evidence_texts = [item["text"] for item in document_payload["evidence"]]
+    assert cover.quote_raw not in evidence_texts
+    assert body.quote_raw in evidence_texts
+    text_by_alias = {item["alias"]: item["text"] for item in document_payload["evidence"]}
+    cited_texts = [
+        text_by_alias[alias]
+        for alias in document_payload["template_fields"]["table_dim"][0]["evidence_ids"]
+        if alias in text_by_alias
+    ]
+    assert cover.quote_raw not in cited_texts
+    assert body.quote_raw in cited_texts
+    assert cover.id not in alias_map.mapping.values()

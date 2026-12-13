@@ -103,3 +103,30 @@ def test_score_prefix_with_adverb_shifen_is_clean() -> None:
     assert verify_numbers("评分十分有效。", []).ok
     assert verify_numbers("得分十分关键。", []).ok
     assert verify_numbers("总分十分明确。", []).ok
+
+
+def test_model_version_exemption_requires_no_unit() -> None:
+    assert not verify_numbers("BERT 3组。", ["BERT 2组。"]).ok
+    assert not verify_numbers("CatBoost 9 participants", ["CatBoost 8 participants"]).ok
+    assert verify_numbers("BERT 3组。", ["BERT 3组。"]).ok
+    assert not verify_numbers("GPT 9 million tokens.", ["GPT 8 million tokens."]).ok
+    assert verify_numbers("GPT 9 million tokens.", ["GPT 9 million tokens."]).ok
+    assert verify_numbers(
+        "CatBoost 9 and XGBoost 7 were compared on 10,000 samples.",
+        ["CatBoost9 and XGB7 on 10,000 samples"],
+    ).ok
+
+
+def test_compound_chinese_numbers_are_checked() -> None:
+    assert not verify_numbers("共二十组。", ["共十组。"]).ok
+    assert not verify_numbers("共二十一名儿童。", ["共十一名儿童。"]).ok
+    assert not verify_numbers("共十五名儿童。", ["共五名儿童。"]).ok
+    assert verify_numbers("共二十组。", ["共二十组。"]).ok
+    assert verify_numbers("共二十一名儿童。", ["共二十一名儿童。"]).ok
+    assert verify_numbers("共十五名儿童。", ["共十五名儿童。"]).ok
+
+
+def test_unsupported_chinese_number_is_not_silently_verified() -> None:
+    report = verify_numbers("共一百组。", ["共一百组。"])
+    assert not report.ok
+    assert any("无法完整核验" in issue.reason for issue in report.issues)

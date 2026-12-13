@@ -81,8 +81,24 @@ _GLUED_UNIT = (
     r"(?:samples?|features?|participants?|subjects?|children|students?|years?|points?|"
     r"images?|classes?|groups?|conditions?|trials?|sites?|items?)"
 )
-_CN_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
-CN_NUMBER = re.compile(r"([一二两三四五六七八九十])\s*(组|名|人|项|条|种|类|分|个)")
+_CN_NUMERAL_CHARS = "零〇一二两三四五六七八九十百千万亿"
+_CN_DIGIT_VALUES = {
+    "零": 0,
+    "〇": 0,
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+}
+CN_NUMBER = re.compile(
+    rf"(?<![{_CN_NUMERAL_CHARS}])([{_CN_NUMERAL_CHARS}]{{1,6}})\s*(组|名|人|项|条|种|类|分|个)"
+)
 _SCORE_CONTEXT = re.compile(r"(?:评分|得分|满分|打分|给分|总分|扣分|分数)\s*$")
 _MODEL_NAME = re.compile(
     r"(catboost|xgboost|xgb|lgbm|lightgbm|resnet|bert|gpt|vit|roberta|deberta|llama|qwen|"
@@ -156,12 +172,33 @@ def _cn_adverbial_shifen(text: str, match: re.Match[str]) -> bool:
     return "\u4e00" <= first <= "\u9fff"
 
 
+def _parse_cn_number(token: str) -> float | None:
+    if token in _CN_DIGIT_VALUES:
+        return float(_CN_DIGIT_VALUES[token])
+    if "十" not in token or token.count("十") != 1:
+        return None
+    left, right = token.split("十")
+    if left and left not in _CN_DIGIT_VALUES:
+        return None
+    if right and right not in _CN_DIGIT_VALUES:
+        return None
+    if left in ("零", "〇") or right in ("零", "〇"):
+        return None
+    tens = _CN_DIGIT_VALUES[left] if left else 1
+    ones = _CN_DIGIT_VALUES[right] if right else 0
+    return float(tens * 10 + ones)
+
+
 def _cn_values(text: str) -> list[tuple[float, str]]:
-    return [
-        (float(_CN_DIGITS[match.group(1)]), match.group(2))
-        for match in CN_NUMBER.finditer(text)
-        if not _cn_adverbial_shifen(text, match)
-    ]
+    values: list[tuple[float, str]] = []
+    for match in CN_NUMBER.finditer(text):
+        if _cn_adverbial_shifen(text, match):
+            continue
+        value = _parse_cn_number(match.group(1))
+        if value is None:
+            continue
+        values.append((value, match.group(2)))
+    return values
 
 
 def _is_model_version(text: str, start: int) -> bool:
@@ -300,6 +337,7 @@ def verify_numbers(text: str, evidence_texts: list[str]) -> NumericReport:
         if any(span_start < end and start < span_end for span_start, span_end in identifier_spans):
             continue
         raw, unit = match.group(1), (match.group(2) or "").lower()
+        source_unit = unit
         try:
             value = float(raw.replace(",", ""))
         except ValueError:
@@ -319,7 +357,7 @@ def verify_numbers(text: str, evidence_texts: list[str]) -> NumericReport:
             continue
         if _is_metadata(text, start, end, value, unit):
             continue
-        if _is_model_version(text, start):
+        if not source_unit and _is_model_version(text, start):
             continue
         context = text[max(0, start - 30) : end + 30]
         if not _critical(value, unit, context):
@@ -331,8 +369,16 @@ def verify_numbers(text: str, evidence_texts: list[str]) -> NumericReport:
     for match in CN_NUMBER.finditer(text):
         if _cn_adverbial_shifen(text, match):
             continue
-        value = float(_CN_DIGITS[match.group(1)])
         unit = match.group(2)
+        value = _parse_cn_number(match.group(1))
+        if value is None:
+            issues.append(
+                NumericIssue(
+                    token=match.group(0),
+                    reason=f"中文数字无法完整核验 {match.group(0)}",
+                )
+            )
+            continue
         if _supported(value, unit, evidence_values):
             continue
         issues.append(

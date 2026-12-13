@@ -47,10 +47,10 @@ from ..models import (
     Template,
 )
 from ..parsing.pdf import PARSER_VERSION
-from .analysis_shared import current_card, evidence_with_kinds, project_profile_hash, source_kind_for
+from .analysis_shared import current_card, project_profile_hash, source_kind_for
 from .evidence import AliasMap, clean_and_validate
 from .keywords import keywords_for
-from .retrieval import candidates_for_document, negative_check
+from .retrieval import candidates_for_document, filtered_evidence_with_kinds, negative_check
 from .templates import EXTRACTION_SEMANTICS_VERSION, content_hash, field_hash, resolve_template, template_fields
 from .validity import matrix_validity_key, request_model_id
 
@@ -423,11 +423,15 @@ def _matrix_payload(
         wanted_kinds = {source_kind_for(source) for source in source_by_key.values() if source in ("table", "figure_caption")}
         # source-matched evidence for the affected columns, beyond the generic set
         extra_evidence: list[Evidence] = []
+        filtered_rows = filtered_evidence_with_kinds(
+            session, project.id, document.id, allow_caption=True
+        )
+        evidence_by_id = {evidence.id: evidence for evidence, _kind in filtered_rows}
         kind_by_evidence_id = {
             evidence.id: kind or "text"
-            for evidence, kind in evidence_with_kinds(session, project.id, document.id)
+            for evidence, kind in filtered_rows
         }
-        for evidence, kind in evidence_with_kinds(session, project.id, document.id):
+        for evidence, kind in filtered_rows:
             if kind in wanted_kinds:
                 extra_evidence.append(evidence)
         extra_evidence.sort(key=lambda row: (row.page_index, row.char_start))
@@ -455,8 +459,8 @@ def _matrix_payload(
                 for evidence_id in item.get("evidence_ids") or []:
                     if not isinstance(evidence_id, str):
                         continue
-                    evidence = session.get(Evidence, evidence_id)
-                    if evidence is None or evidence.document_id != document.id or evidence.state != "active":
+                    evidence = evidence_by_id.get(evidence_id)
+                    if evidence is None:
                         continue
                     if evidence.id not in seen_ids:
                         evidence_payload.append(
@@ -1396,7 +1400,9 @@ async def generate_matrix(
         kind_by_evidence_id = {
             evidence.id: kind or "text"
             for document in documents
-            for evidence, kind in evidence_with_kinds(session, project_id, document.id)
+            for evidence, kind in filtered_evidence_with_kinds(
+                session, project_id, document.id, allow_caption=True
+            )
         }
         source_by_dimension = {field["key"]: source_kind_for(field.get("source", "body")) for field in dimensions}
         source_violations: list[str] = []
