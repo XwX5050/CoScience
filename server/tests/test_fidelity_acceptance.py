@@ -479,6 +479,25 @@ def test_private_truncated_metrics_fail(tmp_path, monkeypatch) -> None:
 
     assert code == 1
     assert "truncated" in _failure_reasons(report)
+    assert report["b_decision"]["data_complete"] is False
+    assert report["b_decision"]["failed_or_fallback_samples"] is None
+    assert report["b_decision"]["recommend_standard_fallback"] is None
+
+
+def test_two_truncated_documents_do_not_drive_b(tmp_path, monkeypatch) -> None:
+    code, report = _run(
+        tmp_path,
+        monkeypatch,
+        private=_private_report(
+            _private_document(metrics_truncated=True, sha256="a" * 64),
+            _private_document(metrics_truncated=True, sha256="b" * 64),
+        ),
+    )
+
+    assert code == 1
+    assert report["b_decision"]["data_complete"] is False
+    assert report["b_decision"]["failed_or_fallback_samples"] is None
+    assert report["b_decision"]["recommend_standard_fallback"] is None
 
 
 @pytest.mark.parametrize("field", ["word_boundary", "text_recall", "table_recall"])
@@ -521,6 +540,24 @@ def test_private_source_pages_mismatch_fails(tmp_path, monkeypatch) -> None:
 
     assert code == 1
     assert "source_pages" in _failure_reasons(report)
+    assert report["b_decision"]["data_complete"] is False
+    assert report["b_decision"]["recommend_standard_fallback"] is None
+
+
+def test_two_source_pages_mismatches_do_not_drive_b(tmp_path, monkeypatch) -> None:
+    code, report = _run(
+        tmp_path,
+        monkeypatch,
+        private=_private_report(
+            _private_document(source_pages=2, sha256="a" * 64),
+            _private_document(source_pages=2, sha256="b" * 64),
+        ),
+    )
+
+    assert code == 1
+    assert report["b_decision"]["data_complete"] is False
+    assert report["b_decision"]["failed_or_fallback_samples"] is None
+    assert report["b_decision"]["recommend_standard_fallback"] is None
 
 
 def test_private_duplicate_page_coverage_fails(tmp_path, monkeypatch) -> None:
@@ -571,6 +608,24 @@ def test_private_status_value_is_not_echoed(tmp_path, monkeypatch) -> None:
     assert code == 1
     assert "status" in _failure_reasons(report)
     assert "PRIVATE TITLE" not in json.dumps(report, ensure_ascii=False)
+    assert report["b_decision"]["data_complete"] is False
+    assert report["b_decision"]["recommend_standard_fallback"] is None
+
+
+def test_unknown_fidelity_statuses_do_not_drive_b(tmp_path, monkeypatch) -> None:
+    code, report = _run(
+        tmp_path,
+        monkeypatch,
+        private=_private_report(
+            _private_document(status="mystery", sha256="a" * 64),
+            _private_document(status="mystery", sha256="b" * 64),
+        ),
+    )
+
+    assert code == 1
+    assert report["b_decision"]["data_complete"] is False
+    assert report["b_decision"]["failed_or_fallback_samples"] is None
+    assert report["b_decision"]["recommend_standard_fallback"] is None
 
 
 def test_private_unknown_reason_code_is_not_echoed(tmp_path, monkeypatch) -> None:
@@ -622,6 +677,116 @@ def test_private_duplicate_document_identity_fails(tmp_path, monkeypatch) -> Non
     assert code == 1
     assert "duplicate document identity" in _failure_reasons(report)
     assert report["b_decision"]["data_complete"] is False
+
+
+def test_private_missing_sha256_fails_and_blocks_b(tmp_path, monkeypatch) -> None:
+    private = _private_report(_private_document(), _private_document())
+    for document in private["documents"].values():
+        document.pop("sha256")
+    code, report = _run(tmp_path, monkeypatch, private=private)
+
+    assert code == 1
+    assert "sha256 is missing or invalid" in _failure_reasons(report)
+    assert report["b_decision"]["data_complete"] is False
+    assert report["b_decision"]["failed_or_fallback_samples"] is None
+    assert report["b_decision"]["recommend_standard_fallback"] is None
+
+
+def test_private_missing_sha256_with_fallback_does_not_pick_b(tmp_path, monkeypatch) -> None:
+    private = _private_report(
+        _private_document(fallback="standard"),
+        _private_document(fallback="standard"),
+    )
+    for document in private["documents"].values():
+        document.pop("sha256")
+    code, report = _run(tmp_path, monkeypatch, private=private)
+
+    assert code == 1
+    assert report["b_decision"]["data_complete"] is False
+    assert report["b_decision"]["standard_fallback_documents"] is None
+    assert report["b_decision"]["recommend_standard_fallback"] is None
+
+
+def test_private_invalid_sha256_fails_and_blocks_b(tmp_path, monkeypatch) -> None:
+    private = _private_report(_private_document(), _private_document())
+    private["documents"]["doc1"]["sha256"] = "not-a-sha"
+    private["documents"]["doc2"]["sha256"] = "A" * 64
+    code, report = _run(tmp_path, monkeypatch, private=private)
+
+    assert code == 1
+    assert "sha256 is missing or invalid" in _failure_reasons(report)
+    assert report["b_decision"]["data_complete"] is False
+    assert report["b_decision"]["recommend_standard_fallback"] is None
+
+
+def test_private_duplicate_sha256_with_fallback_does_not_pick_b(tmp_path, monkeypatch) -> None:
+    code, report = _run(
+        tmp_path,
+        monkeypatch,
+        private=_private_report(
+            _private_document(fallback="standard", sha256="a" * 64),
+            _private_document(fallback="standard", sha256="a" * 64),
+        ),
+    )
+
+    assert code == 1
+    assert "duplicate document identity" in _failure_reasons(report)
+    assert report["b_decision"]["data_complete"] is False
+    assert report["b_decision"]["standard_fallback_documents"] is None
+    assert report["b_decision"]["failed_or_fallback_samples"] is None
+    assert report["b_decision"]["recommend_standard_fallback"] is None
+
+
+@pytest.mark.parametrize("mode", ["missing", "null"])
+def test_private_missing_page_count_with_out_of_range_page_fails(
+    tmp_path, monkeypatch, mode: str
+) -> None:
+    private = _private_report(_private_document(), _private_document())
+    for document in private["documents"].values():
+        if mode == "missing":
+            document.pop("page_count")
+        else:
+            document["page_count"] = None
+        document["fidelity"]["metrics"] = [_metric(page_index=999)]
+        document["fidelity"]["source_pages"] = 1
+    code, report = _run(tmp_path, monkeypatch, private=private)
+
+    assert code == 1
+    assert "page_count is missing or invalid" in _failure_reasons(report)
+    assert report["b_decision"]["data_complete"] is False
+    assert report["b_decision"]["recommend_standard_fallback"] is None
+
+
+def test_two_known_failed_statuses_still_drive_b(tmp_path, monkeypatch) -> None:
+    code, report = _run(
+        tmp_path,
+        monkeypatch,
+        private=_private_report(
+            _private_document(status="failed", sha256="a" * 64),
+            _private_document(status="failed", sha256="b" * 64),
+        ),
+    )
+
+    assert code == 1
+    assert report["b_decision"]["data_complete"] is True
+    assert report["b_decision"]["failed_or_fallback_samples"] == 2
+    assert report["b_decision"]["recommend_standard_fallback"] is True
+
+
+def test_two_real_gate_failures_drive_b(tmp_path, monkeypatch) -> None:
+    code, report = _run(
+        tmp_path,
+        monkeypatch,
+        private=_private_report(
+            _private_document(metrics=[_metric(word_boundary=0.5)], sha256="a" * 64),
+            _private_document(metrics=[_metric(word_boundary=0.5)], sha256="b" * 64),
+        ),
+    )
+
+    assert code == 1
+    assert report["b_decision"]["data_complete"] is True
+    assert report["b_decision"]["failed_or_fallback_samples"] == 2
+    assert report["b_decision"]["recommend_standard_fallback"] is True
 
 
 def test_private_list_form_uses_positional_labels_without_echoing_identifiers(

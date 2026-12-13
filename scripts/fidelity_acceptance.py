@@ -46,6 +46,9 @@ BUNDLE_OPTIONAL_CHECKS = frozenset({"signed"})
 KNOWN_FIDELITY_REASON_CODES = frozenset(
     {"geometry_unverified", "word_glue", "text_loss", "table_loss", "table_structure"}
 )
+# Only passed/failed are decision-grade statuses. Unknown, unverified and
+# not_applicable reports are incomplete evidence and never feed the B decision.
+KNOWN_FIDELITY_STATUSES = frozenset({"passed", "failed"})
 BUNDLE_REQUIRED_CHECKS = frozenset(
     {
         "app_exists",
@@ -348,10 +351,14 @@ def _evaluate_private_document(label: str, document: Any) -> tuple[dict, list[st
         "reason_codes": [],
     }
     if not isinstance(document, dict):
-        return summary, [f"{label}: document is not an object"], False, True, False
+        return summary, [f"{label}: document is not an object"], False, False, False
+    sha256 = document.get("sha256")
+    if not isinstance(sha256, str) or not _SHA256.fullmatch(sha256):
+        reasons.append(f"{label}: sha256 is missing or invalid")
+        valid = False
     if "error" in document:
         reasons.append(f"{label}: document has an error entry")
-        failed = True
+        valid = False
     parser_version = document.get("parser_version")
     if isinstance(parser_version, str) and _PARSER_VERSION.fullmatch(parser_version):
         summary["parser_version"] = parser_version
@@ -359,22 +366,23 @@ def _evaluate_private_document(label: str, document: Any) -> tuple[dict, list[st
         reasons.append(f"{label}: parser_version is invalid")
         valid = False
     page_count = document.get("page_count")
-    if _is_count(page_count):
-        summary["page_count"] = page_count
-    elif page_count is not None:
-        reasons.append(f"{label}: page_count is not a non-negative integer")
+    if "page_count" not in document or not _is_count(page_count):
+        reasons.append(f"{label}: page_count is missing or invalid")
         valid = False
+    else:
+        summary["page_count"] = page_count
     fidelity = document.get("fidelity")
     if not isinstance(fidelity, dict):
-        return summary, [*reasons, f"{label}: fidelity is not an object"], False, True, False
+        return summary, [*reasons, f"{label}: fidelity is not an object"], False, False, False
     status = fidelity.get("status")
-    if status in {"passed", "failed", "unverified", "not_applicable"}:
+    if status in KNOWN_FIDELITY_STATUSES:
         summary["fidelity_status"] = status
-    if status != "passed":
+    if status not in KNOWN_FIDELITY_STATUSES:
+        reasons.append(f"{label}: fidelity status is not a recognized decision status")
+        valid = False
+    elif status != "passed":
         reasons.append(f"{label}: fidelity status is not 'passed'")
         failed = True
-        if not isinstance(status, str):
-            valid = False
     fallback = fidelity.get("fallback")
     if fallback is not None:
         if not isinstance(fallback, str):
@@ -400,8 +408,12 @@ def _evaluate_private_document(label: str, document: Any) -> tuple[dict, list[st
     else:
         summary["failed_page_count"] = len(failed_pages)
         if failed_pages:
-            reasons.append(f"{label}: failed_pages is not empty ({len(failed_pages)})")
-            failed = True
+            if status == "failed":
+                reasons.append(f"{label}: failed_pages is not empty ({len(failed_pages)})")
+                failed = True
+            else:
+                reasons.append(f"{label}: failed_pages is not empty for a non-failed status")
+                valid = False
     reason_counts = fidelity.get("reason_counts")
     if not isinstance(reason_counts, dict):
         reasons.append(f"{label}: reason_counts is not an object")
@@ -413,13 +425,16 @@ def _evaluate_private_document(label: str, document: Any) -> tuple[dict, list[st
             reasons.append(f"{label}: reason_counts contains unknown codes")
             valid = False
         if reason_counts:
-            reasons.append(f"{label}: reason_counts is not empty ({len(reason_counts)})")
-            failed = True
+            if status == "failed":
+                reasons.append(f"{label}: reason_counts is not empty ({len(reason_counts)})")
+                failed = True
+            else:
+                reasons.append(f"{label}: reason_counts is not empty for a non-failed status")
+                valid = False
     metrics = fidelity.get("metrics")
     if not isinstance(metrics, list) or not metrics:
         reasons.append(f"{label}: fidelity metrics are missing or empty")
         valid = False
-        failed = True
         metrics = []
     else:
         summary["metrics_count"] = len(metrics)
@@ -427,32 +442,27 @@ def _evaluate_private_document(label: str, document: Any) -> tuple[dict, list[st
     if "source_pages" not in fidelity:
         reasons.append(f"{label}: source_pages is missing")
         valid = False
-        failed = True
     elif not _is_count(source_pages):
         reasons.append(f"{label}: source_pages is not a non-negative integer")
         valid = False
-        failed = True
     elif source_pages != len(metrics):
         reasons.append(f"{label}: metrics cover {len(metrics)} pages but source_pages={source_pages}")
-        failed = True
+        valid = False
     truncated = fidelity.get("metrics_truncated")
     if "metrics_truncated" not in fidelity:
         reasons.append(f"{label}: metrics_truncated is missing")
         valid = False
-        failed = True
     elif not isinstance(truncated, bool):
         reasons.append(f"{label}: metrics_truncated is not a boolean")
         valid = False
-        failed = True
     elif truncated is True:
         reasons.append(f"{label}: fidelity metrics were truncated")
-        failed = True
+        valid = False
     seen_pages: set[int] = set()
     for index, metric in enumerate(metrics):
         if not isinstance(metric, dict):
             reasons.append(f"{label}: metrics[{index}] is not an object")
             valid = False
-            failed = True
             continue
         page_index = metric.get("page_index")
         if _is_count(page_index):
@@ -460,17 +470,14 @@ def _evaluate_private_document(label: str, document: Any) -> tuple[dict, list[st
             if page_index in seen_pages:
                 reasons.append(f"{label}: duplicate metric coverage for {label_page}")
                 valid = False
-                failed = True
             seen_pages.add(page_index)
             if _is_count(page_count) and page_index >= page_count:
                 reasons.append(f"{label}: {label_page} is outside page_count={page_count}")
                 valid = False
-                failed = True
         else:
             label_page = f"metrics[{index}]"
             reasons.append(f"{label}: {label_page} page_index is invalid")
             valid = False
-            failed = True
         for field, threshold in (
             ("word_boundary", MIN_WORD_BOUNDARY),
             ("text_recall", MIN_TEXT_RECALL),
@@ -479,7 +486,6 @@ def _evaluate_private_document(label: str, document: Any) -> tuple[dict, list[st
             if field not in metric:
                 reasons.append(f"{label}: {label_page} {field} is missing")
                 valid = False
-                failed = True
                 continue
             value = metric[field]
             if value is None:
@@ -487,7 +493,6 @@ def _evaluate_private_document(label: str, document: Any) -> tuple[dict, list[st
             if not _is_number(value):
                 reasons.append(f"{label}: {label_page} {field} is not a finite number")
                 valid = False
-                failed = True
             elif value < threshold:
                 reasons.append(f"{label}: {label_page} {field} {value:g} < {threshold:g}")
                 failed = True
@@ -496,7 +501,6 @@ def _evaluate_private_document(label: str, document: Any) -> tuple[dict, list[st
             if not isinstance(metric_reasons, list):
                 reasons.append(f"{label}: {label_page} reasons is not a list")
                 valid = False
-                failed = True
             elif metric_reasons:
                 reasons.append(f"{label}: {label_page} has gate reasons")
                 failed = True
@@ -554,14 +558,14 @@ def evaluate_private(payload: Any) -> dict:
         for index, (_raw_key, document) in enumerate(items):
             label = f"private_{index + 1}"
             sha256 = document.get("sha256") if isinstance(document, dict) else None
-            if not isinstance(sha256, str) or not sha256:
+            if not isinstance(sha256, str) or not _SHA256.fullmatch(sha256):
                 continue
             if sha256 in seen_identities:
                 reasons.append(f"{label}: duplicate document identity with {seen_identities[sha256]}")
                 valid = False
             else:
                 seen_identities[sha256] = label
-    for index, (raw_key, document) in enumerate(items):
+    for index, (_raw_key, document) in enumerate(items):
         label = f"private_{index + 1}"
         summary, document_reasons, document_valid, document_failed, fallback_standard = _evaluate_private_document(
             label, document
@@ -574,8 +578,8 @@ def evaluate_private(payload: Any) -> dict:
         if fallback_standard:
             fallback_documents += 1
         sha256 = document.get("sha256") if isinstance(document, dict) else None
-        key = sha256 if isinstance(sha256, str) and sha256 else f"private:{raw_key}"
-        samples.append({"key": key, "failed": document_failed})
+        if isinstance(sha256, str) and _SHA256.fullmatch(sha256):
+            samples.append({"key": sha256, "failed": document_failed})
     if report_ok is False and not any(sample["failed"] for sample in samples):
         reasons.append("private report ok is false but every document passed")
         valid = False
