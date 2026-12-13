@@ -10,6 +10,14 @@ if (!HTMLDialogElement.prototype.showModal) {
   };
 }
 
+class MockResizeObserver {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
+if (!("ResizeObserver" in globalThis)) {
+  globalThis.ResizeObserver = MockResizeObserver as never;
+}
 
 const storageValues = new Map<string, string>();
 Object.defineProperty(window, "localStorage", {
