@@ -1,70 +1,118 @@
-import { test, expect, request as playwrightRequest } from "@playwright/test";
+import { test, expect } from "@playwright/test";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { authedRequest } from "./support";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const paper = path.resolve(here, "../../../fixtures/open-papers/P2_generic_feedback_children.pdf");
-const API = "http://localhost:5173";
+const shots = path.resolve(here, "../../../artifacts/reader-qa");
+
+test.use({ permissions: ["clipboard-read", "clipboard-write"] });
 
 test.describe.serial("连续阅读器", () => {
   let projectId = "";
   let documentId = "";
+  let evidenceId = "";
+  let evidencePage = 0;
 
   test.beforeAll(async () => {
-    const api = await playwrightRequest.newContext({ baseURL: API });
+    fs.mkdirSync(shots, { recursive: true });
+    const api = await authedRequest();
     const project = await api.post("/api/v1/projects", {
       data: { name: "连续阅读验证", research_direction: "反馈与学习", research_question: "反馈如何影响学习？" },
     });
     expect(project.ok()).toBeTruthy();
     projectId = (await project.json()).id;
-    const fs = await import("node:fs/promises");
-    const form = new FormData();
-    form.append("files", new Blob([await fs.readFile(paper)], { type: "application/pdf" }), path.basename(paper));
-    const imported = await fetch(`${API}/api/v1/projects/${projectId}/imports`, { method: "POST", body: form });
-    expect(imported.status).toBe(200);
-    const documents = await (await imported.json()).files;
+    const fsPromises = await import("node:fs/promises");
+    const imported = await api.post(`/api/v1/projects/${projectId}/imports`, {
+      multipart: {
+        files: {
+          name: path.basename(paper),
+          mimeType: "application/pdf",
+          buffer: await fsPromises.readFile(paper),
+        },
+      },
+    });
+    expect(imported.status()).toBe(200);
+    const documents = (await imported.json()).files;
     documentId = documents[0].document_id;
     const analyze = await api.post(`/api/v1/projects/${projectId}/analyze`, { data: { document_ids: [documentId] } });
     expect(analyze.ok()).toBeTruthy();
     const taskId = (await analyze.json()).task_id;
-    await expect.poll(async () => {
-      const task = await api.get(`/api/v1/tasks/${taskId}`);
-      return (await task.json()).state;
-    }, { timeout: 150_000, intervals: [500, 1000, 2000] }).toBe("complete");
+    await expect
+      .poll(async () => (await (await api.get(`/api/v1/tasks/${taskId}`)).json()).state, { timeout: 150_000, intervals: [500, 1000, 2000] })
+      .toBe("complete");
+
+    for (let index = 0; index < 6 && !evidenceId; index += 1) {
+      const response = await api.get(`/api/v1/documents/${documentId}/pages/${index}`);
+      if (!response.ok()) continue;
+      const payload = await response.json();
+      const evidence = payload.evidence?.[0];
+      if (evidence?.id) {
+        evidenceId = evidence.id;
+        evidencePage = index;
+      }
+    }
     await api.dispose();
   });
 
-  test("滚轮连续翻页、辅助信息归末和 PDF 标签切换", async ({ page }) => {
+  test("原文页、fit-width、翻页、缩放、复制、证据高亮与重排辅助", async ({ page }) => {
     await page.goto(`/p/${projectId}/pdf/${documentId}?page=0`);
-    const reader = page.locator(".reader-document");
-    await expect(reader.locator('[data-page-index="0"] .reader-paragraph').first()).toBeVisible({ timeout: 60_000 });
-    await expect(page.getByRole("button", { name: "上一页" })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "下一页" })).toHaveCount(0);
+    await expect(page.locator('[data-view="original"]')).toBeVisible({ timeout: 60_000 });
+    const first = page.locator('[data-page-index="0"]');
+    await expect(first.locator("canvas")).toBeVisible({ timeout: 60_000 });
+    await expect(first.locator(".pdf-text-layer span").first()).toBeVisible({ timeout: 60_000 });
+    expect(await first.locator(".pdf-text-layer span").count()).toBeGreaterThan(20);
+    await page.screenshot({ path: path.join(shots, "original.png") });
 
-    const before = await reader.evaluate((element) => element.scrollTop);
-    await reader.hover();
-    await page.mouse.wheel(0, 900);
-    await expect.poll(() => reader.evaluate((element) => element.scrollTop)).toBeGreaterThan(before);
-    await reader.locator('[data-page-index="1"]').scrollIntoViewIfNeeded();
-    await expect(page.locator(".pdf-meta")).toHaveText("P2 / 6");
+    const widthBefore = await first.locator("canvas").evaluate((element) => Number.parseFloat(getComputedStyle(element).width));
+    await page.getByLabel("页面缩放").evaluate((element) => {
+      const input = element as HTMLInputElement;
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+      setter?.call(input, "2");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await expect
+      .poll(() => first.locator("canvas").evaluate((element) => Number.parseFloat(getComputedStyle(element).width)))
+      .toBeGreaterThan(widthBefore);
+    await page.screenshot({ path: path.join(shots, "zoomed.png") });
 
-    await reader.locator('[data-page-index="2"]').scrollIntoViewIfNeeded();
-    await expect(page.locator(".pdf-meta")).toHaveText("P3 / 6");
+    await page.getByRole("button", { name: "下一页" }).click();
+    await expect(page).toHaveURL(/page=1/);
+    await page.getByRole("button", { name: "上一页" }).click();
+    await expect(page).toHaveURL(/page=0/);
+    await first.scrollIntoViewIfNeeded();
 
-    const summary = page.locator(".reader-administrative > summary");
-    await summary.scrollIntoViewIfNeeded();
-    await expect(summary).toHaveText(/出版与作者信息/);
-    await summary.click();
-    const administrative = page.locator(".reader-administrative");
-    await expect(administrative).toHaveAttribute("open", "");
-    await expect(administrative).toContainText("Funding:");
-    await expect(administrative).toContainText("Received");
+    const spans = first.locator(".pdf-text-layer span");
+    const boxes = [];
+    for (let index = 0; index < Math.min(14, await spans.count()); index += 1) {
+      const box = await spans.nth(index).boundingBox();
+      if (box && box.width > 0 && box.height > 0 && box.y > 0) boxes.push(box);
+    }
+    expect(boxes.length).toBeGreaterThan(2);
+    const start = boxes[0];
+    const end = boxes[boxes.length - 1];
+    await page.mouse.move(start.x + 2, start.y + start.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(end.x + Math.max(2, end.width - 2), end.y + end.height / 2, { steps: 12 });
+    await page.mouse.up();
+    expect((await page.evaluate(() => window.getSelection()?.toString() ?? "")).trim().length).toBeGreaterThan(10);
+    await page.screenshot({ path: path.join(shots, "selection.png") });
+    await page.keyboard.press(process.platform === "darwin" ? "Meta+C" : "Control+C");
+    expect((await page.evaluate(async () => navigator.clipboard.readText())).length).toBeGreaterThan(10);
 
-    await page.getByRole("tab", { name: "AI", exact: true }).click();
-    await page.getByRole("tab", { name: "PDF", exact: true }).click();
-    const canvas = page.locator("canvas");
-    await expect(canvas).toBeVisible();
-    expect(await canvas.evaluate((element) => (element as HTMLCanvasElement).width)).toBeGreaterThan(0);
-    expect(await canvas.evaluate((element) => (element as HTMLCanvasElement).toDataURL().length)).toBeGreaterThan(10_000);
+    expect(evidenceId).toBeTruthy();
+    await page.goto(`/p/${projectId}/pdf/${documentId}?page=${evidencePage}&evidence=${evidenceId}`);
+    await expect(page.getByTestId("evidence-highlight")).toBeVisible({ timeout: 60_000 });
+    await page.screenshot({ path: path.join(shots, "evidence.png") });
+
+    await page.getByRole("button", { name: /重排（辅助）/ }).click();
+    const dialog = page.getByRole("dialog", { name: /重排（辅助，非原文）/ });
+    await expect(dialog).toBeVisible();
+    await expect(dialog.locator("[data-reflow-page]").first()).toBeVisible();
+    await page.screenshot({ path: path.join(shots, "reflow.png") });
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
   });
 });

@@ -20,7 +20,7 @@ test("解析完成后当前 PDF 页自动刷新，无需手动重载", async ({ 
   await page.getByRole("button", { name: "解析该文献" }).click();
 
   // No reload: the open page query is invalidated by document.parsed/task.finished.
-  await expect(page.locator(".reader-article h1")).toContainText("Immediate Feedback and Learning Outcomes in Undergraduate Courses", {
+  await expect(page.locator(".reader-document-meta h1")).toContainText("Immediate Feedback and Learning Outcomes in Undergraduate Courses", {
     timeout: 45_000,
   });
   await expect(page.getByText("尚未解析", { exact: true })).toHaveCount(0);
