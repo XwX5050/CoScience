@@ -265,7 +265,7 @@ AND upgraded.bbox_invalid <= original.bbox_invalid
 - `onMouseUp` 读取原生 textLayer 选区，按 `evidenceHitsForRects` 解析证据；选中文字问 AI 使用完整选区和全部命中证据 ID。
 - 批注附着到交叠面积最大的 block/evidence；`quote` 为用户实际选中的文字，`locator = {page_index, block_id, evidence_ids}`。跨 block 选区若无法通过服务端 quote 校验，界面给出明确提示，不静默改写 quote。
 - 证据高亮层位于 canvas 之上、textLayer 之下；`pointer-events: none`；焦点证据 `?evidence=` 用更明显的 outline。
-- 批注标记显示在对应页的证据 bbox 旁；侧栏列出当前文档批注，点击滚动到页。
+- 侧栏列出当前文档批注；点击批注跳到对应页，原文页保留证据 bbox 高亮。
 
 #### 4.5.4 重排仅辅助
 

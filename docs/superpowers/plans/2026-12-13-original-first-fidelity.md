@@ -2822,6 +2822,7 @@ describe("OriginalPdfViewer", () => {
         zoom={1}
         pages={PAGES}
         focusEvidence="ev_0"
+        scrollTo={{ index: 0, token: 0 }}
         onPageChange={vi.fn()}
         onSelection={vi.fn()}
       />,
@@ -2840,6 +2841,7 @@ describe("OriginalPdfViewer", () => {
         zoom={1}
         pages={PAGES}
         focusEvidence={null}
+        scrollTo={{ index: 0, token: 0 }}
         onPageChange={vi.fn()}
         onSelection={vi.fn()}
       />,
@@ -2855,6 +2857,7 @@ describe("OriginalPdfViewer", () => {
         zoom={2}
         pages={PAGES}
         focusEvidence={null}
+        scrollTo={{ index: 0, token: 0 }}
         onPageChange={vi.fn()}
         onSelection={vi.fn()}
       />,
@@ -2969,6 +2972,7 @@ export interface OriginalPdfViewerProps {
   zoom: number;
   pages: Map<number, PagePayload>;
   focusEvidence: string | null;
+  scrollTo: { index: number; token: number };
   onPageChange: (index: number) => void;
   onSelection: (selection: ReaderSelection) => void;
 }
@@ -2980,11 +2984,12 @@ export function OriginalPdfViewer({
   zoom,
   pages,
   focusEvidence,
+  scrollTo,
   onPageChange,
   onSelection,
 }: OriginalPdfViewerProps) {
   const viewerRef = useRef<HTMLDivElement>(null);
-  const lastScrolled = useRef(-1);
+  const lastScrollToken = useRef(0);
   const onPageChangeRef = useRef(onPageChange);
   onPageChangeRef.current = onPageChange;
 
@@ -3007,12 +3012,11 @@ export function OriginalPdfViewer({
   }, [pageCount]);
 
   useEffect(() => {
-    if (lastScrolled.current === pageIndex) return;
-    const target = viewerRef.current?.querySelector<HTMLElement>(`[data-page-index="${pageIndex}"]`);
-    if (!target) return;
-    lastScrolled.current = pageIndex;
-    target.scrollIntoView({ block: "start" });
-  }, [pageIndex, pageCount]);
+    if (scrollTo.token === lastScrollToken.current) return;
+    lastScrollToken.current = scrollTo.token;
+    const target = viewerRef.current?.querySelector<HTMLElement>(`[data-page-index="${scrollTo.index}"]`);
+    target?.scrollIntoView({ block: "start" });
+  }, [scrollTo]);
 
   const onMouseUp = () => {
     const selection = window.getSelection();
@@ -3330,6 +3334,7 @@ export function PdfPage() {
   const requestedPage = Number.isInteger(requested) && requested >= 0 ? requested : 0;
   const focusEvidence = params.get("evidence");
   const [zoom, setZoom] = useState(1);
+  const [scrollTo, setScrollTo] = useState({ index: 0, token: 0 });
   const [readerMode, setReaderMode] = useState<"ai" | "notes">("ai");
   const [reflowOpen, setReflowOpen] = useState(false);
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -3401,14 +3406,22 @@ export function PdfPage() {
     setParams(next, { replace: true });
   }, [documentInfo.isSuccess, pageCount, pageIndex, params, setParams]);
 
-  const goToPage = (index: number) => {
+  const goToPage = (index: number, explicit = true) => {
     const next = Math.max(0, Math.min(pageCount - 1, index));
     setParams((current) => {
       const updated = new URLSearchParams(current);
       updated.set("page", String(next));
       return updated;
     }, { replace: true });
+    if (explicit) {
+      setScrollTo((current) => ({ index: next, token: current.token + 1 }));
+    }
   };
+
+  useEffect(() => {
+    if (!pdf.doc || scrollTo.token > 0) return;
+    setScrollTo({ index: pageIndex, token: 1 });
+  }, [pdf.doc, pageIndex, scrollTo.token]);
 
   const ask = async (mode: "explain" | "followup" | "compare") => {
     if (!selection) return;
@@ -3463,6 +3476,9 @@ export function PdfPage() {
 
   const currentPage = pages.get(pageIndex);
   const pageError = pageQueries[pageIndex]?.error instanceof ApiError ? pageQueries[pageIndex].error : null;
+  const currentEvidenceIds = new Set(
+    [...pages.values()].flatMap((payload) => payload.evidence.map((evidence) => evidence.id)),
+  );
 
   return (
     <div className="reader-layout">
@@ -3544,7 +3560,8 @@ export function PdfPage() {
             zoom={zoom}
             pages={pages}
             focusEvidence={focusEvidence}
-            onPageChange={goToPage}
+            scrollTo={scrollTo}
+            onPageChange={(index) => goToPage(index, false)}
             onSelection={(next) => {
               setSelection({ ...next, x: 24, y: 84 });
               setNoteOpen(false);
@@ -3577,6 +3594,9 @@ export function PdfPage() {
             {(annotations.data?.items ?? []).map((note) => (
               <article className="margin-note" key={note.id}>
                 <p>{note.comment}</p>
+                {note.evidence_id && !currentEvidenceIds.has(note.evidence_id) ? (
+                  <span className="tiny muted">基于旧解析</span>
+                ) : null}
                 <button className="btn btn-ghost btn-sm" type="button" onClick={() => goToPage(note.locator?.page_index ?? 0)}>
                   第 {(note.locator?.page_index ?? 0) + 1} 页
                 </button>
@@ -3857,7 +3877,7 @@ test("原文页、翻页、缩放、划词复制、证据高亮与重排辅助",
   await page.mouse.up();
   const selected = await page.evaluate(() => window.getSelection()?.toString() ?? "");
   expect(selected.trim().length).toBeGreaterThan(10);
-  await page.keyboard.press("Meta+C");
+  await page.keyboard.press(process.platform === "darwin" ? "Meta+C" : "Control+C");
   const copied = await page.evaluate(async () => navigator.clipboard.readText());
   expect(copied.length).toBeGreaterThan(10);
 
@@ -3884,7 +3904,7 @@ Expected: FAIL（旧 UI 无 `[data-view="original"]` 或 textLayer）。该命�
 
 按失败点修：
 - 无 textLayer span：检查 `pdfTextLayer.ts` 的 `--scale-factor` 和 PDF 页是否真的渲染；不要退回透明 block 覆盖层。
-- 复制为空：确认 `permissions` 生效、选区在 `.pdf-text-layer` 上、`Meta+C` 在 macOS 上发送；不要用 `document.execCommand`。
+- 复制为空：确认 `permissions` 生效、选区在 `.pdf-text-layer` 上、macOS 发送 `Meta+C`（其他平台 `Control+C`）；不要用 `document.execCommand`。
 - 缩放宽度不变：检查 `.pdf-page canvas { max-width: none; }`，以及 `PageLayer` 是否把 `viewport.width` 写进 `canvas.style.width`。
 - 高亮不显示：确认 page payload evidence 有 `block_id`，且 `OriginalPdfViewer` 的 evidence 层在 canvas 之上。
 
