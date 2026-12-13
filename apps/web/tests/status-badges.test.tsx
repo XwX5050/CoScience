@@ -324,6 +324,18 @@ describe("Overview 核验说明", () => {
     expect(screen.getAllByText("待核验")).toHaveLength(2);
     expect(screen.getByText("未报告（已记录否定检索）")).toBeInTheDocument();
     expect(screen.getByText("待核验（否定检索命中）")).toBeInTheDocument();
+
+    // The note lives once in the card-level details, never in a row tooltip.
+    for (const badge of screen.getAllByText("待核验")) {
+      expect(badge.getAttribute("title")).not.toContain("模型不确定样本量");
+    }
+    expect(screen.getByText("待核验（否定检索命中）").getAttribute("title")).not.toContain(
+      "正文检索到样本量证据",
+    );
+    const titles = [...document.querySelectorAll("[title]")].map((element) => element.getAttribute("title") ?? "");
+    expect(titles.some((title) => title.includes("模型不确定样本量"))).toBe(false);
+    expect(titles.some((title) => title.includes("正文检索到样本量证据"))).toBe(false);
+
     expect(screen.queryByText("已核验")).toBeNull();
     expect(screen.queryByText("通过")).toBeNull();
   });

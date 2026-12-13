@@ -380,9 +380,9 @@ export function OverviewPage() {
                           <EvidenceChip key={evidenceId} evidenceId={evidenceId} />
                         ))}
                         {sentence.statement_type === "not_reported_conflict" ? (
-                          <StatusBadge kind="not_reported_conflict" detail={cardSentence?.verification_note} />
+                          <StatusBadge kind="not_reported_conflict" />
                         ) : sentence.status === "needs_review" ? (
-                          <StatusBadge kind="needs_review" detail={cardSentence?.verification_note} />
+                          <StatusBadge kind="needs_review" />
                         ) : sentence.statement_type === "not_reported" ? (
                           <StatusBadge kind="not_reported" />
                         ) : null}
