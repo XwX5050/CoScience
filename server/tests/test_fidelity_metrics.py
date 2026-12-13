@@ -280,6 +280,68 @@ def test_missing_numeric_lines_are_not_skipped_as_noise() -> None:
     assert report.pages[0].missing_examples
 
 
+def test_author_affiliation_superscript_boundary_is_not_text_loss() -> None:
+    # Synthetic names keep the real name+superscript token boundary private.
+    authors = (
+        "Alpha Bravo1\n, Charlie Delta2\n, Echo Foxtrot3\n, Golf Hotel4\n"
+        ", India Juliet5\n, Kilo Lima6\n, Mike November1\n, Oscar Papa7\n, and Quebec Romeo8"
+    )
+    parsed_authors = (
+        "Alpha Bravo 1 , Charlie Delta 2 , Echo Foxtrot 3 , Golf Hotel 4 , "
+        "India Juliet 5 , Kilo Lima 6 , Mike November 1 , Oscar Papa 7 , and Quebec Romeo 8"
+    )
+    body = (
+        "participants completed the main experiment and the results were compared "
+        "across all conditions for every participant within the research study"
+    )
+    parsed = f"{parsed_authors}\n{body}"
+    report = evaluate_fidelity(
+        [_page(parsed, _body(parsed))],
+        [_probe(f"{authors}\n{body}")],
+        {0: {"blocks": []}},
+        ["native"],
+    )
+    assert report.status == "passed"
+    assert all("text_loss" not in page.reasons for page in report.pages)
+
+
+def test_same_line_author_superscript_token_boundary_is_covered() -> None:
+    from app.parsing.fidelity import _missing_examples
+
+    assert _missing_examples("Alpha Bravo1", ["Alpha Bravo 1"], "") == ([], 0)
+
+
+@pytest.mark.parametrize(
+    "parsed",
+    [
+        "Alpha 1",
+        "Alpha Bravo 2",
+        "Alpha Bravo 21",
+        "Alpha 1 Bravo",
+        "Alpha Brav o 1",
+    ],
+)
+def test_author_superscript_negative_cases_still_missing(parsed: str) -> None:
+    from app.parsing.fidelity import _missing_examples
+
+    assert _missing_examples("Alpha Bravo1", [parsed], "") == (["bravo1"], 1)
+
+
+def test_author_superscript_tokens_are_not_assembled_across_blocks() -> None:
+    from app.parsing.fidelity import _missing_examples
+
+    assert _missing_examples("Alpha Bravo1", ["Alpha Bravo", "1"], "") == (["bravo1"], 1)
+
+
+def test_lost_author_lines_still_missing_with_superscript_boundary_rule() -> None:
+    from app.parsing.fidelity import _missing_examples
+
+    source = "Alpha Bravo1\nCharlie Delta2\nEcho Foxtrot3\nGolf Hotel4\nIndia Juliet5"
+    examples, total = _missing_examples(source, ["Alpha Bravo 1\nCharlie Delta 2"], "")
+    assert total == 6
+    assert examples
+
+
 @pytest.mark.parametrize("hyphen", ["\u2010", "\u2011", "\u2012", "\u2013", "\u2043"])
 def test_unicode_line_end_hyphens_are_joined(hyphen: str) -> None:
     from app.parsing.fidelity import _normalise

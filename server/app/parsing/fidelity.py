@@ -151,8 +151,31 @@ def text_recall(source: str, parsed: str, formula: str = "") -> float | None:
     return sum(1 for token in source_tokens if token in haystack) / len(source_tokens)
 
 
+_SUPERSCRIPT_TOKEN = re.compile(r"([a-z]{2,})(\d+)")
+
+
+def _covered_by_parsed_run(token: str, parsed_lines: Sequence[Sequence[str]]) -> bool:
+    """True when one parsed block splits a name/superscript token into its parts.
+
+    PDF text often emits ``Surname1`` while the parser emits ``Surname 1``.
+    Only the exact name token followed by its exact digit token inside one
+    parsed block matches, so an unrelated number, a partial or letter-level
+    concatenation, or a pair borrowed across blocks stays missing.
+    """
+    match = _SUPERSCRIPT_TOKEN.fullmatch(token)
+    if match is None:
+        return False
+    name, digits = match.groups()
+    for tokens in parsed_lines:
+        for left, right in zip(tokens, tokens[1:], strict=False):
+            if left == name and right == digits:
+                return True
+    return False
+
+
 def _missing_examples(source: str, body_texts: Sequence[str], formula: str) -> tuple[list[str], int]:
-    parsed_lines = [set(_line_tokens(text)) for text in body_texts if text.strip()]
+    parsed_token_lines = [_line_tokens(text) for text in body_texts if text.strip()]
+    parsed_lines = [set(tokens) for tokens in parsed_token_lines]
     all_parsed = set().union(*parsed_lines) if parsed_lines else set()
     formula_tokens = _line_tokens(formula)
     examples: list[str] = []
@@ -162,7 +185,11 @@ def _missing_examples(source: str, body_texts: Sequence[str], formula: str) -> t
         if len(line_tokens) < 2:
             continue
         unique = set(line_tokens)
-        missing = [token for token in line_tokens if token not in all_parsed]
+        missing = [
+            token
+            for token in line_tokens
+            if token not in all_parsed and not _covered_by_parsed_run(token, parsed_token_lines)
+        ]
         if len(missing) / len(line_tokens) < 0.40:
             continue
         # A line that is mostly present in one parsed block is a reflow/OCR
