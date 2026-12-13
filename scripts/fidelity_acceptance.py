@@ -14,8 +14,11 @@ import argparse
 import datetime as dt
 import json
 import math
+import os
 import pathlib
+import re
 import sys
+import tempfile
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -26,6 +29,12 @@ MIN_WORD_BOUNDARY = 0.98
 MIN_TEXT_RECALL = 0.97
 MIN_TABLE_RECALL = 0.98
 
+PUBLIC_SOURCES = ROOT / "fixtures/open-papers/sources.json"
+PUBLIC_GOLDEN = ROOT / "fixtures/expected/original_fidelity_golden.json"
+CONTROLLED_PUBLIC_FILE = "spaced_two_tables.pdf"
+MIN_PUBLIC_PAPERS = 6
+MIN_PRIVATE_DOCUMENTS = 2
+
 DEFAULT_PUBLIC_CHECK = "artifacts/original-fidelity-check.json"
 DEFAULT_PRIVATE = "artifacts/original-fidelity-private.json"
 DEFAULT_E2E = "apps/web/test-results/e2e-report.json"
@@ -34,6 +43,43 @@ DEFAULT_OUTPUT = "artifacts/original-fidelity-acceptance.json"
 DEFAULT_REQUIRED_E2E_FILE = "continuous-reader.spec.ts"
 B_SAMPLE_THRESHOLD = 2
 BUNDLE_OPTIONAL_CHECKS = frozenset({"signed"})
+KNOWN_FIDELITY_REASON_CODES = frozenset(
+    {"geometry_unverified", "word_glue", "text_loss", "table_loss", "table_structure"}
+)
+BUNDLE_REQUIRED_CHECKS = frozenset(
+    {
+        "app_exists",
+        "gui_binary",
+        "bundled_sidecar",
+        "bundled_ai_runtime",
+        "dist_sidecar",
+        "dist_ai_runtime",
+        "real_paper_fixture",
+        "source_fingerprint",
+        "model_assets",
+        "sidecar_identity",
+        "ai_runtime_identity",
+        "ai_runtime_self_check",
+        "ai_runtime_loopback",
+        "ai_runtime_nested_signing",
+        "bundled_sidecar_ready",
+        "workflow_executed",
+        "real_paper_workflow",
+        "frozen_multiprocessing",
+    }
+)
+BUNDLE_WORKFLOW_REQUIRED = (
+    "workflow_executed",
+    "project_created",
+    "imported",
+    "unparsed_ok",
+    "task_ok",
+    "page_text_ok",
+    "summary_ok",
+    "vector_ok",
+)
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_PARSER_VERSION = re.compile(r"[A-Za-z0-9._+-]{1,64}")
 _MISSING = object()
 
 
@@ -84,8 +130,8 @@ def _is_count(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def _read_report(path: pathlib.Path, label: str) -> tuple[Any, list[str]]:
-    display = _display_path(path)
+def _read_report(path: pathlib.Path, label: str, *, display_path: bool = True) -> tuple[Any, list[str]]:
+    display = _display_path(path) if display_path else "private report"
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -103,16 +149,80 @@ def _read_report(path: pathlib.Path, label: str) -> tuple[Any, list[str]]:
         return _MISSING, [f"{label} is not valid JSON at line {exc.lineno} column {exc.colno}: {display}"]
 
 
+def _expected_public_identities() -> tuple[dict[str, str], list[str]]:
+    """The exact public sample set from sources.json plus the controlled PDF."""
+    reasons: list[str] = []
+    expected: dict[str, str] = {}
+    sources, problems = _read_report(PUBLIC_SOURCES, "public sample sources")
+    if sources is _MISSING:
+        return {}, problems
+    if not isinstance(sources, dict):
+        return {}, ["public sample sources root is not a JSON object"]
+    papers = sources.get("papers")
+    if not isinstance(papers, list) or not papers:
+        return {}, ["public sample sources papers is missing or empty"]
+    if len(papers) < MIN_PUBLIC_PAPERS:
+        reasons.append(f"public sample sources lists fewer than {MIN_PUBLIC_PAPERS} papers: {len(papers)}")
+    for index, paper in enumerate(papers):
+        if not isinstance(paper, dict):
+            reasons.append(f"public sample sources papers[{index}] is not an object")
+            continue
+        file = paper.get("file")
+        sha256 = paper.get("sha256")
+        if not isinstance(file, str) or not file:
+            reasons.append(f"public sample sources papers[{index}] file is invalid")
+            continue
+        if not isinstance(sha256, str) or not _SHA256.fullmatch(sha256):
+            reasons.append(f"public sample sources {file} sha256 is invalid")
+            continue
+        if file in expected:
+            reasons.append(f"public sample sources duplicates {file}")
+            continue
+        expected[file] = sha256
+    golden, golden_problems = _read_report(PUBLIC_GOLDEN, "public fidelity golden")
+    if golden is _MISSING:
+        reasons.extend(golden_problems)
+        return expected, reasons
+    if not isinstance(golden, dict):
+        reasons.append("public fidelity golden root is not a JSON object")
+        return expected, reasons
+    observed = golden.get("observed")
+    documents = golden.get("documents")
+    if not isinstance(observed, dict):
+        reasons.append("public fidelity golden observed is missing or not an object")
+        observed = {}
+    if not isinstance(documents, dict):
+        reasons.append("public fidelity golden documents is missing or not an object")
+        documents = {}
+    controlled = observed.get(CONTROLLED_PUBLIC_FILE)
+    controlled_sha = controlled.get("sha256") if isinstance(controlled, dict) else None
+    if not isinstance(controlled_sha, str) or not _SHA256.fullmatch(controlled_sha):
+        reasons.append(f"public fidelity golden has no valid sha256 for {CONTROLLED_PUBLIC_FILE}")
+    elif CONTROLLED_PUBLIC_FILE in expected:
+        reasons.append(f"public sample sources unexpectedly includes {CONTROLLED_PUBLIC_FILE}")
+    else:
+        expected[CONTROLLED_PUBLIC_FILE] = controlled_sha
+    for file, sha256 in expected.items():
+        entry = observed.get(file)
+        observed_sha = entry.get("sha256") if isinstance(entry, dict) else None
+        if observed_sha != sha256:
+            reasons.append(f"public fidelity golden sha256 does not match sources for {file}")
+        if file not in documents:
+            reasons.append(f"public fidelity golden has no document spec for {file}")
+    return expected, reasons
+
+
 def evaluate_public(payload: Any) -> dict:
     reasons: list[str] = []
     samples: list[dict] = []
     valid = True
-    failed_documents: list[str] = []
+    failed_names: set[str] = set()
     if not isinstance(payload, dict):
         return {
             "ok": False,
             "valid": False,
             "mode": None,
+            "expected_documents": None,
             "documents": 0,
             "failed_documents": [],
             "reasons": ["public check root is not a JSON object"],
@@ -127,12 +237,17 @@ def evaluate_public(payload: Any) -> dict:
         reasons.append(f"public check ok is not true: {root_ok!r}")
         if not isinstance(root_ok, bool):
             valid = False
-    documents = payload.get("documents")
-    if not isinstance(documents, list) or not documents:
+    documents_value = payload.get("documents")
+    if not isinstance(documents_value, list) or not documents_value:
         reasons.append("public check documents is missing or empty")
         valid = False
-        documents = []
-    for index, document in enumerate(documents):
+        documents_value = []
+    expected, manifest_reasons = _expected_public_identities()
+    if manifest_reasons:
+        reasons.extend(manifest_reasons)
+        valid = False
+    report: dict[str, dict] = {}
+    for index, document in enumerate(documents_value):
         if not isinstance(document, dict):
             reasons.append(f"public check documents[{index}] is not an object")
             valid = False
@@ -140,9 +255,13 @@ def evaluate_public(payload: Any) -> dict:
             continue
         file = document.get("file")
         name = file if isinstance(file, str) and file else f"documents[{index}]"
+        if name in report:
+            reasons.append(f"public check duplicates document {name}")
+            valid = False
+        report[name] = document
+        document_failed = False
         document_ok = document.get("ok")
         failures = document.get("failures")
-        document_failed = False
         if document_ok is not True:
             reasons.append(f"{name}: document ok is not true")
             document_failed = True
@@ -157,19 +276,38 @@ def evaluate_public(payload: Any) -> dict:
                 reasons.append(f"{name}: {failure}")
             document_failed = document_failed or bool(failures)
         if document_failed:
-            failed_documents.append(name)
-        sha256 = document.get("sha256")
-        key = sha256 if isinstance(sha256, str) and sha256 else f"public:{name}"
-        samples.append({"key": key, "failed": document_failed})
-    if root_ok is False and not failed_documents:
+            failed_names.add(name)
+    for name, sha256 in expected.items():
+        document = report.get(name)
+        if document is None:
+            reasons.append(f"public check is missing expected document: {name}")
+            valid = False
+            failed_names.add(name)
+            continue
+        reported_sha = document.get("sha256")
+        if not isinstance(reported_sha, str) or reported_sha != sha256:
+            reasons.append(f"public check sha256 mismatch for {name}")
+            valid = False
+            failed_names.add(name)
+    for name in report:
+        if name not in expected:
+            reasons.append(f"public check has unexpected document: {name}")
+            valid = False
+            failed_names.add(name)
+    if root_ok is False and not failed_names:
         reasons.append("public check ok is false but every document passed")
         valid = False
+    for name, document in report.items():
+        sha256 = document.get("sha256")
+        key = sha256 if isinstance(sha256, str) and sha256 else f"public:{name}"
+        samples.append({"key": key, "failed": name in failed_names})
     return {
         "ok": valid and not reasons,
         "valid": valid,
         "mode": mode if isinstance(mode, str) else None,
-        "documents": len(documents),
-        "failed_documents": failed_documents,
+        "expected_documents": len(expected) if expected else None,
+        "documents": len(documents_value),
+        "failed_documents": sorted(failed_names),
         "reasons": reasons,
         "_samples": samples,
     }
@@ -193,13 +331,13 @@ def _document_items(value: Any) -> list[tuple[str, Any]] | None:
     return None
 
 
-def _evaluate_private_document(document_id: str, document: Any) -> tuple[dict, list[str], bool, bool, bool]:
+def _evaluate_private_document(label: str, document: Any) -> tuple[dict, list[str], bool, bool, bool]:
     reasons: list[str] = []
     valid = True
     failed = False
     fallback_standard = False
     summary: dict[str, Any] = {
-        "document_id": document_id,
+        "sample": label,
         "parser_version": None,
         "page_count": None,
         "fidelity_status": None,
@@ -210,40 +348,40 @@ def _evaluate_private_document(document_id: str, document: Any) -> tuple[dict, l
         "reason_codes": [],
     }
     if not isinstance(document, dict):
-        return summary, [f"{document_id}: document is not an object"], False, True, False
+        return summary, [f"{label}: document is not an object"], False, True, False
     if "error" in document:
-        reasons.append(f"{document_id}: document has an error entry")
+        reasons.append(f"{label}: document has an error entry")
         failed = True
     parser_version = document.get("parser_version")
-    if isinstance(parser_version, str):
+    if isinstance(parser_version, str) and _PARSER_VERSION.fullmatch(parser_version):
         summary["parser_version"] = parser_version
     elif parser_version is not None:
-        reasons.append(f"{document_id}: parser_version is not a string")
+        reasons.append(f"{label}: parser_version is invalid")
         valid = False
     page_count = document.get("page_count")
     if _is_count(page_count):
         summary["page_count"] = page_count
     elif page_count is not None:
-        reasons.append(f"{document_id}: page_count is not a non-negative integer")
+        reasons.append(f"{label}: page_count is not a non-negative integer")
         valid = False
     fidelity = document.get("fidelity")
     if not isinstance(fidelity, dict):
-        return summary, [*reasons, f"{document_id}: fidelity is not an object"], False, True, False
+        return summary, [*reasons, f"{label}: fidelity is not an object"], False, True, False
     status = fidelity.get("status")
-    if isinstance(status, str):
+    if status in {"passed", "failed", "unverified", "not_applicable"}:
         summary["fidelity_status"] = status
     if status != "passed":
-        reasons.append(f"{document_id}: fidelity status is not 'passed': {status!r}")
+        reasons.append(f"{label}: fidelity status is not 'passed'")
         failed = True
         if not isinstance(status, str):
             valid = False
     fallback = fidelity.get("fallback")
     if fallback is not None:
         if not isinstance(fallback, str):
-            reasons.append(f"{document_id}: fallback is not a string")
+            reasons.append(f"{label}: fallback is not a string")
             valid = False
         elif fallback != "standard":
-            reasons.append(f"{document_id}: unsupported fallback {fallback!r}")
+            reasons.append(f"{label}: unsupported fallback value")
             valid = False
         else:
             summary["fallback"] = "standard"
@@ -253,60 +391,84 @@ def _evaluate_private_document(document_id: str, document: Any) -> tuple[dict, l
     if _is_number(score):
         summary["score"] = score
     elif score is not None:
-        reasons.append(f"{document_id}: score is not a finite number")
+        reasons.append(f"{label}: score is not a finite number")
         valid = False
     failed_pages = fidelity.get("failed_pages")
     if not isinstance(failed_pages, list):
-        reasons.append(f"{document_id}: failed_pages is not a list")
+        reasons.append(f"{label}: failed_pages is not a list")
         valid = False
     else:
         summary["failed_page_count"] = len(failed_pages)
         if failed_pages:
-            reasons.append(f"{document_id}: failed_pages is not empty ({len(failed_pages)})")
+            reasons.append(f"{label}: failed_pages is not empty ({len(failed_pages)})")
             failed = True
     reason_counts = fidelity.get("reason_counts")
     if not isinstance(reason_counts, dict):
-        reasons.append(f"{document_id}: reason_counts is not an object")
+        reasons.append(f"{label}: reason_counts is not an object")
         valid = False
     else:
-        summary["reason_codes"] = sorted(reason_counts)
+        summary["reason_codes"] = sorted(code for code in reason_counts if code in KNOWN_FIDELITY_REASON_CODES)
+        unknown_codes = [code for code in reason_counts if code not in KNOWN_FIDELITY_REASON_CODES]
+        if unknown_codes:
+            reasons.append(f"{label}: reason_counts contains unknown codes")
+            valid = False
         if reason_counts:
-            reasons.append(f"{document_id}: reason_counts is not empty ({len(reason_counts)})")
+            reasons.append(f"{label}: reason_counts is not empty ({len(reason_counts)})")
             failed = True
     metrics = fidelity.get("metrics")
     if not isinstance(metrics, list) or not metrics:
-        reasons.append(f"{document_id}: fidelity metrics are missing or empty")
+        reasons.append(f"{label}: fidelity metrics are missing or empty")
         valid = False
+        failed = True
         metrics = []
     else:
         summary["metrics_count"] = len(metrics)
     source_pages = fidelity.get("source_pages")
-    if source_pages is not None:
-        if not _is_count(source_pages):
-            reasons.append(f"{document_id}: source_pages is not a non-negative integer")
-            valid = False
-        elif source_pages != len(metrics):
-            reasons.append(f"{document_id}: metrics cover {len(metrics)} pages but source_pages={source_pages}")
-            failed = True
-    truncated = fidelity.get("metrics_truncated")
-    if truncated is not None and not isinstance(truncated, bool):
-        reasons.append(f"{document_id}: metrics_truncated is not a boolean")
+    if "source_pages" not in fidelity:
+        reasons.append(f"{label}: source_pages is missing")
         valid = False
-    elif truncated is True:
-        reasons.append(f"{document_id}: fidelity metrics were truncated")
         failed = True
+    elif not _is_count(source_pages):
+        reasons.append(f"{label}: source_pages is not a non-negative integer")
+        valid = False
+        failed = True
+    elif source_pages != len(metrics):
+        reasons.append(f"{label}: metrics cover {len(metrics)} pages but source_pages={source_pages}")
+        failed = True
+    truncated = fidelity.get("metrics_truncated")
+    if "metrics_truncated" not in fidelity:
+        reasons.append(f"{label}: metrics_truncated is missing")
+        valid = False
+        failed = True
+    elif not isinstance(truncated, bool):
+        reasons.append(f"{label}: metrics_truncated is not a boolean")
+        valid = False
+        failed = True
+    elif truncated is True:
+        reasons.append(f"{label}: fidelity metrics were truncated")
+        failed = True
+    seen_pages: set[int] = set()
     for index, metric in enumerate(metrics):
         if not isinstance(metric, dict):
-            reasons.append(f"{document_id}: metrics[{index}] is not an object")
+            reasons.append(f"{label}: metrics[{index}] is not an object")
             valid = False
             failed = True
             continue
         page_index = metric.get("page_index")
         if _is_count(page_index):
-            label = f"page {page_index}"
+            label_page = f"page {page_index}"
+            if page_index in seen_pages:
+                reasons.append(f"{label}: duplicate metric coverage for {label_page}")
+                valid = False
+                failed = True
+            seen_pages.add(page_index)
+            if _is_count(page_count) and page_index >= page_count:
+                reasons.append(f"{label}: {label_page} is outside page_count={page_count}")
+                valid = False
+                failed = True
         else:
-            label = f"metrics[{index}]"
-            reasons.append(f"{document_id}: {label} page_index is invalid")
+            label_page = f"metrics[{index}]"
+            reasons.append(f"{label}: {label_page} page_index is invalid")
             valid = False
             failed = True
         for field, threshold in (
@@ -314,24 +476,29 @@ def _evaluate_private_document(document_id: str, document: Any) -> tuple[dict, l
             ("text_recall", MIN_TEXT_RECALL),
             ("table_recall", MIN_TABLE_RECALL),
         ):
-            value = metric.get(field)
+            if field not in metric:
+                reasons.append(f"{label}: {label_page} {field} is missing")
+                valid = False
+                failed = True
+                continue
+            value = metric[field]
             if value is None:
                 continue
             if not _is_number(value):
-                reasons.append(f"{document_id}: {label} {field} is not a finite number")
+                reasons.append(f"{label}: {label_page} {field} is not a finite number")
                 valid = False
                 failed = True
             elif value < threshold:
-                reasons.append(f"{document_id}: {label} {field} {value:g} < {threshold:g}")
+                reasons.append(f"{label}: {label_page} {field} {value:g} < {threshold:g}")
                 failed = True
         metric_reasons = metric.get("reasons")
         if metric_reasons is not None:
             if not isinstance(metric_reasons, list):
-                reasons.append(f"{document_id}: {label} reasons is not a list")
+                reasons.append(f"{label}: {label_page} reasons is not a list")
                 valid = False
                 failed = True
             elif metric_reasons:
-                reasons.append(f"{document_id}: {label} has gate reasons")
+                reasons.append(f"{label}: {label_page} has gate reasons")
                 failed = True
     return summary, reasons, valid, failed, fallback_standard
 
@@ -373,19 +540,41 @@ def evaluate_private(payload: Any) -> dict:
     elif not items:
         reasons.append("private report documents is empty")
         valid = False
-    for document_id, document in items:
+    else:
+        if len(items) < MIN_PRIVATE_DOCUMENTS:
+            reasons.append(
+                f"private report needs at least {MIN_PRIVATE_DOCUMENTS} distinct documents; found {len(items)}"
+            )
+            valid = False
+        raw_keys = [str(key) for key, _document in items]
+        if len(set(raw_keys)) != len(raw_keys):
+            reasons.append("private report has duplicate document identifiers")
+            valid = False
+        seen_identities: dict[str, str] = {}
+        for index, (_raw_key, document) in enumerate(items):
+            label = f"private_{index + 1}"
+            sha256 = document.get("sha256") if isinstance(document, dict) else None
+            if not isinstance(sha256, str) or not sha256:
+                continue
+            if sha256 in seen_identities:
+                reasons.append(f"{label}: duplicate document identity with {seen_identities[sha256]}")
+                valid = False
+            else:
+                seen_identities[sha256] = label
+    for index, (raw_key, document) in enumerate(items):
+        label = f"private_{index + 1}"
         summary, document_reasons, document_valid, document_failed, fallback_standard = _evaluate_private_document(
-            str(document_id), document
+            label, document
         )
         documents.append(summary)
         reasons.extend(document_reasons)
         valid = valid and document_valid
         if document_reasons:
-            failed_documents.append(str(document_id))
+            failed_documents.append(label)
         if fallback_standard:
             fallback_documents += 1
         sha256 = document.get("sha256") if isinstance(document, dict) else None
-        key = sha256 if isinstance(sha256, str) and sha256 else f"private:{document_id}"
+        key = sha256 if isinstance(sha256, str) and sha256 else f"private:{raw_key}"
         samples.append({"key": key, "failed": document_failed})
     if report_ok is False and not any(sample["failed"] for sample in samples):
         reasons.append("private report ok is false but every document passed")
@@ -422,9 +611,16 @@ def _collect_e2e_tests(suites: Any, file_hint: str | None = None) -> tuple[list[
                 continue
             title_value = spec.get("title")
             title = title_value if isinstance(title_value, str) and title_value else f"spec {spec_index}"
+            spec_label = f"{file or ''} > {title}"
+            spec_ok = spec.get("ok")
+            if not isinstance(spec_ok, bool):
+                problems.append(f"e2e spec {spec_label} ok is not a boolean")
+                spec_ok = None
+            elif spec_ok is False:
+                problems.append(f"e2e spec explicitly failed: {spec_label}")
             spec_tests = spec.get("tests")
-            if not isinstance(spec_tests, list):
-                problems.append(f"e2e spec {file or ''} > {title} tests is not a list")
+            if not isinstance(spec_tests, list) or not spec_tests:
+                problems.append(f"e2e spec {spec_label} has no tests")
                 continue
             for test_index, test in enumerate(spec_tests):
                 label = f"{file or ''} > {title}[{test_index}]"
@@ -457,6 +653,8 @@ def _collect_e2e_tests(suites: Any, file_hint: str | None = None) -> tuple[list[
                     {
                         "file": file,
                         "title": title,
+                        "spec_label": spec_label,
+                        "spec_ok": spec_ok,
                         "status": test_status,
                         "result_status": result_status,
                         "result_errors": result_errors,
@@ -541,6 +739,11 @@ def evaluate_e2e(payload: Any, required_file: str | None = DEFAULT_REQUIRED_E2E_
         if status == "expected" and result_status != "passed":
             reasons.append(f"e2e expected test did not pass: {label} ({result_status})")
             valid = False
+        if test["spec_ok"] is True and (
+            status in {"unexpected", "flaky"} or (status == "expected" and result_status != "passed")
+        ):
+            reasons.append(f"e2e spec ok disagrees with failed test: {test['spec_label']}")
+            valid = False
         if status in {"unexpected", "flaky"}:
             failed_tests.append(label)
         if status == "skipped" and result_status != "skipped":
@@ -612,8 +815,9 @@ def evaluate_bundle(payload: Any) -> dict:
     reasons: list[str] = []
     valid = True
     failed_checks: list[str] = []
-    check_results: list[tuple[str, bool]] = []
-    passed_checks = 0
+    skipped_checks: list[str] = []
+    check_results: dict[str, bool] = {}
+    check_objects: dict[str, dict] = {}
     if not isinstance(payload, dict):
         return {
             "ok": False,
@@ -621,15 +825,22 @@ def evaluate_bundle(payload: Any) -> dict:
             "status": None,
             "checks": 0,
             "failed_checks": [],
+            "skipped_checks": [],
             "workflow_keys": [],
             "reasons": ["bundle verification root is not a JSON object"],
         }
+    for flag in ("skip_app", "skip_provenance"):
+        if payload.get(flag) is not False:
+            reasons.append(f"bundle {flag} must be false for release acceptance")
+            valid = False
     status = payload.get("status")
     if not isinstance(status, str):
         reasons.append("bundle status is missing or not a string")
         valid = False
-    elif status != "passed":
-        reasons.append(f"bundle status is not 'passed': {status!r}")
+    app = payload.get("app")
+    if not isinstance(app, str) or not app:
+        reasons.append("bundle app is missing or empty")
+        valid = False
     checks = payload.get("checks")
     if not isinstance(checks, list) or not checks:
         reasons.append("bundle checks is missing or empty")
@@ -645,48 +856,81 @@ def evaluate_bundle(payload: Any) -> dict:
             reasons.append(f"bundle check[{index}] name is missing or invalid")
             valid = False
             continue
+        if name in check_objects:
+            reasons.append(f"bundle checks duplicate {name}")
+            valid = False
+            continue
+        check_objects[name] = check
+        if "skipped" in check and check.get("skipped") is not False:
+            skipped = check.get("skipped")
+            if skipped is True:
+                reasons.append(f"bundle check {name} was skipped")
+                skipped_checks.append(name)
+            else:
+                reasons.append(f"bundle check {name} skipped flag is not a boolean")
+            valid = False
         check_ok = check.get("ok")
         if not isinstance(check_ok, bool):
             reasons.append(f"bundle check {name} ok is not a boolean")
             valid = False
-        elif check_ok:
-            passed_checks += 1
-            check_results.append((name, True))
-        else:
+            continue
+        check_results[name] = check_ok
+        if not check_ok:
             failed_checks.append(name)
-            check_results.append((name, False))
-    if checks and passed_checks == 0:
-        reasons.append("bundle report has no passing check")
+    missing_checks = sorted(BUNDLE_REQUIRED_CHECKS - set(check_results))
+    if missing_checks:
+        reasons.append("bundle is missing required checks: " + ", ".join(missing_checks))
         valid = False
-    if checks and len(check_results) == len(checks):
-        computed_passed = all(ok for name, ok in check_results if name not in BUNDLE_OPTIONAL_CHECKS)
-        if not computed_passed:
-            required_failed = sorted(
-                name for name, ok in check_results if name not in BUNDLE_OPTIONAL_CHECKS and not ok
-            )
-            if required_failed:
-                reasons.append("bundle required checks failed: " + ", ".join(required_failed))
-            valid = False
-        if isinstance(status, str):
-            computed_status = "passed" if computed_passed else "failed"
-            if status != computed_status:
-                reasons.append(f"bundle status {status!r} disagrees with checks ({computed_status})")
-                valid = False
+    failed_required = sorted(
+        name for name in BUNDLE_REQUIRED_CHECKS if name in check_results and check_results[name] is not True
+    )
+    if failed_required:
+        reasons.append("bundle required checks failed: " + ", ".join(failed_required))
+        valid = False
+    failed_optional = sorted(
+        name
+        for name, check_ok in check_results.items()
+        if not check_ok and name not in BUNDLE_REQUIRED_CHECKS and name not in BUNDLE_OPTIONAL_CHECKS
+    )
+    if failed_optional:
+        reasons.append("bundle checks failed: " + ", ".join(failed_optional))
+        valid = False
+    source_check = check_objects.get("source_fingerprint")
+    if source_check is not None and source_check.get("mode") != "full":
+        reasons.append("bundle source_fingerprint mode is not 'full'")
+        valid = False
     workflow = payload.get("workflow")
     if not isinstance(workflow, dict) or not workflow:
         reasons.append("bundle workflow is missing or empty")
         valid = False
         workflow = {}
+    if workflow.get("error"):
+        reasons.append("bundle workflow recorded an error")
+        valid = False
+    missing_workflow = [key for key in BUNDLE_WORKFLOW_REQUIRED if workflow.get(key) is not True]
+    if missing_workflow:
+        reasons.append("bundle workflow required values are not true: " + ", ".join(missing_workflow))
+        valid = False
     limitations = payload.get("limitations")
     if limitations is not None and not isinstance(limitations, list):
         reasons.append("bundle limitations is not a list")
+        valid = False
+    computed_status = (
+        "passed"
+        if not missing_checks and not failed_required and not failed_optional and not skipped_checks
+        else "failed"
+    )
+    if isinstance(status, str) and status != computed_status:
+        reasons.append(f"bundle status {status!r} disagrees with required checks ({computed_status})")
         valid = False
     return {
         "ok": valid and not reasons,
         "valid": valid,
         "status": status if isinstance(status, str) else None,
         "checks": len(checks),
+        "required_checks": len(BUNDLE_REQUIRED_CHECKS),
         "failed_checks": failed_checks,
+        "skipped_checks": skipped_checks,
         "workflow_keys": sorted(workflow),
         "reasons": reasons,
     }
@@ -696,7 +940,7 @@ def _build_b_decision(public: dict, private: dict, samples: list[dict]) -> dict:
     complete = public.get("valid") is True and private.get("valid") is True
     if not complete:
         return {
-            "complete": False,
+            "data_complete": False,
             "standard_fallback_documents": None,
             "failed_or_fallback_samples": None,
             "sample_count": None,
@@ -707,7 +951,7 @@ def _build_b_decision(public: dict, private: dict, samples: list[dict]) -> dict:
     keys = {item["key"] for item in samples}
     failed = {item["key"] for item in samples if item["failed"]}
     return {
-        "complete": True,
+        "data_complete": True,
         "standard_fallback_documents": private.get("standard_fallback_documents"),
         "failed_or_fallback_samples": len(failed),
         "sample_count": len(keys),
@@ -719,9 +963,21 @@ def _build_b_decision(public: dict, private: dict, samples: list[dict]) -> dict:
 
 def _write_report(target: pathlib.Path, payload: dict) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(f".{target.name}.tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(target)
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=target.parent,
+    )
+    temporary = pathlib.Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -760,7 +1016,7 @@ def main(argv: list[str] | None = None) -> int:
     samples: list[dict] = []
     for key, label, value, evaluator in inputs:
         path = _resolve_input(value)
-        payload, load_problems = _read_report(path, label)
+        payload, load_problems = _read_report(path, label, display_path=key != "private")
         if payload is _MISSING:
             section = {"ok": False, "valid": False, "reasons": load_problems}
         else:
@@ -773,7 +1029,7 @@ def main(argv: list[str] | None = None) -> int:
                     "reasons": [f"{label} could not be evaluated ({type(exc).__name__})"],
                 }
         samples.extend(section.pop("_samples", []))
-        section["path"] = _display_path(path)
+        section["path"] = _display_path(path) if key != "private" else "private report"
         sections[key] = section
 
     failures: list[dict] = []
