@@ -173,8 +173,9 @@ def test_conflicting_answer_block_keeps_evidence_and_explains_the_conflict(
     assert block["evidence_ids"] == ["ev1"]
     assert block["citation_state"] == "unverified"
     assert keyword in block["verification_note"]
-    assert keyword in block["text"]
-    assert block["text"].startswith("（待核验：")
+    assert keyword in block["verification"]["checks"][0]["detail"]
+    assert block["verification"]["checks"][0]["kind"] == "direction"
+    assert block["text"] == claim
     assert content["cited_evidence_ids"] == ["ev1"]
     assert content["unverified_evidence_ids"] == ["ev1"]
 
@@ -238,7 +239,8 @@ def test_unrelated_no_difference_evidence_keeps_the_conflict_block_unverified(
         assert "无显著差异" in block["verification_note"]
         assert conflict[:12] in block["verification_note"]
         assert unrelated_marker not in block["verification_note"]
-        assert block["text"].startswith("（待核验：")
+        assert "无显著差异" in block["verification"]["checks"][0]["detail"]
+        assert block["text"] == claim
         assert content["cited_evidence_ids"] == ["ev1", "ev2"]
         assert content["unverified_evidence_ids"] == ["ev1", "ev2"]
 
@@ -313,7 +315,7 @@ def test_faithful_answer_block_stays_verified(claim: str, quote: str) -> None:
 
     assert block["citation_state"] == "verified"
     assert not block.get("verification_note")
-    assert not block["text"].startswith("（待核验")
+    assert block["text"] == claim
     assert content["cited_evidence_ids"] == ["ev1"]
     assert content["unverified_evidence_ids"] == []
 
@@ -570,7 +572,8 @@ async def test_conflicting_turn_keeps_the_evidence_link_openable(db: Database) -
     assert block["evidence_ids"] == [evidence_id]
     assert block["citation_state"] == "unverified"
     assert "方向相反" in block["verification_note"]
-    assert "方向相反" in block["text"]
+    assert "方向相反" in block["verification"]["checks"][0]["detail"]
+    assert block["text"] == "相比即时反馈，延迟反馈提高准确率"
     assert content["cited_evidence_ids"] == [evidence_id]
     assert content["unverified_evidence_ids"] == [evidence_id]
 
@@ -654,8 +657,7 @@ async def test_fabricated_alias_is_still_rejected_not_turned_into_a_citation(db:
     assert result["status"] == "complete", result
     content = result["content"]
     assert content["cited_evidence_ids"] == []
-    assert content["blocks"][0]["type"] == "text"
-    assert "（待核验）" in content["blocks"][0]["text"]
+    assert content["blocks"][0] == {"type": "text", "text": "延迟反馈提高准确率", "uncited": True}
 
     with db.session() as session:
         links = list(

@@ -505,7 +505,8 @@ def test_chat_numbers_are_marked_pending_after_contract_validation(runtime) -> N
     assert result["status"] == "complete", result
     citations = [block for block in result["content"]["blocks"] if block["type"] == "citation"]
     assert citations and any(block["citation_state"] == "unverified" for block in citations)
-    assert any("待核验" in block["text"] for block in citations)
+    assert any(block["verification"]["checks"] for block in citations)
+    assert all("待核验" not in block["text"] for block in citations)
 
 
 # ---------------------------------------------------------------------------
