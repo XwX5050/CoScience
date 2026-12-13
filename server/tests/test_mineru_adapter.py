@@ -122,7 +122,7 @@ def test_mineru_blocks_preserve_structure_and_metadata(runtime) -> None:
     result = parse_pdf_file(str(pdf))
 
     assert result["parser_name"] == "mineru"
-    assert result["parser_version"] == "4.2.3-adapter-4"
+    assert result["parser_version"] == "4.2.3-adapter-5"
     assert result["title"] == "Effects of Generic Feedback"
     assert result["authors"] == ["Suzete Chiviacowsky", "Ricardo Drews"]
     assert result["year"] == 2025
@@ -178,7 +178,7 @@ def test_mineru_parser_major_separates_new_evidence_ids() -> None:
     from app.parsing.pdf import PARSER_MAJOR, PARSER_VERSION
 
     assert PARSER_MAJOR == 3
-    assert PARSER_VERSION == "4.2.3-adapter-4"
+    assert PARSER_VERSION == "4.2.3-adapter-5"
     evidence_id = build_evidence_id("prj", "doc", 0, 3, "quote", parser_major=PARSER_MAJOR)
     assert evidence_id.startswith("EV-PRJ-DOC-3-0-3-")
     previous_major_id = build_evidence_id("prj", "doc", 0, 3, "quote", parser_major=2)

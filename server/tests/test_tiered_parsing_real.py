@@ -199,7 +199,7 @@ def test_offsets_bbox_and_routing_invariants(papers: dict[str, dict], mixed_scan
         assert sum(routing["counts"].values()) == page_count
         assert routing["version"] == "tiered-1"
         assert routing["probe_version"] == "probe-1"
-        assert routing["adapter_version"] == "4.2.3-adapter-4"
+        assert routing["adapter_version"] == "4.2.3-adapter-5"
         assert routing["mineru_version"]
         assert len(routing["chunks"]) <= 32
         assert len(routing["pages"]) <= 200

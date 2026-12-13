@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "provenance": {
-    "generated_at_utc": "2026-12-13T03:16:48.012590Z",
+    "generated_at_utc": "2026-12-13T04:08:00.970424Z",
     "generator": "scripts/parse_benchmark.py --write-golden",
     "command": "server/.venv/bin/python scripts/parse_benchmark.py --write-golden",
     "versions": {
       "parser_name": "mineru",
-      "parser_version": "4.2.3-adapter-4",
+      "parser_version": "4.2.3-adapter-5",
       "parser_major": 3,
       "routing_version": "tiered-1",
       "probe_version": "probe-1",
