@@ -448,15 +448,24 @@ def report_shape_errors(report: object) -> list[str]:
         canaries = None
     else:
         hashes: list[str] = []
+        hashes_valid = True
         for provider in ("provider_a", "provider_b"):
             entry = canaries.get(provider)
             if not isinstance(entry, dict) or set(entry) != {"key_sha256", "header_sha256"}:
                 errors.append(f"canaries.{provider}: key/header expected")
+                hashes_valid = False
                 continue
-            if not _sha12_valid(entry.get("key_sha256")) or not _sha12_valid(entry.get("header_sha256")):
+            key_hash = entry.get("key_sha256")
+            header_hash = entry.get("header_sha256")
+            if not _sha12_valid(key_hash) or not _sha12_valid(header_hash):
                 errors.append(f"canaries.{provider}: sha256 prefix expected")
-            hashes.extend([entry.get("key_sha256"), entry.get("header_sha256")])
-        if len(hashes) == 4 and len(set(hashes)) != 4:
+                hashes_valid = False
+                continue
+            hashes.extend([key_hash, header_hash])
+        # Only hash/compare strings. list/dict hash values must never reach
+        # set(), or a malformed report would raise TypeError instead of
+        # returning an invalid summary.
+        if hashes_valid and len(hashes) == 4 and len(set(hashes)) != 4:
             errors.append("canaries: four distinct hashes expected")
     legacy = report.get("canary")
     if not isinstance(legacy, dict) or not _sha12_valid(legacy.get("key_sha256")) or not _sha12_valid(legacy.get("header_sha256")):

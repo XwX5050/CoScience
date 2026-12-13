@@ -8,6 +8,8 @@ import json
 import pathlib
 import sys
 
+import pytest
+
 
 def _module():
     path = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "provenance.py"
@@ -658,4 +660,45 @@ def test_verify_logs_rejects_malformed_and_contradictory_canary() -> None:
     summary, problems = verify_logs.security_canary_result(contradictory)
     assert summary["status"] == "failed"
     assert summary["full_path_verified"] is False
+    assert problems
+
+
+@pytest.mark.parametrize("provider", ["provider_a", "provider_b"])
+@pytest.mark.parametrize("field", ["key_sha256", "header_sha256"])
+@pytest.mark.parametrize("malformed", [[], {}])
+def test_nested_canary_hash_type_guards_fail_closed(
+    tmp_path: pathlib.Path,
+    monkeypatch,
+    provider: str,
+    field: str,
+    malformed,
+) -> None:
+    canary = _load_script("security_canary")
+    manifest = _load_script("manifest")
+    verify_logs = _load_script("verify_logs")
+    report = _canary_report(canary)
+    report["canaries"][provider][field] = malformed
+
+    assert canary.report_full_path_verified(report) is False
+    summary = canary.report_summary(report)
+    assert summary["status"] == "invalid"
+    assert summary["claimed_status"] == "invalid"
+    assert summary["malformed"] is True
+    assert summary["full_path_verified"] is False
+    assert summary["errors"]
+
+    path = tmp_path / "artifacts" / "security-canary.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report), encoding="utf-8")
+    monkeypatch.setattr(manifest, "ROOT", tmp_path)
+    record = manifest.security_canary_record()
+    assert record is not None
+    assert record["status"] == "invalid"
+    assert record["malformed"] is True
+    assert record["full_path_verified"] is False
+
+    log_summary, problems = verify_logs.security_canary_result(report)
+    assert log_summary["status"] == "invalid"
+    assert log_summary["malformed"] is True
+    assert log_summary["full_path_verified"] is False
     assert problems
