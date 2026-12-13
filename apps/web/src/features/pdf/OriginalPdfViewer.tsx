@@ -108,7 +108,9 @@ function PageLayer({ doc, pageNumber, zoom, payload, focusEvidence, metrics, ret
 
   useEffect(() => {
     if (!focusEvidence) return;
-    const target = containerRef.current?.querySelector<HTMLElement>(`[data-evidence-id="${focusEvidence}"]`);
+    const target = Array.from(containerRef.current?.querySelectorAll<HTMLElement>("[data-evidence-id]") ?? []).find(
+      (element) => element.dataset.evidenceId === focusEvidence,
+    );
     if (typeof target?.scrollIntoView === "function") target.scrollIntoView({ block: "center" });
   }, [focusEvidence, payload]);
 

@@ -130,6 +130,7 @@ let pdfRenders: Array<{ pageNumber: number; cancel: ReturnType<typeof vi.fn> }> 
 let scrollIntoViewMock: ReturnType<typeof vi.fn>;
 let resolveDocument: (() => void) | null = null;
 let resolveDeferredPage: ((index: number) => void) | null = null;
+let resolveProgress: ((index: number) => void) | null = null;
 
 class MockIntersectionObserver {
   readonly callback: IntersectionObserverCallback;
@@ -156,6 +157,8 @@ function installApi(options: {
   deferDocument?: boolean;
   failDocumentOnce?: boolean;
   deferPages?: number[];
+  deferProgress?: boolean;
+  failProgress?: boolean;
 } = {}) {
   const pages = options.pages ?? PAGES;
   const document = options.document ?? { ...DOCUMENT, page_count: pages.length };
@@ -164,6 +167,7 @@ function installApi(options: {
   const deferredResolvers = new Map<number, () => void>();
   resolveDocument = null;
   resolveDeferredPage = (index) => deferredResolvers.get(index)?.();
+  resolveProgress = null;
 
   apiMock.get.mockImplementation(async (path: string) => {
     if (path === "/api/v1/documents/doc_1" || path === "/api/v1/documents/doc_2") {
@@ -179,7 +183,15 @@ function installApi(options: {
       if (path === "/api/v1/documents/doc_2") return { ...document, ...DOCUMENT_2, page_count: document.page_count };
       return document;
     }
-    if (path.endsWith("/progress")) return { last_page_index: 0 };
+    if (path.endsWith("/progress")) {
+      if (options.failProgress) throw new Error("进度读取失败");
+      if (options.deferProgress) {
+        return new Promise<{ last_page_index: number }>((resolve) => {
+          resolveProgress = (index) => resolve({ last_page_index: index });
+        });
+      }
+      return { last_page_index: 0 };
+    }
     const match = path.match(/\/api\/v1\/documents\/[^/]+\/pages\/(\d+)$/);
     if (match) {
       if (options.notParsed) throw new ApiError({ code: "NOT_PARSED", message: "该文献尚未解析", retryable: false }, 409);
@@ -228,6 +240,7 @@ function installPdf(options: { pendingPages?: number[]; failingOnce?: boolean } 
       }),
       destroy: pdfMock.destroy,
     }),
+    destroy: pdfMock.destroy,
   }));
 }
 
@@ -639,6 +652,54 @@ describe("原文优先连续阅读", () => {
     const second = collectEvidenceMaps("doc_1", [page1, updatedPage2], cache);
     expect(second.get(1)).toBe(first.get(1));
     expect(second.get(2)).not.toBe(first.get(2));
+  });
+
+  it("进度查询未完成时不写默认 0 页，成功后保存恢复页", async () => {
+    installApi({ deferProgress: true });
+    renderReader("/p/prj_test/pdf/doc_1");
+    await waitForSections(3);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 450));
+    });
+    expect(apiMock.put).not.toHaveBeenCalled();
+    expect(apiMock.get).toHaveBeenCalledWith("/api/v1/documents/doc_1/progress");
+
+    await act(async () => {
+      resolveProgress!(1);
+    });
+    await waitFor(() => expect(document.querySelector(".paper-no")).toHaveTextContent("第 2 / 3 页"));
+    await waitFor(
+      () => expect(apiMock.put).toHaveBeenCalledWith("/api/v1/documents/doc_1/progress", { page_index: 1 }),
+      { timeout: 2000 },
+    );
+  });
+
+  it("进度查询失败时不写回 0 且仍可阅读原文", async () => {
+    installApi({ failProgress: true });
+    renderReader("/p/prj_test/pdf/doc_1");
+    await waitForSections(3);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 450));
+    });
+    expect(apiMock.put).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-view="original"]')).not.toBeNull();
+    expect(document.querySelector(".paper-no")).toHaveTextContent("第 1 / 3 页");
+  });
+
+  it("重排 dialog 关闭先调用 native close()，Escape 与按钮共用", async () => {
+    renderReader("/p/prj_test/pdf/doc_1?page=1");
+    await waitForSections(3);
+    const dialog = await openReflow();
+    const closeSpy = vi.spyOn(dialog as HTMLDialogElement, "close");
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(closeSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /重排（辅助，非原文）/ })).toBeNull());
+
+    const reopened = await openReflow();
+    const secondClose = vi.spyOn(reopened as HTMLDialogElement, "close");
+    fireEvent.click(within(reopened).getByRole("button", { name: "关闭重排" }));
+    await waitFor(() => expect(secondClose).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /重排（辅助，非原文）/ })).toBeNull());
   });
 
   it("重排按可见页单独加载窗口，滚到第 6 页才请求窗口外页", async () => {

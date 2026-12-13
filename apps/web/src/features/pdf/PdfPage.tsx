@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type { PDFDocumentProxy } from "pdfjs-dist";
@@ -85,6 +85,7 @@ export function PdfPage() {
   const reflowRef = useRef<HTMLDialogElement>(null);
   const reflowBodyRef = useRef<HTMLDivElement>(null);
   const reflowPageIndexRef = useRef(0);
+  const reflowTriggerRef = useRef<HTMLButtonElement>(null);
   const pageIndexRef = useRef(0);
   const skipScrollForIndex = useRef<number | null>(null);
   const initialScrollDoc = useRef<PDFDocumentProxy | null>(null);
@@ -101,6 +102,7 @@ export function PdfPage() {
     retry: false,
   });
   const progressPage = progress.data?.last_page_index ?? 0;
+  const progressReady = requestedPageRaw !== null || progress.isSuccess;
   const requested = requestedPageRaw !== null ? requestedPageIndex : progressPage;
   const pageIndex = pageCount > 0 ? Math.min(Math.max(0, requested), pageCount - 1) : 0;
   pageIndexRef.current = pageIndex;
@@ -236,10 +238,10 @@ export function PdfPage() {
   }, [documentInfo.isSuccess, pageCount, pageIndex, params, requestedPageRaw, setParams]);
 
   useEffect(() => {
-    if (!documentInfo.isSuccess || pageCount === 0) return;
+    if (!documentInfo.isSuccess || pageCount === 0 || !progressReady) return;
     const timer = window.setTimeout(() => saveProgress(pageIndex), 300);
     return () => window.clearTimeout(timer);
-  }, [documentInfo.isSuccess, pageCount, paperId, pageIndex, saveProgress]);
+  }, [documentInfo.isSuccess, pageCount, paperId, pageIndex, saveProgress, progressReady]);
 
   useEffect(() => {
     if (skipScrollForIndex.current === pageIndex) {
@@ -265,7 +267,22 @@ export function PdfPage() {
     if (typeof target?.scrollIntoView === "function") target.scrollIntoView({ block: "start" });
   }, [reflowOpen]);
 
-  const closeReflow = () => setReflowOpen(false);
+  const closeReflow = () => {
+    const dialog = reflowRef.current;
+    if (dialog?.open) {
+      dialog.close();
+      return;
+    }
+    setReflowOpen(false);
+  };
+
+  useLayoutEffect(() => {
+    if (!reflowOpen) return;
+    const dialog = reflowRef.current;
+    return () => {
+      if (dialog?.open) dialog.close();
+    };
+  }, [reflowOpen]);
 
   const openReflow = () => {
     const index = Math.min(Math.max(0, pageIndex), Math.max(0, pageCount - 1));
@@ -387,7 +404,7 @@ export function PdfPage() {
               value={zoom}
               onChange={(event) => setZoom(Number(event.target.value))}
             />
-            <button type="button" className="btn btn-sm" onClick={openReflow}>
+            <button ref={reflowTriggerRef} type="button" className="btn btn-sm" onClick={openReflow}>
               重排（辅助）
             </button>
           </div>
@@ -559,7 +576,7 @@ export function PdfPage() {
             event.preventDefault();
             closeReflow();
           }}
-          onClose={closeReflow}
+          onClose={() => setReflowOpen(false)}
           onKeyDown={(event) => {
             if (event.key === "Escape") {
               event.preventDefault();

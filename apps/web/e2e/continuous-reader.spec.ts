@@ -114,7 +114,8 @@ test.describe.serial("连续阅读器", () => {
     await expect(page.getByTestId("evidence-highlight")).toBeVisible({ timeout: 60_000 });
     await page.screenshot({ path: path.join(shots, "evidence.png") });
 
-    await page.getByRole("button", { name: /重排（辅助）/ }).click();
+    const reflowButton = page.getByRole("button", { name: /重排（辅助）/ });
+    await reflowButton.click();
     const dialog = page.getByRole("dialog", { name: /重排（辅助，非原文）/ });
     await expect(dialog).toBeVisible();
     await expect(dialog.locator("[data-reflow-page]").first()).toBeVisible();
@@ -126,6 +127,13 @@ test.describe.serial("连续阅读器", () => {
     await page.screenshot({ path: path.join(shots, "reflow.png") });
     await page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
+    await expect(reflowButton).toBeFocused();
+
+    await reflowButton.click();
+    await expect(dialog).toBeVisible();
+    await page.getByRole("button", { name: "关闭重排" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(reflowButton).toBeFocused();
   });
 
   test("翻页保存进度，无 page 参数重进恢复到该页", async ({ page }) => {

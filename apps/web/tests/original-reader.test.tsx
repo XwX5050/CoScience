@@ -113,7 +113,10 @@ function installPdf() {
     getTextContent: vi.fn().mockResolvedValue({ items: [] }),
   };
   pdfMock.TextLayer.mockImplementation(() => ({ render: vi.fn().mockResolvedValue(undefined), cancel: vi.fn() }));
-  pdfMock.getDocument.mockReturnValue({ promise: Promise.resolve({ numPages: 2, getPage: vi.fn().mockResolvedValue(page), destroy: pdfMock.destroy }) });
+  pdfMock.getDocument.mockReturnValue({
+    promise: Promise.resolve({ numPages: 2, getPage: vi.fn().mockResolvedValue(page), destroy: pdfMock.destroy }),
+    destroy: pdfMock.destroy,
+  });
 }
 
 beforeEach(() => {
@@ -184,6 +187,13 @@ describe("原文优先阅读器", () => {
     await screen.findByLabelText("PDF 第 1 页");
     expect(await screen.findByTestId("evidence-highlight")).toBeInTheDocument();
     expect(screen.queryByText(/该引用在本页没有可定位坐标/)).toBeNull();
+  });
+
+  it("畸形 evidence 深链接只显示定位提示而不崩溃", async () => {
+    renderReader("/p/prj/pdf/doc_1?page=0&evidence=%22%5D");
+    await screen.findByLabelText("PDF 第 1 页");
+    expect(await screen.findByText(/该引用在本页没有可定位坐标/)).toBeInTheDocument();
+    expect(document.querySelector('[data-view="original"]')).not.toBeNull();
   });
 
   it("无 page 参数时按进度打开", async () => {

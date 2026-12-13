@@ -86,6 +86,12 @@ describe("OriginalPdfViewer", () => {
     expect(placeholder.style.height).not.toBe("800px");
   });
 
+  it("ignores malformed evidence ids without throwing", async () => {
+    renderViewer({ focusEvidence: '" ]' });
+    await waitFor(() => expect(document.querySelector('[data-page-index="0"] canvas')).not.toBeNull());
+    expect(screen.queryByTestId("evidence-highlight")).toBeNull();
+  });
+
   it("shows a render error and retries instead of swallowing it", async () => {
     const brokenPage = {
       ...page,

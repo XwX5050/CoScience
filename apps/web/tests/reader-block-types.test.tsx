@@ -174,6 +174,7 @@ function installPdf() {
       })),
       destroy: vi.fn(async () => {}),
     }),
+    destroy: vi.fn(async () => {}),
   }));
 }
 
