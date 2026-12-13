@@ -54,19 +54,22 @@ function blocksNeedingReview(blocks: MessageBlock[]): number {
 }
 
 /**
- * One message-level disclosure source. The server summary wins; blocks are the
- * fallback for messages saved before it existed (and for streamed partials).
+ * One message-level disclosure source.
+ *
+ * `verification_summary` is authoritative whenever it is present — including
+ * its empty arrays. Deterministic-only messages ship `model_notes: []`, and
+ * the compatibility `verification_notes` field mirrors details already carried
+ * by the check entries (or by the legacy inline text prefix), so it is never
+ * rendered as a model note here.
  */
 export function reviewDisclosure(content: ChatMessage["content"]): ReviewDisclosure | null {
   const blocks: MessageBlock[] = content.blocks ?? [];
   const summary = content.verification_summary;
-  const summaryNotes = Array.isArray(summary?.model_notes) ? summary.model_notes : [];
-  const notes = summaryNotes.length
-    ? uniqueStrings(summaryNotes)
-    : uniqueStrings(content.verification_notes ?? []);
-  const summaryChecks = normalizeChecks(summary?.deterministic_checks);
-  const checks = summaryChecks.length
-    ? summaryChecks
+  const notes = summary
+    ? uniqueStrings(Array.isArray(summary.model_notes) ? summary.model_notes : [])
+    : [];
+  const checks = summary
+    ? normalizeChecks(summary.deterministic_checks)
     : normalizeChecks(blocks.flatMap((block) => block.verification?.checks ?? []));
   const reported = summary?.needs_review_count;
   const count =

@@ -63,11 +63,39 @@ const REVIEWED: ChatMessage["content"] = {
       },
     },
   ],
-  verification_notes: ["模型不确定样本量"],
+  verification_notes: ["模型不确定样本量；引用原文中未找到可对应的数值 999"],
   verification_summary: {
     needs_review_count: 1,
     model_notes: ["模型不确定样本量"],
     deterministic_checks: [{ kind: "numeric", detail: "引用原文中未找到可对应的数值 999" }],
+  },
+};
+
+// Real M39 `_build_answer_content` shape for a deterministic-only message:
+// model_notes stays empty while the compatibility `verification_notes` field
+// carries the same detail as the check.
+const DETERMINISTIC_ONLY: ChatMessage["content"] = {
+  kind: "answer",
+  text: "加入反馈后效果下降。",
+  blocks: [
+    {
+      type: "citation",
+      text: "加入反馈后效果下降。",
+      evidence_ids: ["ev_1"],
+      citation_state: "unverified",
+      verification_note: "原文为提高，回答写成下降",
+      verification: {
+        model_note: null,
+        checks: [{ kind: "direction", detail: "原文为提高，回答写成下降" }],
+        needs_review: true,
+      },
+    },
+  ],
+  verification_notes: ["原文为提高，回答写成下降"],
+  verification_summary: {
+    needs_review_count: 1,
+    model_notes: [],
+    deterministic_checks: [{ kind: "direction", detail: "原文为提高，回答写成下降" }],
   },
 };
 
@@ -132,6 +160,16 @@ describe("消息级核验摘要", () => {
     expect(screen.getByText("1 条引用需复核")).toBeInTheDocument();
   });
 
+  it("deterministic-only 的真实 M39 payload 只显示一次确定性原因且不冒充模型自述", () => {
+    render(<MessageBlocks message={message(DETERMINISTIC_ONLY)} />);
+
+    expect(screen.getByText("1 条引用需复核")).toBeInTheDocument();
+    expect(screen.getByText("方向冲突")).toBeInTheDocument();
+    expect(screen.getAllByText(/原文为提高，回答写成下降/)).toHaveLength(1);
+    expect(screen.queryByText(/模型自述/)).toBeNull();
+    expect(screen.getByTitle("原文为提高，回答写成下降")).toBeInTheDocument();
+  });
+
   it("无证据句显示一次无引用证据提示", () => {
     render(
       <MessageBlocks
@@ -145,10 +183,15 @@ describe("消息级核验摘要", () => {
     expect(screen.getByText("无引用证据")).toBeInTheDocument();
   });
 
-  it("旧版内联说明不在消息级重复", () => {
+  it("完整旧 wire：正文前缀已承载说明时详情不再重复", () => {
     render(
       <MessageBlocks
         message={message({
+          kind: "answer",
+          text: "（待核验：引用原文中未找到可对应的数值 999）样本为 999 名儿童。",
+          citation_state: "unverified",
+          cited_evidence_ids: ["ev_1"],
+          unverified_evidence_ids: ["ev_1"],
           blocks: [
             {
               type: "citation",
@@ -158,12 +201,15 @@ describe("消息级核验摘要", () => {
               verification_note: "引用原文中未找到可对应的数值 999",
             },
           ],
+          verification_notes: ["引用原文中未找到可对应的数值 999"],
         })}
       />,
     );
 
     expect(screen.getByText("1 条引用需复核")).toBeInTheDocument();
     expect(screen.getAllByText(/引用原文中未找到可对应的数值 999/)).toHaveLength(1);
+    expect(screen.queryByText(/模型自述/)).toBeNull();
+    expect(document.querySelector("details.verification-summary")).toBeNull();
   });
 
   it("干净回答不显示任何核验或通过徽标", () => {
