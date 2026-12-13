@@ -521,6 +521,7 @@ def _normalize_summary_sentence(sentence: dict[str, Any]) -> dict[str, Any]:
     ``statement_type`` keeps the direct default; an explicitly malformed one is
     preserved for the same validation instead of being laundered.
     """
+    sentence = {key: value for key, value in sentence.items() if key != _SYNTHETIC_MISSING_EVIDENCE_NOTE}
     # An absent statement_type keeps the historical default; an explicitly
     # malformed one is preserved here so validate_summary_sentences rejects it
     # instead of silently laundering it into a valid value.

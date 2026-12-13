@@ -20,6 +20,8 @@ These tests pin six audited failures:
 from __future__ import annotations
 
 import copy
+import json
+import pathlib
 from typing import Any
 
 import pytest
@@ -39,6 +41,8 @@ from app.models import (
     ParseRun,
     Project,
 )
+from app.services.documents_query import document_detail
+from app.services.exports import create_export
 from app.services.paper_cards import (
     CARD_FIELDS,
     SUMMARY_MISSING_EVIDENCE_NOTE,
@@ -1012,3 +1016,52 @@ async def test_synthetic_missing_evidence_note_does_not_pollute_template_field_c
         ).scalar_one()
         assert claim.statement_type == "not_reported"
         assert claim.status == "needs_review"
+
+
+def _contains_marker(value: Any) -> bool:
+    if isinstance(value, dict):
+        return "_synthetic_missing_evidence_note" in value or any(
+            _contains_marker(item) for item in value.values()
+        )
+    if isinstance(value, list):
+        return any(_contains_marker(item) for item in value)
+    return False
+
+
+async def test_forged_summary_marker_never_leaks_to_card_detail_or_export(runtime) -> None:
+    seeded = _seed(runtime)
+    summary = _summary(alias="E1")
+    summary[0]["_synthetic_missing_evidence_note"] = True
+
+    def respond(_index: int, payload: dict[str, Any], _alias_map: dict[str, str]) -> dict[str, Any]:
+        return _card_raw(payload, summary=summary)
+
+    result = await generate_paper_card(
+        runtime,
+        _Gateway(respond),
+        project_id=seeded["project_id"],
+        document_id=seeded["document_id"],
+    )
+
+    assert not _contains_marker(result["card"])
+    sentence = result["card"]["summary_sentences"][0]
+    assert sentence["text"] == summary[0]["text"]
+    assert sentence["evidence_ids"] == seeded["body_evidence_ids"][:1]
+    assert sentence["statement_type"] == "direct"
+
+    with runtime.session() as session:
+        card = session.execute(
+            select(PaperCard)
+            .where(PaperCard.document_id == seeded["document_id"])
+            .order_by(PaperCard.artifact_version.desc())
+        ).scalars().first()
+        assert card is not None
+        assert not _contains_marker(card.fields_json)
+        detail = document_detail(session, seeded["document_id"])
+        assert not _contains_marker(detail["card"])
+        assert detail["summary"][0]["text"] == summary[0]["text"]
+        assert detail["summary"][0]["statement_type"] == "direct"
+        assert detail["summary"][0]["status"] == "ok"
+        exported = create_export(runtime.settings, session, seeded["project_id"], "json", {})
+    payload = json.loads(pathlib.Path(exported["content_path"]).read_text(encoding="utf-8"))
+    assert not _contains_marker(payload)
