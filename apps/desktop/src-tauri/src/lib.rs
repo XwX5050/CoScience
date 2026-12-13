@@ -2127,6 +2127,13 @@ fn canary_config_path() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The canary runs the same binary as the desktop app (same identifier) next
+/// to an already running instance. Registering the single-instance plugin
+/// would hand its launch to that instance and exit before the harness starts.
+fn single_instance_plugin_enabled(canary_config: Option<&Path>) -> bool {
+    canary_config.is_none()
+}
+
 fn canary_env(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|_| format!("canary 环境变量缺失: {name}"))
 }
@@ -2587,8 +2594,20 @@ fn run_security_canary_blocking(app: AppHandle, config_path: PathBuf) -> Result<
 
 pub fn run() {
     let state = AppState::default();
+    let canary_config = canary_config_path();
+    let builder = tauri::Builder::default();
+    let builder = if single_instance_plugin_enabled(canary_config.as_deref()) {
+        builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_focus();
+                let _ = window.unminimize();
+            }
+        }))
+    } else {
+        builder
+    };
 
-    let app = tauri::Builder::default()
+    let app = builder
         .on_page_load(|window, _payload| {
             // QA-only deep link: lets automated desktop verification open a
             // specific project/PDF route. No effect unless the env var is set.
@@ -2642,12 +2661,6 @@ pub fn run() {
                 let _ = window.eval(script);
             }
         })
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.set_focus();
-                let _ = window.unminimize();
-            }
-        }))
         .manage(state)
         .setup(|app| {
             if let Some(config_path) = canary_config_path() {
@@ -2722,6 +2735,16 @@ mod tests {
             }
         });
         (port, handle)
+    }
+
+    #[test]
+    fn canary_mode_skips_the_single_instance_plugin() {
+        // The canary coexists with the running desktop app; taking the
+        // instance lock would exit before run_security_canary_blocking starts.
+        assert!(!single_instance_plugin_enabled(Some(Path::new(
+            "/tmp/canary.json"
+        ))));
+        assert!(single_instance_plugin_enabled(None));
     }
 
     #[test]
