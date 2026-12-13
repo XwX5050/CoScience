@@ -270,6 +270,12 @@ def test_bundle_workflow_matches_producer() -> None:
     assert fidelity_acceptance.BUNDLE_WORKFLOW_REQUIRED == verify_bundle.WORKFLOW_REQUIRED
 
 
+def test_reason_codes_match_pdf_router() -> None:
+    from app.parsing import pdf_router
+
+    assert fidelity_acceptance.KNOWN_REASON_CODES == pdf_router.REASON_CODES
+
+
 def test_success_is_computed_from_complete_sample_sets_and_sanitized(tmp_path, monkeypatch) -> None:
     private_document = _private_document(title="PRIVATE SECRET TITLE")
     private_document["name"] = "PRIVATE NAME"
@@ -417,6 +423,148 @@ def test_missing_public_identity_manifest_fails_closed(tmp_path, monkeypatch) ->
     assert code == 1
     assert "public sample sources not found" in _failure_reasons(report)
     assert report["b_decision"]["data_complete"] is False
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("word_boundary", 2.0),
+        ("word_boundary", -0.1),
+        ("text_recall", 2.0),
+        ("table_recall", 2.0),
+    ],
+)
+def test_private_ratios_outside_unit_domain_fail_full_main(
+    tmp_path, monkeypatch, field: str, value: float
+) -> None:
+    code, report = _run(
+        tmp_path,
+        monkeypatch,
+        private=_private_report(
+            _private_document(metrics=[_metric(**{field: value})], sha256="a" * 64),
+            _private_document(metrics=[_metric(**{field: value})], sha256="b" * 64),
+        ),
+    )
+
+    assert code == 1
+    assert report["status"] == "failed"
+    assert report["inputs"]["private"]["ok"] is False
+    assert "outside [0,1]" in _failure_reasons(report)
+    assert report["b_decision"]["data_complete"] is False
+    assert report["b_decision"]["failed_or_fallback_samples"] is None
+    assert report["b_decision"]["recommend_standard_fallback"] is None
+
+
+def test_public_ratios_outside_unit_domain_fail_full_main(tmp_path, monkeypatch) -> None:
+    documents = _public_documents()
+    documents[0]["fidelity"] = {
+        "status": "passed",
+        "metrics": [_metric(word_boundary=2.0)],
+    }
+    code, report = _run(tmp_path, monkeypatch, public=_public_report(documents))
+
+    assert code == 1
+    assert report["status"] == "failed"
+    assert report["inputs"]["public_check"]["ok"] is False
+    assert "outside [0,1]" in _failure_reasons(report)
+    assert report["b_decision"]["data_complete"] is False
+
+
+def test_private_unknown_metric_reason_fails_and_blocks_b(tmp_path, monkeypatch) -> None:
+    code, report = _run(
+        tmp_path,
+        monkeypatch,
+        private=_private_report(
+            _private_document(metrics=[_metric(reasons=["PRIVATE REASON"])], sha256="a" * 64),
+            _private_document(metrics=[_metric(reasons=["PRIVATE REASON"])], sha256="b" * 64),
+        ),
+    )
+
+    assert code == 1
+    assert "unknown reason code" in _failure_reasons(report)
+    assert "PRIVATE REASON" not in json.dumps(report, ensure_ascii=False)
+    assert report["b_decision"]["data_complete"] is False
+    assert report["b_decision"]["failed_or_fallback_samples"] is None
+    assert report["b_decision"]["recommend_standard_fallback"] is None
+
+
+def test_private_non_string_metric_reason_fails_and_blocks_b(tmp_path, monkeypatch) -> None:
+    code, report = _run(
+        tmp_path,
+        monkeypatch,
+        private=_private_report(
+            _private_document(
+                metrics=[_metric(reasons=[{"unexpected": "PRIVATE REASON"}])],
+                sha256="a" * 64,
+            ),
+            _private_document(
+                metrics=[_metric(reasons=[{"unexpected": "PRIVATE REASON"}])],
+                sha256="b" * 64,
+            ),
+        ),
+    )
+
+    assert code == 1
+    assert "non-string entry" in _failure_reasons(report)
+    assert "PRIVATE REASON" not in json.dumps(report, ensure_ascii=False)
+    assert report["b_decision"]["data_complete"] is False
+    assert report["b_decision"]["failed_or_fallback_samples"] is None
+    assert report["b_decision"]["recommend_standard_fallback"] is None
+
+
+def test_private_missing_metric_reasons_fails_and_blocks_b(tmp_path, monkeypatch) -> None:
+    document = _private_document()
+    document["fidelity"]["metrics"][0].pop("reasons")
+    code, report = _run(tmp_path, monkeypatch, private=_private_report(document))
+
+    assert code == 1
+    assert "reasons is missing" in _failure_reasons(report)
+    assert report["b_decision"]["data_complete"] is False
+    assert report["b_decision"]["recommend_standard_fallback"] is None
+
+
+def test_private_non_list_metric_reasons_fails_and_blocks_b(tmp_path, monkeypatch) -> None:
+    code, report = _run(
+        tmp_path,
+        monkeypatch,
+        private=_private_report(_private_document(metrics=[_metric(reasons="word_glue")])),
+    )
+
+    assert code == 1
+    assert "reasons is not a list" in _failure_reasons(report)
+    assert report["b_decision"]["data_complete"] is False
+    assert report["b_decision"]["recommend_standard_fallback"] is None
+
+
+def test_two_known_metric_reasons_still_drive_b(tmp_path, monkeypatch) -> None:
+    code, report = _run(
+        tmp_path,
+        monkeypatch,
+        private=_private_report(
+            _private_document(metrics=[_metric(reasons=["word_glue"])], sha256="a" * 64),
+            _private_document(metrics=[_metric(reasons=["text_loss"])], sha256="b" * 64),
+        ),
+    )
+
+    assert code == 1
+    assert report["inputs"]["private"]["valid"] is True
+    assert report["b_decision"]["data_complete"] is True
+    assert report["b_decision"]["failed_or_fallback_samples"] == 2
+    assert report["b_decision"]["recommend_standard_fallback"] is True
+
+
+def test_public_unknown_metric_reason_fails_full_main(tmp_path, monkeypatch) -> None:
+    documents = _public_documents()
+    documents[0]["fidelity"] = {
+        "status": "passed",
+        "metrics": [_metric(reasons=["PRIVATE REASON"])],
+    }
+    code, report = _run(tmp_path, monkeypatch, public=_public_report(documents))
+
+    assert code == 1
+    assert report["status"] == "failed"
+    assert "unknown reason code" in _failure_reasons(report)
+    assert "PRIVATE REASON" not in json.dumps(report, ensure_ascii=False)
 
 
 def test_private_failed_status_fails_closed(tmp_path, monkeypatch) -> None:

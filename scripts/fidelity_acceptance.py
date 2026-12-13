@@ -43,8 +43,40 @@ DEFAULT_OUTPUT = "artifacts/original-fidelity-acceptance.json"
 DEFAULT_REQUIRED_E2E_FILE = "continuous-reader.spec.ts"
 B_SAMPLE_THRESHOLD = 2
 BUNDLE_OPTIONAL_CHECKS = frozenset({"signed"})
-KNOWN_FIDELITY_REASON_CODES = frozenset(
-    {"geometry_unverified", "word_glue", "text_loss", "table_loss", "table_structure"}
+# Kept in sync with app.parsing.pdf_router.REASON_CODES by test_reason_codes_match_pdf_router.
+KNOWN_REASON_CODES = frozenset(
+    {
+        "bbox_invalid",
+        "bbox_unverified",
+        "blank_page",
+        "chunk_retry",
+        "empty_equation",
+        "empty_equation_unverified",
+        "empty_table",
+        "escalation_failed",
+        "fidelity_failed",
+        "geometry_unverified",
+        "low_text_recall",
+        "ocr_low_text",
+        "order_unverified",
+        "order_violation",
+        "page_unreadable",
+        "recall_warn",
+        "reference_leak",
+        "rotated_document",
+        "scan_page",
+        "sparse_text",
+        "table_caption_without_table",
+        "table_loss",
+        "table_structure",
+        "table_unverified",
+        "text_layer",
+        "text_loss",
+        "uncaptioned_visual",
+        "unknown_block_type",
+        "visual_sample_table",
+        "word_glue",
+    }
 )
 # Only passed/failed are decision-grade statuses. Unknown, unverified and
 # not_applicable reports are incomplete evidence and never feed the B decision.
@@ -278,6 +310,33 @@ def evaluate_public(payload: Any) -> dict:
             for failure in failures:
                 reasons.append(f"{name}: {failure}")
             document_failed = document_failed or bool(failures)
+        public_metrics = None
+        fidelity = document.get("fidelity")
+        if isinstance(fidelity, dict):
+            if fidelity.get("status") is not None and fidelity.get("status") != "passed":
+                reasons.append(f"{name}: fidelity status is not 'passed'")
+                document_failed = True
+                valid = False
+            if "metrics" in fidelity:
+                public_metrics = fidelity.get("metrics")
+        elif "metrics" in document:
+            public_metrics = document.get("metrics")
+        if public_metrics is not None:
+            if not isinstance(public_metrics, list):
+                reasons.append(f"{name}: metrics is not a list")
+                document_failed = True
+                valid = False
+            else:
+                for metric_index, metric in enumerate(public_metrics):
+                    metric_reasons, metric_valid, metric_failed = _validate_metric(
+                        metric, f"{name}: metrics[{metric_index}]"
+                    )
+                    reasons.extend(metric_reasons)
+                    if not metric_valid:
+                        valid = False
+                        document_failed = True
+                    if metric_failed:
+                        document_failed = True
         if document_failed:
             failed_names.add(name)
     for name, sha256 in expected.items():
@@ -332,6 +391,59 @@ def _document_items(value: Any) -> list[tuple[str, Any]] | None:
             items.append((key, document))
         return items
     return None
+
+
+def _validate_metric(metric: Any, label: str) -> tuple[list[str], bool, bool]:
+    """Validate one per-page fidelity metric against producer ranges and enums."""
+    reasons: list[str] = []
+    valid = True
+    failed = False
+    if not isinstance(metric, dict):
+        return [f"{label} is not an object"], False, False
+    for field, threshold in (
+        ("word_boundary", MIN_WORD_BOUNDARY),
+        ("text_recall", MIN_TEXT_RECALL),
+        ("table_recall", MIN_TABLE_RECALL),
+    ):
+        if field not in metric:
+            reasons.append(f"{label} {field} is missing")
+            valid = False
+            continue
+        value = metric[field]
+        if value is None:
+            continue
+        if not _is_number(value):
+            reasons.append(f"{label} {field} is not a finite number")
+            valid = False
+        elif not 0 <= value <= 1:
+            reasons.append(f"{label} {field} {value:g} is outside [0,1]")
+            valid = False
+        elif value < threshold:
+            reasons.append(f"{label} {field} {value:g} < {threshold:g}")
+            failed = True
+    if "reasons" not in metric:
+        reasons.append(f"{label} reasons is missing")
+        valid = False
+    else:
+        metric_reasons = metric["reasons"]
+        if not isinstance(metric_reasons, list):
+            reasons.append(f"{label} reasons is not a list")
+            valid = False
+        else:
+            non_string = any(not isinstance(reason, str) for reason in metric_reasons)
+            unknown = any(
+                isinstance(reason, str) and reason not in KNOWN_REASON_CODES for reason in metric_reasons
+            )
+            if non_string:
+                reasons.append(f"{label} reasons contains a non-string entry")
+                valid = False
+            if unknown:
+                reasons.append(f"{label} reasons contains an unknown reason code")
+                valid = False
+            if metric_reasons and not non_string and not unknown:
+                reasons.append(f"{label} has gate reasons")
+                failed = True
+    return reasons, valid, failed
 
 
 def _evaluate_private_document(label: str, document: Any) -> tuple[dict, list[str], bool, bool, bool]:
@@ -419,8 +531,8 @@ def _evaluate_private_document(label: str, document: Any) -> tuple[dict, list[st
         reasons.append(f"{label}: reason_counts is not an object")
         valid = False
     else:
-        summary["reason_codes"] = sorted(code for code in reason_counts if code in KNOWN_FIDELITY_REASON_CODES)
-        unknown_codes = [code for code in reason_counts if code not in KNOWN_FIDELITY_REASON_CODES]
+        summary["reason_codes"] = sorted(code for code in reason_counts if code in KNOWN_REASON_CODES)
+        unknown_codes = [code for code in reason_counts if code not in KNOWN_REASON_CODES]
         if unknown_codes:
             reasons.append(f"{label}: reason_counts contains unknown codes")
             valid = False
@@ -478,32 +590,10 @@ def _evaluate_private_document(label: str, document: Any) -> tuple[dict, list[st
             label_page = f"metrics[{index}]"
             reasons.append(f"{label}: {label_page} page_index is invalid")
             valid = False
-        for field, threshold in (
-            ("word_boundary", MIN_WORD_BOUNDARY),
-            ("text_recall", MIN_TEXT_RECALL),
-            ("table_recall", MIN_TABLE_RECALL),
-        ):
-            if field not in metric:
-                reasons.append(f"{label}: {label_page} {field} is missing")
-                valid = False
-                continue
-            value = metric[field]
-            if value is None:
-                continue
-            if not _is_number(value):
-                reasons.append(f"{label}: {label_page} {field} is not a finite number")
-                valid = False
-            elif value < threshold:
-                reasons.append(f"{label}: {label_page} {field} {value:g} < {threshold:g}")
-                failed = True
-        metric_reasons = metric.get("reasons")
-        if metric_reasons is not None:
-            if not isinstance(metric_reasons, list):
-                reasons.append(f"{label}: {label_page} reasons is not a list")
-                valid = False
-            elif metric_reasons:
-                reasons.append(f"{label}: {label_page} has gate reasons")
-                failed = True
+        metric_reasons, metric_valid, metric_failed = _validate_metric(metric, f"{label}: {label_page}")
+        reasons.extend(metric_reasons)
+        valid = valid and metric_valid
+        failed = failed or metric_failed
     return summary, reasons, valid, failed, fallback_standard
 
 
