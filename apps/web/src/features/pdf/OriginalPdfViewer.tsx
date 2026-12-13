@@ -195,6 +195,7 @@ export function OriginalPdfViewer({
 
   useEffect(() => {
     fitted.current = false;
+    setMetrics(new Map());
     setMetricsErrors([]);
     let cancelled = false;
     (async () => {
@@ -205,6 +206,15 @@ export function OriginalPdfViewer({
           const page = await doc.getPage(index + 1);
           if (cancelled) return;
           next.set(index, metricsFromViewport(page.getViewport({ scale: 1 })));
+          if (index === 0) {
+            setMetrics(new Map(next));
+            const first = next.get(0);
+            const width = first ? measureWidth(viewerRef.current) : 0;
+            if (first && width > 0 && !fitted.current) {
+              fitted.current = true;
+              onFitWidthRef.current(clampZoom((width - HORIZONTAL_PADDING) / first.width));
+            }
+          }
         } catch (cause) {
           if (cancelled) return;
           failures.push({
@@ -216,14 +226,6 @@ export function OriginalPdfViewer({
       if (cancelled) return;
       setMetrics(next);
       setMetricsErrors(failures);
-      const first = next.get(0);
-      if (first && !fitted.current) {
-        const width = measureWidth(viewerRef.current);
-        if (width > 0) {
-          fitted.current = true;
-          onFitWidthRef.current(clampZoom((width - HORIZONTAL_PADDING) / first.width));
-        }
-      }
     })();
     return () => {
       cancelled = true;

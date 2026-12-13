@@ -36,7 +36,7 @@ function overlapArea(a: ReturnType<typeof rectOf>, b: ReturnType<typeof rectOf>)
 }
 
 export function evidenceBlockId(
-  evidence: { block_id?: string | null; bbox: number[]; quote: string },
+  evidence: { id?: string; block_id?: string | null; bbox: number[]; quote: string },
   blocks: Array<{ id: string; text: string; bbox: number[] }>,
 ): string | null {
   if (evidence.block_id) return evidence.block_id;

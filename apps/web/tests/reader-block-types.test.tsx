@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,7 +9,7 @@ import { arrangeReadingPages, type ReaderBlock } from "../src/features/pdf/readi
 import { pageSourceBadge } from "../src/features/pdf/sourceBadges";
 
 const apiMock = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), put: vi.fn() }));
-const pdfMock = vi.hoisted(() => ({ getDocument: vi.fn(), workerOptions: { workerSrc: "" } }));
+const pdfMock = vi.hoisted(() => ({ getDocument: vi.fn(), workerOptions: { workerSrc: "" }, TextLayer: vi.fn() }));
 const uiMock = vi.hoisted(() => ({ setDrawerOpen: vi.fn(), pushToast: vi.fn() }));
 
 vi.mock("../src/api/client", () => {
@@ -33,6 +33,7 @@ vi.mock("../src/api/client", () => {
 vi.mock("pdfjs-dist", () => ({
   GlobalWorkerOptions: pdfMock.workerOptions,
   getDocument: pdfMock.getDocument,
+  TextLayer: pdfMock.TextLayer,
 }));
 
 vi.mock("pdfjs-dist/build/pdf.worker.min.mjs?url", () => ({ default: "worker" }));
@@ -162,11 +163,14 @@ function installApi(pages: PagePayload[]) {
 }
 
 function installPdf() {
+  pdfMock.TextLayer.mockImplementation(() => ({ render: vi.fn().mockResolvedValue(undefined), cancel: vi.fn() }));
   pdfMock.getDocument.mockImplementation(() => ({
     promise: Promise.resolve({
+      numPages: 3,
       getPage: vi.fn(async () => ({
-        getViewport: () => ({ width: 600, height: 800 }),
+        getViewport: ({ scale = 1 }: { scale?: number } = {}) => ({ scale, width: 600 * scale, height: 800 * scale, rotation: 0 }),
         render: () => ({ promise: Promise.resolve(), cancel: vi.fn() }),
+        getTextContent: vi.fn().mockResolvedValue({ items: [] }),
       })),
       destroy: vi.fn(async () => {}),
     }),
@@ -186,12 +190,6 @@ function renderReader(entry: string) {
   );
 }
 
-function pageSection(pageIndex: number): HTMLElement {
-  const element = document.querySelector<HTMLElement>(`[data-page-index="${pageIndex}"]`);
-  if (!element) throw new Error(`page section ${pageIndex} is not mounted`);
-  return element;
-}
-
 async function waitForSections(count: number) {
   await waitFor(() => expect(document.querySelectorAll("[data-page-index]")).toHaveLength(count));
 }
@@ -203,6 +201,7 @@ beforeEach(() => {
   apiMock.post.mockReset();
   apiMock.put.mockReset();
   pdfMock.getDocument.mockReset();
+  pdfMock.TextLayer.mockReset();
   vi.stubGlobal("IntersectionObserver", MockIntersectionObserver);
   Element.prototype.scrollIntoView = vi.fn();
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
@@ -394,13 +393,19 @@ describe("结构化块渲染", () => {
 });
 
 describe("结构化阅读整页", () => {
-  it("隐藏家具、显示 OCR 徽标、折叠参考文献、提示不可用页并保持选区顺序与几何", async () => {
+  async function openReflow() {
+    fireEvent.click(screen.getByRole("button", { name: "重排（辅助）" }));
+    return screen.findByRole("dialog", { name: /重排（辅助，非原文）/ });
+  }
+
+  it("重排抽屉隐藏家具、显示 OCR 徽标、折叠参考文献并提示不可用页", async () => {
     installApi(STRUCTURED_PAGES);
     installPdf();
     renderReader("/p/prj_test/pdf/doc_1?page=1");
     await waitForSections(3);
+    const dialog = await openReflow();
 
-    const page0 = pageSection(0);
+    const page0 = dialog.querySelector<HTMLElement>('[data-reflow-page="0"]')!;
     expect(await within(page0).findByText("LEFT COLUMN")).toBeInTheDocument();
     expect(within(page0).queryByText("论文标题")).toBeNull();
     expect(within(page0).queryByText("RUNNING HEADER")).toBeNull();
@@ -411,45 +416,37 @@ describe("结构化阅读整页", () => {
       "RIGHT COLUMN",
     ]);
 
-    const page1 = pageSection(1);
+    const page1 = dialog.querySelector<HTMLElement>('[data-reflow-page="1"]')!;
     expect(await within(page1).findByText("OCR paragraph")).toBeInTheDocument();
     expect(within(page1).getByText("OCR")).toHaveAttribute("title", expect.stringContaining("OCR"));
     expect(within(page1).queryByText("References")).toBeNull();
     expect(within(page1).queryByText("Smith, J. (2020). A reference.")).toBeNull();
 
-    const references = document.querySelector<HTMLDetailsElement>("details.reader-references");
+    const references = dialog.querySelector<HTMLDetailsElement>("details.reader-references");
     expect(references).not.toBeNull();
     expect(references!.open).toBe(false);
     expect(references!.querySelector("summary")).toHaveTextContent("参考文献与附录（2）");
     expect(within(references!).getByText("Smith, J. (2020). A reference.")).toBeInTheDocument();
 
-    const page2 = pageSection(2);
+    const page2 = dialog.querySelector<HTMLElement>('[data-reflow-page="2"]')!;
     expect(await within(page2).findByText("本页不可用")).toBeInTheDocument();
     expect(within(page2).getByText("该页没有可提取的文本层，请阅读右侧原始 PDF。")).toBeInTheDocument();
     expect(within(page2).queryByText("暂无页内文本。")).not.toBeInTheDocument();
-
-    const selectable = [...document.querySelectorAll<HTMLElement>(".selectable-block")];
-    expect(selectable.map((element) => element.textContent)).toEqual([
-      "OCR paragraph",
-      "References",
-      "Smith, J. (2020). A reference.",
-    ]);
-    expect(selectable[0]).toHaveAttribute("data-block-type", "body");
-    expect(selectable[0]).toHaveStyle({ left: "10%", top: "10%", width: "80%", height: "10%" });
   });
 
-  it("旧数据 block_type 全为 null 时保持完整旧渲染", async () => {
+  it("旧数据 block_type 全为 null 时重排保持完整旧渲染", async () => {
     installApi(LEGACY_PAGES);
     installPdf();
     renderReader("/p/prj_test/pdf/doc_1?page=0");
     await waitForSections(1);
+    const dialog = await openReflow();
 
-    const page0 = pageSection(0);
+    const page0 = dialog.querySelector<HTMLElement>('[data-reflow-page="0"]')!;
     expect(await within(page0).findByText("RUNNING HEADER")).toBeInTheDocument();
     expect(within(page0).getByText("LEGACY BODY TEXT")).toBeInTheDocument();
     expect(within(page0).getByText("References")).toBeInTheDocument();
     expect(within(page0).getByText("[1] Legacy reference entry.")).toBeInTheDocument();
-    expect(document.querySelector(".reader-references")).toBeNull();
+    expect(dialog.querySelector(".reader-references")).toBeNull();
     expect(within(page0).queryByText("OCR")).toBeNull();
     expect([...page0.querySelectorAll(".reader-paragraph")].map((element) => element.textContent)).toEqual([
       "RUNNING HEADER",
@@ -457,7 +454,5 @@ describe("结构化阅读整页", () => {
       "References",
       "[1] Legacy reference entry.",
     ]);
-    expect(document.querySelectorAll(".selectable-block")).toHaveLength(4);
-    expect(document.querySelector(".selectable-block")).not.toHaveAttribute("data-block-type");
   });
 });
