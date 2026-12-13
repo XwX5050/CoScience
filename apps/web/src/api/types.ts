@@ -332,6 +332,7 @@ export interface Annotation {
   comment: string;
   quote: string;
   created_at: string | null;
+  locator?: { page_index?: number; block_id?: string; evidence_ids?: string[] };
 }
 
 export interface PagePayload {
@@ -351,7 +352,7 @@ export interface PagePayload {
     indexed: boolean;
     block_type?: string | null;
   }>;
-  evidence: Array<{ id: string; bbox: number[]; quote: string; state: string }>;
+  evidence: Array<{ id: string; block_id?: string | null; bbox: number[]; quote: string; state: string }>;
 }
 
 export interface SearchResult {
