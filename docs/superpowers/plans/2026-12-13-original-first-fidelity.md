@@ -1022,7 +1022,7 @@ def test_failed_fidelity_does_not_replace_the_previous_parse(tmp_path: pathlib.P
         assert page.text == "旧正文"
 ```
 
-该测试自己创建数据库，不使用不存在的 `db`/`settings` fixture；`Settings`/`Database`/`Base` 的用法与 `server/tests/test_candidate_selection.py` 一致。
+该测试自己创建数据库，不使用不存在的 `db`/`settings` fixture；`Settings`/`Database`/`Base` 的用法与 `server/tests/test_parse_migration.py:115-116` 一致。
 
 - [ ] **Step 2: 运行测试确认失败**
 
