@@ -163,16 +163,12 @@ def running_furniture(text: str, positions: list[PagePosition]) -> bool:
     pages = {position.page_index for position in hits}
     if len(pages) < 2:
         return False
-    edge_bands: set[str] = set()
-    for position in hits:
-        if position.bbox is None or not position.page_height:
-            continue
-        center = (position.bbox[1] + position.bbox[3]) / 2
-        if center < 0.12:
-            edge_bands.add("top")
-        elif center > 0.88:
-            edge_bands.add("bottom")
-    if edge_bands:
+    bbox_hits = [position for position in hits if position.bbox is not None and position.page_height]
+    if bbox_hits:
+        for position in bbox_hits:
+            center = (position.bbox[1] + position.bbox[3]) / 2
+            if not (center < 0.12 or center > 0.88):
+                return False
         return True
     return bool(_EXPLICIT_HEADER.search(normalised))
 

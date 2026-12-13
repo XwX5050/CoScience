@@ -96,3 +96,21 @@ def test_running_furniture_uses_explicit_rule_without_bbox() -> None:
     second = PagePosition(1, "https://doi.org/10.1234/abcd", None, None, "https://doi.org/10.1234/abcd")
     assert running_furniture("https://doi.org/10.1234/abcd", [first, second])
     assert not running_furniture("A repeated body sentence without bbox.", [first, second])
+
+
+def test_running_furniture_rejects_mixed_edge_and_body_repetitions() -> None:
+    edge = PagePosition(
+        0,
+        "Repeated sentence.",
+        (0.1, 0.02, 0.9, 0.04),
+        800.0,
+        "Repeated sentence.\nBody text.",
+    )
+    body = PagePosition(
+        1,
+        "Repeated sentence.",
+        (0.1, 0.2, 0.9, 0.25),
+        800.0,
+        "Repeated sentence.\nBody text.",
+    )
+    assert not running_furniture("Repeated sentence.", [edge, body])

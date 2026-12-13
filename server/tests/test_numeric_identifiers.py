@@ -75,3 +75,9 @@ def test_adverbial_shifen_does_not_hide_real_numbers() -> None:
 def test_digit_point_scale_is_still_checked() -> None:
     assert verify_numbers("采用 7 分量表。", ["采用 7 分量表。"]).ok
     assert not verify_numbers("采用 7 分量表。", ["采用 5 分量表。"]).ok
+
+
+def test_shifen_duration_and_fraction_are_checked() -> None:
+    assert not verify_numbers("干预持续十分钟。", ["干预持续九分钟。"]).ok
+    assert not verify_numbers("该比例为十分之一。", ["该比例为五分之一。"]).ok
+    assert verify_numbers("干预持续十分钟。", ["干预持续十分钟。"]).ok

@@ -55,13 +55,17 @@ def _write_trace(
     candidates: list[Any],
     strategy: str,
     filtered: dict[str, int] | None = None,
+    excluded_by_reason: dict[str, int] | None = None,
 ) -> RetrievalTrace:
+    filters: dict[str, Any] = {"document_ids": document_ids or [], "filtered": filtered or {}}
+    if excluded_by_reason is not None:
+        filters["excluded_by_reason"] = excluded_by_reason
     trace = RetrievalTrace(
         id=new_id("rt"),
         project_id=project_id,
         run_id=run_id,
         query=query,
-        filters_json={"document_ids": document_ids or [], "filtered": filtered or {}},
+        filters_json=filters,
         candidates_json=candidates,
         strategy=strategy,
     )
@@ -69,13 +73,14 @@ def _write_trace(
     return trace
 
 
-def _filter_reason(context: EvidenceContext, evidence: Evidence) -> str | None:
-    block = context.blocks.get(evidence.block_id)
-    if block is None:
-        return "missing_block"
-    position = context.positions.get(evidence.block_id)
-    positions = list(context.positions.values())
-    if position is not None and evidence.page_index == 0 and cover_page(position.page_text):
+def _evidence_filter_reason(
+    *,
+    block: Block,
+    position: PagePosition | None,
+    positions: list[PagePosition],
+    page_index: int,
+) -> str | None:
+    if position is not None and page_index == 0 and cover_page(position.page_text):
         return "cover_page"
     if not evidence_allowed(
         block_kind=block.kind,
@@ -87,6 +92,18 @@ def _filter_reason(context: EvidenceContext, evidence: Evidence) -> str | None:
     ):
         return "furniture_or_heading"
     return None
+
+
+def _filter_reason(context: EvidenceContext, evidence: Evidence) -> str | None:
+    block = context.blocks.get(evidence.block_id)
+    if block is None:
+        return "missing_block"
+    return _evidence_filter_reason(
+        block=block,
+        position=context.positions.get(evidence.block_id),
+        positions=list(context.positions.values()),
+        page_index=evidence.page_index,
+    )
 
 
 def _active_scope_ids(session: Session, *, project_id: str, document_ids: list[str] | None) -> list[str]:
@@ -205,7 +222,13 @@ def search(
     return {"strategy": strategy, "results": results, "trace_id": trace.id}
 
 
-def candidates_for_document(session: Session, project_id: str, document_id: str, limit: int = 12) -> list[Evidence]:
+def candidates_for_document(
+    session: Session,
+    project_id: str,
+    document_id: str,
+    limit: int = 12,
+    run_id: str | None = None,
+) -> list[Evidence]:
     rows = session.execute(
         select(Evidence, Block)
         .join(Block, Evidence.block_id == Block.id)
@@ -221,6 +244,17 @@ def candidates_for_document(session: Session, project_id: str, document_id: str,
         .order_by(Evidence.page_index, Evidence.char_start)
     ).all()
     if not rows:
+        if run_id is not None:
+            _write_trace(
+                session,
+                project_id=project_id,
+                run_id=run_id,
+                query="",
+                document_ids=[document_id],
+                candidates=[],
+                strategy="document_candidates",
+                excluded_by_reason={},
+            )
         return []
     pages = {
         page.id: page
@@ -240,15 +274,16 @@ def candidates_for_document(session: Session, project_id: str, document_id: str,
         )
     all_positions = list(positions.values())
     buckets: dict[str, list[Evidence]] = {}
+    excluded: dict[str, int] = {}
     for evidence, block in rows:
-        if not evidence_allowed(
-            block_kind=block.kind,
-            block_type=block.block_type,
-            section=block.section,
-            text=block.text or "",
+        reason = _evidence_filter_reason(
+            block=block,
             position=positions[evidence.id],
             positions=all_positions,
-        ):
+            page_index=evidence.page_index,
+        )
+        if reason is not None:
+            excluded[reason] = excluded.get(reason, 0) + 1
             continue
         buckets.setdefault(block.section or "body", []).append(evidence)
     priority = ["abstract", "introduction", "methods", "results", "discussion", "conclusion", "limitation", "body"]
@@ -271,6 +306,19 @@ def candidates_for_document(session: Session, project_id: str, document_id: str,
                 break
         if not progressed:
             break
+    if run_id is not None:
+        _write_trace(
+            session,
+            project_id=project_id,
+            run_id=run_id,
+            query="",
+            document_ids=[document_id],
+            candidates=[
+                {"evidence_id": evidence.id, "document_id": evidence.document_id} for evidence in selected
+            ],
+            strategy="document_candidates",
+            excluded_by_reason=excluded,
+        )
     return selected
 
 

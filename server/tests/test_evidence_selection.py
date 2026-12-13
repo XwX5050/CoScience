@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.db import ensure_fts
@@ -394,3 +394,71 @@ def test_search_trace_records_filter_reasons(session: Session) -> None:
     filtered: dict[str, int] = trace.filters_json["filtered"]
     assert filtered.get("cover_page") == 1
     assert filtered.get("furniture_or_heading") == 1
+
+
+def test_candidates_trace_records_exclusion_reasons(session: Session) -> None:
+    _document(session)
+    _evidence(
+        session,
+        "d1",
+        0,
+        "feedback cover page",
+        page_index=0,
+        page_text="引用本文 DOI 在线阅读 您可能感兴趣的其他文章 feedback",
+        section=None,
+    )
+    _evidence(
+        session,
+        "d1",
+        1,
+        "feedback heading",
+        page_index=1,
+        page_text="feedback heading",
+        block_type="heading",
+        section=None,
+    )
+    body = _evidence(
+        session,
+        "d1",
+        2,
+        "Feedback improves learning.",
+        page_index=2,
+        page_text="Feedback improves learning.",
+        block_type="body",
+        section="abstract",
+    )
+
+    selected = candidates_for_document(session, "p1", "d1", limit=12, run_id="run_candidates")
+
+    assert [item.id for item in selected] == [body.id]
+    trace = session.execute(select(RetrievalTrace)).scalars().one()
+    assert trace.run_id == "run_candidates"
+    assert trace.query == ""
+    assert trace.strategy == "document_candidates"
+    assert trace.filters_json["document_ids"] == ["d1"]
+    assert trace.filters_json["excluded_by_reason"] == {
+        "cover_page": 1,
+        "furniture_or_heading": 1,
+    }
+    assert trace.candidates_json == [{"evidence_id": body.id, "document_id": "d1"}]
+    assert body.quote_raw not in str(trace.filters_json)
+    assert body.quote_raw not in str(trace.candidates_json)
+
+
+def test_candidates_without_run_id_write_no_trace(session: Session) -> None:
+    _document(session)
+    _evidence(
+        session,
+        "d1",
+        0,
+        "Feedback improves learning.",
+        page_index=1,
+        page_text="Feedback improves learning.",
+        block_type="body",
+        section="abstract",
+    )
+
+    selected = candidates_for_document(session, "p1", "d1", limit=12)
+
+    assert len(selected) == 1
+    assert session.execute(select(RetrievalTrace)).scalars().all() == []

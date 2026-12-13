@@ -144,8 +144,7 @@ def _deglue_measurements(text: str) -> str:
 def _cn_adverbial_shifen(text: str, match: re.Match[str]) -> bool:
     if match.group(1) != "十" or match.group(2) != "分":
         return False
-    rest = text[match.end() :].lstrip()
-    return bool(rest) and "\u4e00" <= rest[0] <= "\u9fff"
+    return text[match.end() :].lstrip().startswith("重要")
 
 
 def _cn_values(text: str) -> list[tuple[float, str]]:
