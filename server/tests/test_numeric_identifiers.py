@@ -130,3 +130,18 @@ def test_unsupported_chinese_number_is_not_silently_verified() -> None:
     report = verify_numbers("共一百组。", ["共一百组。"])
     assert not report.ok
     assert any("无法完整核验" in issue.reason for issue in report.issues)
+
+
+def test_version_metadata_exemption_requires_no_unit() -> None:
+    assert not verify_numbers("Version 9 participants.", ["Version 8 participants."]).ok
+    assert not verify_numbers("version 9 million tokens.", ["version 8 million tokens."]).ok
+    assert verify_numbers("Version 9 participants.", ["Version 9 participants."]).ok
+    assert verify_numbers("version 9 million tokens.", ["version 9 million tokens."]).ok
+    assert verify_numbers("Version 9.", []).ok
+
+
+def test_long_unsupported_chinese_number_is_never_silently_verified() -> None:
+    assert not verify_numbers("共一百二十三万四千名儿童。", ["共一名儿童。"]).ok
+    report = verify_numbers("共一百二十三万四千名儿童。", ["共一百二十三万四千名儿童。"])
+    assert not report.ok
+    assert any("无法完整核验" in issue.reason for issue in report.issues)

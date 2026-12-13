@@ -97,7 +97,7 @@ _CN_DIGIT_VALUES = {
     "九": 9,
 }
 CN_NUMBER = re.compile(
-    rf"(?<![{_CN_NUMERAL_CHARS}])([{_CN_NUMERAL_CHARS}]{{1,6}})\s*(组|名|人|项|条|种|类|分|个)"
+    rf"(?<![{_CN_NUMERAL_CHARS}])([{_CN_NUMERAL_CHARS}]+)\s*(组|名|人|项|条|种|类|分|个)"
 )
 _SCORE_CONTEXT = re.compile(r"(?:评分|得分|满分|打分|给分|总分|扣分|分数)\s*$")
 _MODEL_NAME = re.compile(
@@ -232,6 +232,7 @@ def _values(text: str, *, evidence_side: bool = False) -> list[tuple[float, str]
         ):
             continue
         raw, unit = match.group(1), (match.group(2) or "").lower()
+        source_unit = unit
         try:
             value = float(raw.replace(",", ""))
         except ValueError:
@@ -243,7 +244,9 @@ def _values(text: str, *, evidence_side: bool = False) -> list[tuple[float, str]
         # Years and section numbers are not factual measurements.
         if 1900 <= value <= 2100 and len(raw) == 4 and (not unit or (evidence_side and unit == "年")):
             continue
-        if evidence_side and _is_metadata(text, start, end, value, unit, strict_page=True):
+        if evidence_side and _is_metadata(
+            text, start, end, value, unit, strict_page=True, original_unit=source_unit
+        ):
             continue
         values.append((value, unit))
     values.extend(_cn_values(text))
@@ -274,6 +277,7 @@ def _is_metadata(
     unit: str,
     *,
     strict_page: bool = False,
+    original_unit: str = "",
 ) -> bool:
     before = text[max(0, start - 16) : start]
     after = text[end : end + 16]
@@ -305,8 +309,8 @@ def _is_metadata(
         and (start == 0 or text[start - 1].isspace() or text[start - 1] in "。；;")
     ):
         return True
-    # Document version numbers.
-    if re.search(r"version\s*$", before, re.I):
+    # Document version numbers only for a unitless token.
+    if not original_unit and re.search(r"version\s*$", before, re.I):
         return True
     if re.match(r"-?[dD](?![A-Za-z])", text[end:]):
         return True
@@ -355,7 +359,7 @@ def verify_numbers(text: str, evidence_texts: list[str]) -> NumericReport:
             continue
         if not unit and 1900 <= value <= 2100:
             continue
-        if _is_metadata(text, start, end, value, unit):
+        if _is_metadata(text, start, end, value, unit, original_unit=source_unit):
             continue
         if not source_unit and _is_model_version(text, start):
             continue
