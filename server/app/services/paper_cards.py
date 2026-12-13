@@ -543,8 +543,22 @@ def validate_summary_sentences(sentences: Any) -> list[str]:
         errors.append(f"摘要 slot 必须覆盖 {list(SUMMARY_SLOTS)}，实际 {slots}")
     return errors
 
-def _card_payload(session: Session, project: Project, document: Document, alias_map: AliasMap, limit: int = 12) -> dict[str, Any]:
-    evidence_rows = candidates_for_document(session, project.id, document.id, limit=limit)
+def _card_payload(
+    session: Session,
+    project: Project,
+    document: Document,
+    alias_map: AliasMap,
+    limit: int = 12,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    evidence_rows = candidates_for_document(
+        session,
+        project.id,
+        document.id,
+        limit=limit,
+        run_id=run_id,
+        record_trace=run_id is not None,
+    )
     evidence_payload = []
     for evidence in evidence_rows:
         alias = alias_map.add(evidence.id)
@@ -1224,7 +1238,7 @@ async def generate_paper_card(
         if previous is not None:
             previous_claim_ids = _previous_template_claim_ids(session, previous, project_id=project_id, document_id=document_id)
         alias_map = AliasMap()
-        payload = _card_payload(session, project, document, alias_map)
+        payload = _card_payload(session, project, document, alias_map, run_id=run_id)
         if not payload["evidence"]:
             raise CoScienceError("PDF_NO_TEXT_LAYER", message="该论文没有可用于分析的文本证据。", scope={"document_id": document_id})
         # the template (with the custom fields to extract) is part of the model input

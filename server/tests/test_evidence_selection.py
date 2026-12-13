@@ -445,7 +445,7 @@ def test_candidates_trace_records_exclusion_reasons(session: Session) -> None:
     assert body.quote_raw not in str(trace.candidates_json)
 
 
-def test_candidates_without_run_id_write_no_trace(session: Session) -> None:
+def test_candidates_without_run_id_record_an_unassociated_trace(session: Session) -> None:
     _document(session)
     _evidence(
         session,
@@ -461,4 +461,178 @@ def test_candidates_without_run_id_write_no_trace(session: Session) -> None:
     selected = candidates_for_document(session, "p1", "d1", limit=12)
 
     assert len(selected) == 1
+    trace = session.execute(select(RetrievalTrace)).scalars().one()
+    assert trace.run_id is None
+    assert trace.strategy == "document_candidates"
+
+
+def test_search_keeps_cross_document_top_body_sentence(session: Session) -> None:
+    _document(session, "d1", paper_no="P1")
+    _document(session, "d2", paper_no="P2")
+    first = _evidence(
+        session,
+        "d1",
+        0,
+        "Feedback improves learning.",
+        page_index=0,
+        page_text="Feedback improves learning.\nBody.",
+        bbox=(0.1, 0.02, 0.9, 0.04),
+        block_type="body",
+        section="abstract",
+    )
+    second = _evidence(
+        session,
+        "d2",
+        0,
+        "Feedback improves learning.",
+        page_index=1,
+        page_text="Feedback improves learning.\nBody.",
+        bbox=(0.1, 0.02, 0.9, 0.04),
+        block_type="body",
+        section="abstract",
+    )
+
+    payload = search(session, project_id="p1", query="feedback", limit=10, per_document=10)
+
+    assert {item["evidence_id"] for item in payload["results"]} == {first.id, second.id}
+
+
+def test_search_backfill_preserves_sections_and_document_metadata(session: Session) -> None:
+    _document(session)
+    abstract = _evidence(
+        session,
+        "d1",
+        0,
+        "样本 abstract body",
+        page_index=1,
+        page_text="样本 abstract body",
+        block_type="body",
+        section="abstract",
+    )
+    for ordinal in range(1, 48):
+        _evidence(
+            session,
+            "d1",
+            ordinal,
+            "样本 heading",
+            page_index=1,
+            page_text="样本 heading",
+            block_type="heading",
+            section=None,
+        )
+    methods = _evidence(
+        session,
+        "d1",
+        48,
+        "样本 methods body",
+        page_index=2,
+        page_text="样本 methods body",
+        block_type="body",
+        section="methods",
+    )
+
+    payload = search(session, project_id="p1", query="样本", limit=2, per_document=2)
+
+    assert [
+        (item["evidence_id"], item["section"], item["paper_no"], item["title"])
+        for item in payload["results"]
+    ] == [
+        (abstract.id, "abstract", "P1", "P1"),
+        (methods.id, "methods", "P1", "P1"),
+    ]
+
+
+def test_card_payload_records_candidate_exclusions_with_real_run_id(session: Session) -> None:
+    from app.services.evidence import AliasMap
+    from app.services.paper_cards import _card_payload
+
+    _document(session)
+    _evidence(
+        session,
+        "d1",
+        0,
+        "feedback cover page",
+        page_index=0,
+        page_text="引用本文 DOI 在线阅读 您可能感兴趣的其他文章 feedback",
+        section=None,
+    )
+    body = _evidence(
+        session,
+        "d1",
+        1,
+        "Feedback improves learning.",
+        page_index=1,
+        page_text="Feedback improves learning.",
+        block_type="body",
+        section="abstract",
+    )
+    project = session.get(Project, "p1")
+    document = session.get(Document, "d1")
+
+    payload = _card_payload(session, project, document, AliasMap(), run_id="run_card")
+
+    assert [item["text"] for item in payload["evidence"]] == [body.quote_raw]
+    trace = session.execute(select(RetrievalTrace)).scalars().one()
+    assert trace.run_id == "run_card"
+    assert trace.strategy == "document_candidates"
+    assert trace.filters_json["excluded_by_reason"] == {"cover_page": 1}
+    assert trace.candidates_json == [{"evidence_id": body.id, "document_id": "d1"}]
+    assert body.quote_raw not in str(trace.filters_json)
+
+
+def test_matrix_payload_records_candidate_exclusions_with_real_run_id(session: Session) -> None:
+    from app.services.evidence import AliasMap
+    from app.services.matrices import _matrix_payload
+
+    _document(session)
+    _evidence(
+        session,
+        "d1",
+        0,
+        "feedback cover page",
+        page_index=0,
+        page_text="引用本文 DOI 在线阅读 您可能感兴趣的其他文章 feedback",
+        section=None,
+    )
+    body = _evidence(
+        session,
+        "d1",
+        1,
+        "Feedback improves learning.",
+        page_index=1,
+        page_text="Feedback improves learning.",
+        block_type="body",
+        section="abstract",
+    )
+    project = session.get(Project, "p1")
+    document = session.get(Document, "d1")
+
+    payload = _matrix_payload(session, project, [document], {}, AliasMap(), [], run_id="run_matrix")
+
+    assert body.quote_raw in [item["text"] for item in payload["documents"][0]["evidence"]]
+    trace = session.execute(select(RetrievalTrace)).scalars().one()
+    assert trace.run_id == "run_matrix"
+    assert trace.filters_json["excluded_by_reason"] == {"cover_page": 1}
+
+
+def test_card_payload_without_run_id_skips_the_trace(session: Session) -> None:
+    from app.services.evidence import AliasMap
+    from app.services.paper_cards import _card_payload
+
+    _document(session)
+    _evidence(
+        session,
+        "d1",
+        0,
+        "Feedback improves learning.",
+        page_index=1,
+        page_text="Feedback improves learning.",
+        block_type="body",
+        section="abstract",
+    )
+    project = session.get(Project, "p1")
+    document = session.get(Document, "d1")
+
+    _card_payload(session, project, document, AliasMap())
+
     assert session.execute(select(RetrievalTrace)).scalars().all() == []

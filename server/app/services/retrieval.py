@@ -79,6 +79,7 @@ def _evidence_filter_reason(
     position: PagePosition | None,
     positions: list[PagePosition],
     page_index: int,
+    document_id: str,
 ) -> str | None:
     if position is not None and page_index == 0 and cover_page(position.page_text):
         return "cover_page"
@@ -89,6 +90,7 @@ def _evidence_filter_reason(
         text=block.text or "",
         position=position,
         positions=positions,
+        document_id=document_id,
     ):
         return "furniture_or_heading"
     return None
@@ -103,6 +105,7 @@ def _filter_reason(context: EvidenceContext, evidence: Evidence) -> str | None:
         position=context.positions.get(evidence.block_id),
         positions=list(context.positions.values()),
         page_index=evidence.page_index,
+        document_id=evidence.document_id,
     )
 
 
@@ -141,6 +144,11 @@ def search(
     scored: list[tuple[float, Evidence]] = []
     filtered: dict[str, int] = {}
     seen: set[str] = set()
+    merged_blocks: dict[str, Block] = {}
+    merged_documents: dict[str, Document] = {}
+    merged_page_texts: dict[str, str] = {}
+    merged_positions: dict[str, PagePosition] = {}
+    merged_sections: dict[str, str | None] = {}
     for offset in (0, candidate_limit):
         candidates = collect_candidates(
             session,
@@ -161,6 +169,20 @@ def search(
             project_id=project_id,
             evidence_ids=[evidence_id for evidence_id, _ in rows],
         )
+        merged_blocks.update(context.blocks)
+        merged_documents.update(context.documents)
+        merged_page_texts.update(context.page_texts)
+        merged_positions.update(context.positions)
+        merged_sections.update(context.sections)
+        merged = EvidenceContext(
+            evidence=context.evidence,
+            documents=merged_documents,
+            sections=merged_sections,
+            active_document_ids=context.active_document_ids,
+            blocks=merged_blocks,
+            page_texts=merged_page_texts,
+            positions=merged_positions,
+        )
         for evidence_id, score in rows:
             evidence = context.evidence.get(evidence_id)
             if evidence is None or evidence.state != "active":
@@ -169,11 +191,11 @@ def search(
                 continue
             if evidence.document_id not in context.active_document_ids:
                 continue
-            reason = _filter_reason(context, evidence)
+            reason = _filter_reason(merged, evidence)
             if reason is not None:
                 filtered[reason] = filtered.get(reason, 0) + 1
                 continue
-            weight = SECTION_WEIGHT.get(context.sections.get(evidence.block_id) or "", 1.0)
+            weight = SECTION_WEIGHT.get(merged.sections.get(evidence.block_id) or "", 1.0)
             # bm25 is negative-is-better; normalise into a positive rank score.
             scored.append((weight - score, evidence))
         if len(scored) >= limit:
@@ -198,13 +220,13 @@ def search(
         {
             "evidence_id": evidence.id,
             "document_id": evidence.document_id,
-            "paper_no": context.documents[evidence.document_id].paper_no if evidence.document_id in context.documents else "",
-            "title": context.documents[evidence.document_id].title if evidence.document_id in context.documents else "",
+            "paper_no": merged_documents[evidence.document_id].paper_no if evidence.document_id in merged_documents else "",
+            "title": merged_documents[evidence.document_id].title if evidence.document_id in merged_documents else "",
             "page_index": evidence.page_index,
             "page_number": evidence.page_index + 1,
             "bbox": evidence.bbox_json,
             "quote": evidence.quote_raw,
-            "section": context.sections.get(evidence.block_id),
+            "section": merged_sections.get(evidence.block_id),
             "state": evidence.state,
         }
         for evidence in selected
@@ -228,6 +250,7 @@ def candidates_for_document(
     document_id: str,
     limit: int = 12,
     run_id: str | None = None,
+    record_trace: bool = True,
 ) -> list[Evidence]:
     rows = session.execute(
         select(Evidence, Block)
@@ -244,7 +267,7 @@ def candidates_for_document(
         .order_by(Evidence.page_index, Evidence.char_start)
     ).all()
     if not rows:
-        if run_id is not None:
+        if record_trace:
             _write_trace(
                 session,
                 project_id=project_id,
@@ -271,6 +294,7 @@ def candidates_for_document(
             tuple(block.bbox_json) if block.bbox_json else None,
             page.height if page is not None else None,
             (page.text or "") if page is not None else "",
+            evidence.document_id,
         )
     all_positions = list(positions.values())
     buckets: dict[str, list[Evidence]] = {}
@@ -281,6 +305,7 @@ def candidates_for_document(
             position=positions[evidence.id],
             positions=all_positions,
             page_index=evidence.page_index,
+            document_id=evidence.document_id,
         )
         if reason is not None:
             excluded[reason] = excluded.get(reason, 0) + 1
@@ -306,7 +331,7 @@ def candidates_for_document(
                 break
         if not progressed:
             break
-    if run_id is not None:
+    if record_trace:
         _write_trace(
             session,
             project_id=project_id,

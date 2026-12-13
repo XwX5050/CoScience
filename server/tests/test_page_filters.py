@@ -114,3 +114,32 @@ def test_running_furniture_rejects_mixed_edge_and_body_repetitions() -> None:
         "Repeated sentence.\nBody text.",
     )
     assert not running_furniture("Repeated sentence.", [edge, body])
+
+
+def test_running_furniture_is_scoped_to_one_document() -> None:
+    first = PagePosition(
+        0,
+        "Feedback improves learning.",
+        (0.1, 0.02, 0.9, 0.04),
+        800.0,
+        "Feedback improves learning.\nBody.",
+        "d1",
+    )
+    other_document = PagePosition(
+        1,
+        "Feedback improves learning.",
+        (0.1, 0.02, 0.9, 0.04),
+        800.0,
+        "Feedback improves learning.\nBody.",
+        "d2",
+    )
+    same_document = PagePosition(
+        1,
+        "Feedback improves learning.",
+        (0.1, 0.03, 0.9, 0.05),
+        800.0,
+        "Feedback improves learning.\nBody.",
+        "d1",
+    )
+    assert not running_furniture("Feedback improves learning.", [first, other_document], document_id="d1")
+    assert running_furniture("Feedback improves learning.", [first, same_document], document_id="d1")

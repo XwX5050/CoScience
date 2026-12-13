@@ -146,6 +146,7 @@ def load_evidence_context(session: Session, *, project_id: str, evidence_ids: li
             tuple(block.bbox_json) if block.bbox_json else None,
             pages[block.page_id].height if block.page_id in pages else None,
             (pages[block.page_id].text or "") if block.page_id in pages else "",
+            block.document_id,
         )
         for block_id, block in blocks.items()
     }

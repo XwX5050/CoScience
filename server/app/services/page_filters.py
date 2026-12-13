@@ -112,6 +112,7 @@ class PagePosition:
     bbox: tuple[float, float, float, float] | None
     page_height: float | None
     page_text: str
+    document_id: str | None = None
 
 
 def _normalise(text: str) -> str:
@@ -155,11 +156,20 @@ def usable_evidence(
     return bool(_normalise(text))
 
 
-def running_furniture(text: str, positions: list[PagePosition]) -> bool:
+def running_furniture(
+    text: str,
+    positions: list[PagePosition],
+    document_id: str | None = None,
+) -> bool:
     normalised = _normalise(text)
     if not normalised:
         return False
-    hits = [position for position in positions if _normalise(position.text) == normalised]
+    hits = [
+        position
+        for position in positions
+        if _normalise(position.text) == normalised
+        and (document_id is None or position.document_id == document_id)
+    ]
     pages = {position.page_index for position in hits}
     if len(pages) < 2:
         return False
@@ -181,11 +191,12 @@ def evidence_allowed(
     text: str,
     position: PagePosition | None,
     positions: list[PagePosition],
+    document_id: str | None = None,
 ) -> bool:
     if not usable_evidence(block_kind, block_type, section, text):
         return False
     if position is not None and position.page_index == 0 and cover_page(position.page_text):
         return False
-    if position is not None and running_furniture(text, positions):
+    if position is not None and running_furniture(text, positions, document_id=document_id):
         return False
     return True

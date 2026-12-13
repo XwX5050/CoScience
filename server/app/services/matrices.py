@@ -398,6 +398,7 @@ def _matrix_payload(
     cards: dict[str, dict[str, Any]],
     alias_map: AliasMap,
     dimensions: list[dict[str, Any]],
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """Per-document payload for matrix generation.
 
@@ -411,7 +412,14 @@ def _matrix_payload(
     source_by_key = {field["key"]: field.get("source", "body") for field in dimensions}
     docs_payload = []
     for document in documents:
-        evidence_rows = candidates_for_document(session, project.id, document.id, limit=6)
+        evidence_rows = candidates_for_document(
+            session,
+            project.id,
+            document.id,
+            limit=6,
+            run_id=run_id,
+            record_trace=run_id is not None,
+        )
         card_json = cards.get(document.id, {})
         wanted_kinds = {source_kind_for(source) for source in source_by_key.values() if source in ("table", "figure_caption")}
         # source-matched evidence for the affected columns, beyond the generic set
@@ -1144,7 +1152,15 @@ async def generate_matrix(
         base_payload = (
             None
             if reuse_previous
-            else _matrix_payload(session, project, documents, cards, alias_map, affected_dimensions)
+            else _matrix_payload(
+                session,
+                project,
+                documents,
+                cards,
+                alias_map,
+                affected_dimensions,
+                run_id=run_id,
+            )
         )
         seed_cells: dict[tuple[str, str], dict[str, Any]] = {}
         if base_payload is not None and carried:

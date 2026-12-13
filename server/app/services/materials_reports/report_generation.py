@@ -126,7 +126,14 @@ async def generate_report(
         document = session.get(Document, document_id)
         if document is None or document.project_id != project_id or document.deleted_at is not None:
             raise CoScienceError("NOT_FOUND", scope={"document_id": document_id})
-        rows = candidates_for_document(session, project_id, document_id, limit=10)
+        rows = candidates_for_document(
+            session,
+            project_id,
+            document_id,
+            limit=10,
+            run_id=run_id,
+            record_trace=run_id is not None,
+        )
         if not rows:
             raise CoScienceError("VALIDATION_FAILED", message="该论文尚未解析出可引用文本，无法生成报告。")
         alias_map = AliasMap()
@@ -378,7 +385,13 @@ def current_report(session: Session, document_id: str, focus: str = "", model_id
     artifact = session.get(Artifact, row.artifact_id)
     if artifact is None:
         raise CoScienceError("NOT_FOUND", message="精读报告产物缺失或已失效。", scope={"document_id": document_id})
-    evidence = candidates_for_document(session, artifact.project_id, document_id, limit=10)
+    evidence = candidates_for_document(
+        session,
+        artifact.project_id,
+        document_id,
+        limit=10,
+        record_trace=False,
+    )
     evidence_digest = sha("\x1f".join(f"{e.id}:{e.quote_raw}:{e.page_index}" for e in evidence))
     expected = report_identity(
         document_id=document_id,
