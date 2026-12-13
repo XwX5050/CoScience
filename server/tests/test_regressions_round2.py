@@ -231,32 +231,26 @@ def test_tauri_origin_gets_cors_headers_on_real_requests(live_server) -> None:
 # --------------------------------------------------------------------------
 # 4. live / mock isolation
 # --------------------------------------------------------------------------
-def test_live_mode_never_rewrites_base_url_to_mock() -> None:
+def test_live_configuration_needs_the_runtime_not_a_python_key() -> None:
     from app.config import Settings
-    from app.db import Database
-    from app.llm.gateway import ModelGateway
 
-    settings = Settings(
+    key_only = Settings(
         mode="live",
         llm_base_url="http://127.0.0.1:9999/v1",
-        llm_api_key="test-key",
         llm_model="real-model",
         data_dir=pathlib.Path("/tmp/coscience-live-unit"),
-        port=8765,
     )
-    db = Database(settings)
-    gateway = ModelGateway(settings, db, "token")
-    mode, base_url = gateway.resolve_target()
-    assert mode == "live"
-    assert base_url == "http://127.0.0.1:9999/v1"
-    assert "/mock/" not in base_url
-    assert settings.live_configured is True
+    assert key_only.live_configured is False
 
-    # Runtime switch is honoured because the adapter is built per call.
-    settings.mode = "mock"
-    assert gateway.resolve_target()[0] == "mock"
-    settings.mode = "live"
-    assert gateway.resolve_target()[0] == "live"
+    runtime = key_only.model_copy(
+        update={
+            "ai_runtime_base_url": "http://127.0.0.1:9911",
+            "ai_runtime_token": "runtime-token",
+        }
+    )
+    assert runtime.live_configured is True
+    assert runtime.ai_runtime_is_mock is False
+    assert runtime.is_mock_endpoint is False
 
 
 def test_live_configuration_rejects_mock_endpoint() -> None:
@@ -265,11 +259,17 @@ def test_live_configuration_rejects_mock_endpoint() -> None:
     settings = Settings(
         mode="live",
         llm_base_url="http://127.0.0.1:8765/mock/v1",
-        llm_api_key="test-key",
         llm_model="real-model",
+        ai_runtime_base_url="http://127.0.0.1:9911",
+        ai_runtime_token="runtime-token",
         data_dir=pathlib.Path("/tmp/coscience-live-unit2"),
     )
-    assert settings.live_configured is False
+    assert settings.live_configured is True
+    assert settings.is_mock_endpoint is True
+
+    mock_runtime = settings.model_copy(update={"ai_runtime_base_url": "http://127.0.0.1:9911/mock/v1"})
+    assert mock_runtime.ai_runtime_is_mock is True
+    assert mock_runtime.live_configured is False
 
 
 def test_benchmark_refuses_live_against_mock_endpoint(tmp_path: pathlib.Path) -> None:
@@ -284,12 +284,65 @@ def test_benchmark_refuses_live_against_mock_endpoint(tmp_path: pathlib.Path) ->
     mock_settings = Settings(
         mode="live",
         llm_base_url="http://127.0.0.1:8765/mock/v1",
-        llm_api_key="fake",
         llm_model="fake",
         data_dir=tmp_path,
     )
     problem = module.live_prerequisite_problem(mock_settings)
     assert problem, "benchmark must refuse a mock endpoint in live mode"
+
+
+def test_live_runtime_env_uses_the_canonical_full_names(monkeypatch, tmp_path: pathlib.Path) -> None:
+    """A clean environment configures live only with COSCIENCE_AI_RUNTIME_* names."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "benchmark_module", pathlib.Path(__file__).resolve().parents[2] / "scripts" / "benchmark.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    from app.config import Settings
+
+    names = (
+        "COSCIENCE_AI_BASE_URL",
+        "COSCIENCE_AI_TOKEN",
+        "COSCIENCE_AI_CONFIG_REVISION",
+        "COSCIENCE_AI_RUNTIME_BASE_URL",
+        "COSCIENCE_AI_RUNTIME_TOKEN",
+        "COSCIENCE_AI_RUNTIME_CONFIG_REVISION",
+        "COSCIENCE_LLM_API_KEY",
+        "COSCIENCE_LLM_HEADERS",
+    )
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    base: dict[str, Any] = {
+        "mode": "live",
+        "llm_base_url": "https://api.example.com/v1",
+        "llm_model": "model-1",
+        "data_dir": tmp_path,
+        "_env_file": None,
+    }
+
+    # The short names shown by the old docs are not read by Python.
+    monkeypatch.setenv("COSCIENCE_AI_BASE_URL", "http://127.0.0.1:9911")
+    monkeypatch.setenv("COSCIENCE_AI_TOKEN", "short-token")
+    monkeypatch.setenv("COSCIENCE_AI_CONFIG_REVISION", "cfg_short")
+    short = Settings(**base)
+    assert short.ai_runtime_base_url == ""
+    assert short.live_configured is False
+    assert module.live_prerequisite_problem(short)
+
+    for name in ("COSCIENCE_AI_BASE_URL", "COSCIENCE_AI_TOKEN", "COSCIENCE_AI_CONFIG_REVISION"):
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("COSCIENCE_AI_RUNTIME_BASE_URL", "http://127.0.0.1:9911")
+    monkeypatch.setenv("COSCIENCE_AI_RUNTIME_TOKEN", "runtime-token")
+    monkeypatch.setenv("COSCIENCE_AI_RUNTIME_CONFIG_REVISION", "cfg_full")
+    full = Settings(**base)
+    assert full.ai_runtime_base_url == "http://127.0.0.1:9911"
+    assert full.ai_runtime_token == "runtime-token"
+    assert full.ai_runtime_config_revision == "cfg_full"
+    assert full.live_configured is True
+    assert module.live_prerequisite_problem(full) is None
 
 
 # --------------------------------------------------------------------------
@@ -403,69 +456,3 @@ def test_deadline_caps_request_with_remaining_budget(client: httpx.Client, corpu
     assert codes & {"MODEL_TIMEOUT", "DEADLINE_EXCEEDED"}, codes
     # The stub sleeps 3s; a 2s budget must cut the request short.
     assert elapsed < 3.0, elapsed
-
-
-async def test_live_adapter_uses_bearer_on_loopback_endpoint(tmp_path: pathlib.Path) -> None:
-    """A local (non-mock) live endpoint must still receive Authorization: Bearer."""
-    import http.server
-    import json
-    import threading
-
-    from app.config import Settings
-    from app.db import Database, ensure_fts
-    from app.llm.gateway import ModelGateway
-
-    captured: dict[str, str | None] = {}
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self) -> None:  # noqa: N802 - stdlib API
-            captured["authorization"] = self.headers.get("Authorization")
-            captured["token"] = self.headers.get("X-CoScience-Token")
-            self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            body = json.dumps(
-                {
-                    "id": "local-live",
-                    "model": "local-live-model",
-                    "choices": [{"message": {"content": "{\"schema_version\": \"1.0\"}"}}],
-                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
-                }
-            ).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *args: Any) -> None:  # noqa: D401 - silence
-            return
-
-    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        port = server.server_address[1]
-        settings = Settings(
-            mode="live",
-            llm_base_url=f"http://127.0.0.1:{port}/v1",
-            llm_api_key="secret-key",
-            llm_model="local-live-model",
-            data_dir=tmp_path / "live-data",
-            port=port,
-            log_dir=tmp_path / "logs",
-        )
-        database = Database(settings)
-        database.migrate()
-        ensure_fts(database.engine)
-        gateway = ModelGateway(settings, database, "handshake-token")
-        result = await gateway.complete_json(
-            stage="chat",
-            payload={"question": "x"},
-            alias_map={},
-            project_id="prj_live_unit",
-        )
-        assert result["schema_version"] == "1.0"
-        assert captured["authorization"] == "Bearer secret-key"
-        assert captured["token"] is None
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)

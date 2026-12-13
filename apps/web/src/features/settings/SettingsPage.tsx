@@ -252,12 +252,8 @@ export function SettingsPage({ onClose }: { onClose?: () => void }) {
       <h2>模型供应商</h2>
       <p className="settings-intro">浏览器开发模式只读；请在桌面应用中管理供应商和密钥。</p>
       <div className="card-quiet">
-        浏览器开发模式不提供密钥输入。请通过环境变量配置并重启开发服务：
-        <pre className="mono settings-env">{`export COSCIENCE_MODE=live
-export COSCIENCE_LLM_BASE_URL=https://your-endpoint.example/v1
-export COSCIENCE_LLM_MODEL=your-model-id
-export COSCIENCE_LLM_API_KEY=...   # 不要写入项目文件
-corepack pnpm dev`}</pre>
+        浏览器开发模式不提供密钥输入；Mock/Replay 不需要密钥。真实模型由桌面版通过系统钥匙串启动本地 AI
+        runtime，并只向 sidecar 注入 runtime 地址与请求令牌；密钥不会进入浏览器、SQLite 或 Python 环境变量。
         桌面安装包内可在本页直接保存到系统钥匙串。
       </div>
       <div className="setting-card">

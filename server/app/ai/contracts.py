@@ -1256,7 +1256,7 @@ def system_prompt_hash(stage: str, version: str | None = None) -> str:
 
 
 def stage_fingerprint(stage: str) -> str:
-    """Cache identity fragment; W2 replaces ``gateway.SYSTEM_PROMPT`` with this."""
+    """Cache identity fragment derived from the versioned generation contract."""
     return contract_hash(stage)
 
 

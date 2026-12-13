@@ -56,8 +56,10 @@ def _live_settings(tmp_path, **overrides: Any) -> Settings:
         "data_dir": tmp_path / "data",
         "log_dir": tmp_path / "logs",
         "llm_base_url": "https://api.example.com/v1",
-        "llm_api_key": "unit-key",
         "llm_model": "unit-model",
+        "ai_runtime_base_url": "http://127.0.0.1:9911",
+        "ai_runtime_token": "runtime-token",
+        "ai_runtime_config_revision": "cfg_unit",
     }
     values.update(overrides)
     return Settings(**values)

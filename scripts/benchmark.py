@@ -42,10 +42,12 @@ def live_prerequisite_problem(settings: Settings) -> str | None:
     """Return a reason why a live benchmark must not run, or None if it may."""
     if settings.mode != "live":
         return None
+    if settings.ai_runtime_is_mock:
+        return "live 模式指向本地 Mock AI runtime，拒绝运行并标记 unverified"
     if settings.is_mock_endpoint:
         return "live 模式指向本地 Mock 端点（llm_base_url 含 /mock/），拒绝运行并标记 unverified"
-    if not settings.llm_api_key:
-        return "缺少 COSCIENCE_LLM_API_KEY，真实模型未验证"
+    if not settings.ai_runtime_configured:
+        return "缺少本地 AI runtime 配置（COSCIENCE_AI_RUNTIME_BASE_URL/COSCIENCE_AI_RUNTIME_TOKEN），真实模型未验证"
     if not settings.llm_base_url:
         return "缺少 COSCIENCE_LLM_BASE_URL"
     if not settings.llm_model:
@@ -90,8 +92,14 @@ def run_once(papers: list[pathlib.Path], mode: str, deadline_seconds: int) -> di
         mode=mode,
         log_dir=data_dir / "logs",
         llm_base_url=(f"http://127.0.0.1:{port}/mock/v1" if mode == "mock" else base.llm_base_url),
-        llm_api_key=base.llm_api_key,
         llm_model=base.llm_model,
+        llm_protocol=base.llm_protocol,
+        llm_provider=base.llm_provider,
+        llm_reasoning_effort=base.llm_reasoning_effort,
+        ai_runtime_base_url=base.ai_runtime_base_url,
+        ai_runtime_token=base.ai_runtime_token,
+        ai_runtime_config_revision=base.ai_runtime_config_revision,
+        ai_runtime_provider_profile_id=base.ai_runtime_provider_profile_id,
         llm_timeout_seconds=30,
         task_deadline_seconds=deadline_seconds,
     )
@@ -207,7 +215,7 @@ def main() -> int:
 
     totals = [run["total_ms"] for run in runs]
     passed = all(run["task_state"] == "complete" for run in runs)
-    real_model_verified = args.mode == "live" and passed and not bench_settings.is_mock_endpoint
+    real_model_verified = args.mode == "live" and passed and bench_settings.ai_runtime_configured and not bench_settings.ai_runtime_is_mock
     report = {
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
         "mode": args.mode,

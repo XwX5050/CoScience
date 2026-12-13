@@ -1,6 +1,6 @@
-"""Pre-flight validation of adapter protocol parameters.
+"""Pre-flight validation of generation request parameters.
 
-Invalid reasoning effort or token budgets must fail before any supplier request
+Invalid reasoning effort or token budgets must fail before any runtime request
 is sent, so a configuration mistake never becomes a billed call.
 """
 

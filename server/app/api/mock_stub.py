@@ -1,8 +1,8 @@
 """Local OpenAI-compatible Mock stub.
 
-This is a real HTTP endpoint served by the sidecar. The Mock adapter goes
-through the same gateway/ledger path as the live provider, so tests exercise
-the production request/validate pipeline rather than bypassing it.
+Mock/Replay generation in the sidecar uses ``FakeAiRuntimeClient`` directly.
+This HTTP endpoint remains for tests that exercise the wire contract and for
+manual debugging in mock mode; it never carries provider traffic or secrets.
 """
 
 from __future__ import annotations
@@ -22,11 +22,7 @@ router = APIRouter(prefix="/mock/v1", tags=["mock"])
 
 
 def _extract_request(messages: Any) -> tuple[str, dict[str, Any]] | None:
-    """Find the original task/payload in the conversation.
-
-    A JSON repair retry keeps the original user turn and appends a natural
-    language repair instruction; only the original message carries the stage.
-    """
+    """Find the original task/payload in the first JSON user turn."""
     if not isinstance(messages, list):
         return None
     for message in messages:

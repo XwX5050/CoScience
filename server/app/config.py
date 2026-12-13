@@ -1,8 +1,8 @@
 """Typed runtime configuration for the CoScience sidecar.
 
-Only non-sensitive values live here. API keys are read from the environment
-(injected by the Tauri shell from the OS keychain, or by the developer shell in
-browser mode) and never persisted to SQLite, logs or exports.
+Only non-sensitive values live here. Provider API keys and custom authorization
+headers live in the OS keychain and the local AI runtime process; Python receives
+only the loopback runtime address, request token and non-secret model metadata.
 """
 
 from __future__ import annotations
@@ -39,21 +39,14 @@ class Settings(BaseSettings):
     )
 
     llm_base_url: str = "http://127.0.0.1:8765/mock/v1"
-    llm_api_key: str = ""
     llm_model: str = "coscience-mock-1"
     llm_protocol: Literal["openai-chat", "openai-responses", "anthropic"] = "openai-chat"
-    llm_headers: dict[str, str] = Field(default_factory=dict)
     llm_reasoning_effort: str = ""
     llm_provider: str = ""
     llm_timeout_seconds: float = 90.0
     llm_max_concurrency: int = 4
     llm_temperature: float = 0.0
     llm_max_output_tokens: int = 4000
-    # Live answer stages stream from the supplier. The local Mock/Replay stubs
-    # stay non-streaming and deterministic; the gateway still emits one
-    # coalesced provisional delta for them before completion.
-    llm_stream_enabled: bool = True
-    llm_stream_max_bytes: int = 8 * 1024 * 1024
 
     # Local AI runtime wiring. Only the loopback base URL, request token and
     # non-secret provider metadata live here; provider keys stay in the OS
@@ -136,13 +129,12 @@ class Settings(BaseSettings):
 
     @property
     def live_configured(self) -> bool:
-        """Whether a live model can be called with the current wiring.
+        """Whether the local AI runtime can be addressed for a live call.
 
-        New contract calls only need the local AI runtime. While the legacy
-        adapter path still serves the stages that have not migrated, a
-        key-based configuration is also accepted so those stages keep working.
+        Provider credentials belong to the runtime/keychain; Python only knows
+        the loopback request token, runtime address and model metadata.
         """
-        return bool(self.ai_runtime_configured or (self.llm_api_key and self.llm_base_url and self.llm_model and not self.is_mock_endpoint))
+        return bool(self.ai_runtime_configured)
 
 
 @lru_cache

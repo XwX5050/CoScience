@@ -1,539 +1,184 @@
-"""LLM gateway/provider refactor regressions.
+"""LLM gateway/refactor regressions.
 
-Covers live request purity (no mock fields, no local handshake token), supplier
-error mapping with redacted summaries, cancellation execution, pre-flight
-validation, ledger accounting for deadlines/repairs/cancellation, and the Mock
-stub's repair handling.
+Provider transport, header purity, supplier error mapping and protocol response
+shapes are runtime contract tests now. These tests pin the remaining Python
+gateway responsibilities: the runtime request carries no provider secret or
+Mock-only field, deadlines preflight before an intent, unexpected client errors
+stay generic, and the Mock stub keeps its input validation.
 """
 
 from __future__ import annotations
 
-import asyncio
-import datetime as dt
 import json
 import pathlib
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import httpx
 import pytest
+from sqlalchemy import select
 
+from app import observability
+from app.ai.client import FakeAiRuntimeClient, fake_structured_result
 from app.config import Settings
 from app.db import Database
 from app.errors import CoScienceError
-from app.llm.adapters import AnthropicAdapter, OpenAICompatAdapter, OpenAIResponsesAdapter
 from app.llm.gateway import ModelGateway
-from app.models import Base, ModelCall
+from app.models import Base, ModelCall, Project
 
 
-class RecordingHandler(BaseHTTPRequestHandler):
-    def do_POST(self) -> None:
-        length = int(self.headers.get("content-length", "0"))
-        raw = self.rfile.read(length)
-        try:
-            parsed = json.loads(raw)
-        except ValueError:
-            parsed = None
-        self.server.requests.append(
-            {
-                "path": self.path,
-                "headers": {key.lower(): value for key, value in self.headers.items()},
-                "json": parsed,
-            }
-        )
-        responses = self.server.responses
-        status, payload = responses.pop(0) if len(responses) > 1 else responses[0]
-        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *_args) -> None:
-        pass
+def _settings(tmp_path: pathlib.Path) -> Settings:
+    return Settings(
+        mode="mock",
+        data_dir=tmp_path / "data",
+        log_dir=tmp_path / "logs",
+        llm_model="test-model",
+    )
 
 
-@pytest.fixture()
-def provider():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), RecordingHandler)
-    server.requests = []
-    server.responses = [(200, {"choices": [{"message": {"content": '{"ok":true}'}}]})]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    server.url = f"http://127.0.0.1:{server.server_address[1]}"
-    try:
-        yield server
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
-
-
-def live_settings(tmp_path: pathlib.Path, provider, protocol: str = "openai-chat", **overrides: Any) -> Settings:
-    values: dict[str, Any] = {
-        "mode": "live",
-        "llm_protocol": protocol,
-        "llm_base_url": provider.url + ("/v1" if protocol != "anthropic" else ""),
-        "llm_api_key": "secret-key-abc123",
-        "llm_model": "test-model",
-        "llm_headers": {"x-opencode-session": "conversation-7"},
-        "data_dir": tmp_path / "data",
-        "log_dir": tmp_path / "logs",
-    }
-    values.update(overrides)
-    return Settings(**values)
-
-
-def make_gateway(settings: Settings) -> tuple[ModelGateway, Database]:
+def _make_gateway(settings: Settings, fake: FakeAiRuntimeClient) -> tuple[ModelGateway, Database]:
     db = Database(settings)
     Base.metadata.create_all(db.engine)
-    return ModelGateway(settings, db, "handshake-token-xyz"), db
-
-
-def chat_envelope(content: str, tokens_in: int = 0, tokens_out: int = 0) -> dict[str, Any]:
-    return {
-        "id": "chatcmpl-test",
-        "model": "test-model",
-        "choices": [{"message": {"content": content}}],
-        "usage": {"prompt_tokens": tokens_in, "completion_tokens": tokens_out},
-    }
-
-
-def model_calls(db: Database) -> list[ModelCall]:
     with db.session() as session:
-        return list(session.query(ModelCall).all())
+        session.add(Project(id="project-1", name="项目"))
+    return ModelGateway(settings, db, "handshake-token-xyz", ai_client=fake), db
+
+
+def _model_calls(db: Database) -> list[ModelCall]:
+    with db.session() as session:
+        return list(session.execute(select(ModelCall)).scalars().all())
+
+
+def _queue_rewrite(fake: FakeAiRuntimeClient) -> None:
+    original_generate = fake.generate
+
+    async def generate(request, **kwargs):
+        fake.queue(
+            request.request_id,
+            result=fake_structured_result({"keywords": ["反馈", "学习"]}, tool_name="submit_keywords"),
+        )
+        return await original_generate(request, **kwargs)
+
+    fake.generate = generate  # type: ignore[method-assign]
 
 
 @pytest.mark.asyncio
-async def test_live_adapter_never_sends_mock_fields_or_handshake_token(tmp_path, provider) -> None:
-    provider.responses = [(200, chat_envelope('{"ok":true}'))]
-    settings = live_settings(
-        tmp_path,
-        provider,
-        llm_headers={
-            "x-opencode-session": "conversation-7",
-            "X-CoScience-Token": "leaked-handshake-token",
-            "X-Mock-Fault": "bad_alias",
-        },
-    )
-    adapter = OpenAICompatAdapter(settings, "handshake-token-xyz", mode="live", base_url=settings.llm_base_url)
-    await adapter.complete(
-        [{"role": "system", "content": "rule"}, {"role": "user", "content": "question"}],
-        settings.llm_model,
-        temperature=0.0,
-        max_tokens=1000,
-        timeout=2,
-        fault="invalid_json",
-        mock_context={"stage": "matrix", "mode": "live"},
-    )
-    request = provider.requests[-1]
-    assert request["headers"]["authorization"] == "Bearer secret-key-abc123"
-    assert request["headers"]["x-opencode-session"] == "conversation-7"
-    assert "x-coscience-token" not in request["headers"]
-    assert "x-mock-fault" not in request["headers"]
-    assert "coscience_mock" not in request["json"]
+async def test_runtime_request_carries_no_provider_secret_or_mock_field(tmp_path: pathlib.Path) -> None:
+    settings = _settings(tmp_path)
+    fake = FakeAiRuntimeClient(mode="mock")
+    _queue_rewrite(fake)
+    gateway, _db = _make_gateway(settings, fake)
 
-
-@pytest.mark.asyncio
-async def test_mock_adapter_keeps_fault_and_mock_context(tmp_path, provider) -> None:
-    provider.responses = [(200, chat_envelope("{}"))]
-    settings = live_settings(tmp_path, provider, mode="mock", llm_api_key="")
-    adapter = OpenAICompatAdapter(settings, "handshake-token-xyz", mode="mock", base_url=settings.llm_base_url)
-    await adapter.complete(
-        [{"role": "user", "content": "question"}],
-        settings.llm_model,
-        temperature=0.0,
-        max_tokens=1000,
-        timeout=2,
-        fault="bad_alias",
-        mock_context={"stage": "matrix", "mode": "mock"},
-    )
-    request = provider.requests[-1]
-    assert request["headers"]["x-coscience-token"] == "handshake-token-xyz"
-    assert request["headers"]["x-mock-fault"] == "bad_alias"
-    assert request["json"]["coscience_mock"] == {"stage": "matrix", "mode": "mock"}
-
-
-@pytest.mark.asyncio
-async def test_gateway_live_request_has_no_mock_fields(tmp_path, provider) -> None:
-    provider.responses = [(200, chat_envelope('{"ok":true}'))]
-    settings = live_settings(
-        tmp_path,
-        provider,
-        llm_headers={"X-CoScience-Token": "leaked-handshake-token"},
-    )
-    gateway, db = make_gateway(settings)
-    await gateway.complete_json(
-        stage="paper_card",
-        payload={"document_id": "doc-1"},
-        alias_map={"E1": "ev-1"},
+    await gateway.complete_structured(
+        "query_rewrite",
+        {"question": "反馈如何影响学习？"},
+        alias_map={},
         project_id="project-1",
+        fault="bad_alias",
     )
-    request = provider.requests[-1]
-    assert "x-coscience-token" not in request["headers"]
-    assert "x-mock-fault" not in request["headers"]
-    assert "coscience_mock" not in request["json"]
-    assert provider.requests
-    assert len(model_calls(db)) == 1
+
+    request = fake.requests[0]
+    body = request.body()
+    rendered = json.dumps(body, ensure_ascii=False).lower()
+    assert body["metadata"]["fault"] == "bad_alias"
+    assert "authorization" not in rendered
+    assert "api_key" not in rendered
+    assert "x-mock-fault" not in rendered
+    assert "coscience_mock" not in rendered
+    assert "handshake-token-xyz" not in rendered
+    assert body["system_prompt"]
+    assert body["contract_version"] == "query_rewrite.tool_v1"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("with_event", [False, True])
-async def test_outer_cancelled_error_cancels_and_awaits_request_task(tmp_path, provider, with_event: bool) -> None:
-    settings = live_settings(tmp_path, provider)
-    gateway, _ = make_gateway(settings)
-    started = asyncio.Event()
-    request_cancelled = asyncio.Event()
+async def test_preflight_deadline_sends_no_request_and_writes_no_intent(tmp_path: pathlib.Path) -> None:
+    import datetime as dt
 
-    async def slow_request(*_args, **_kwargs):
-        started.set()
-        try:
-            await asyncio.sleep(30)
-        finally:
-            request_cancelled.set()
-
-    gateway._request = slow_request  # type: ignore[method-assign]
-    cancel_event = asyncio.Event() if with_event else None
-    task = asyncio.create_task(
-        gateway._call_with_cancel(
-            [],
-            mode="live",
-            base_url=settings.llm_base_url,
-            stage="paper_card",
-            fault=None,
-            timeout=30,
-            cancel_event=cancel_event,
-        )
-    )
-    await started.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert request_cancelled.is_set()
-    assert task.done()
-
-
-@pytest.mark.asyncio
-async def test_provider_400_keeps_redacted_summary(tmp_path, provider) -> None:
-    provider.responses = [
-        (
-            400,
-            {
-                "error": {
-                    "type": "invalid_request_error",
-                    "code": "invalid_parameter",
-                    "message": "Invalid request: api_key=secret-key-abc123 Bearer sk-live-TOPSECRET99",
-                }
-            },
-        )
-    ]
-    settings = live_settings(tmp_path, provider)
-    adapter = OpenAICompatAdapter(settings, "", mode="live", base_url=settings.llm_base_url)
+    settings = _settings(tmp_path)
+    fake = FakeAiRuntimeClient(mode="mock")
+    gateway, db = _make_gateway(settings, fake)
     with pytest.raises(CoScienceError) as caught:
-        await adapter.complete(
-            [{"role": "user", "content": "question"}],
-            settings.llm_model,
-            temperature=0.0,
-            max_tokens=1000,
-            timeout=2,
-        )
-    error = caught.value
-    assert error.code == "MODEL_REQUEST_REJECTED"
-    assert 400 <= error.http_status < 500
-    assert error.retryable is False
-    assert "Invalid request" in error.message
-    rendered = json.dumps(error.to_problem(), ensure_ascii=False)
-    assert "secret-key-abc123" not in rendered
-    assert "TOPSECRET99" not in rendered
-    assert error.detail.get("status") == 400
-
-
-@pytest.mark.asyncio
-async def test_provider_404_keeps_sanitized_summary(tmp_path, provider) -> None:
-    provider.responses = [(404, {"error": {"message": "model not found: test-model"}})]
-    settings = live_settings(tmp_path, provider)
-    adapter = OpenAICompatAdapter(settings, "", mode="live", base_url=settings.llm_base_url)
-    with pytest.raises(CoScienceError) as caught:
-        await adapter.complete(
-            [{"role": "user", "content": "question"}],
-            settings.llm_model,
-            temperature=0.0,
-            max_tokens=1000,
-            timeout=2,
-        )
-    error = caught.value
-    assert error.code == "MODEL_REQUEST_REJECTED"
-    assert "model not found" in error.message
-    assert error.detail.get("status") == 404
-
-
-@pytest.mark.asyncio
-async def test_anthropic_prompt_too_long_maps_to_context_too_large(tmp_path, provider) -> None:
-    provider.responses = [
-        (
-            400,
-            {
-                "type": "error",
-                "error": {
-                    "type": "invalid_request_error",
-                    "message": "prompt is too long: 213476 tokens > 200000 maximum",
-                },
-            },
-        )
-    ]
-    settings = live_settings(tmp_path, provider, protocol="anthropic")
-    adapter = AnthropicAdapter(settings, "", mode="live", base_url=settings.llm_base_url)
-    with pytest.raises(CoScienceError) as caught:
-        await adapter.complete(
-            [{"role": "system", "content": "rule"}, {"role": "user", "content": "question"}],
-            settings.llm_model,
-            temperature=0.0,
-            max_tokens=10000,
-            timeout=2,
-        )
-    error = caught.value
-    assert error.code == "CONTEXT_TOO_LARGE"
-    assert error.retryable is False
-    assert error.detail.get("status") == 400
-    assert "prompt is too long" in json.dumps(error.detail, ensure_ascii=False)
-
-
-@pytest.mark.asyncio
-async def test_invalid_reasoning_effort_fails_before_any_request(tmp_path, provider) -> None:
-    settings = live_settings(tmp_path, provider, llm_reasoning_effort="ultra")
-    gateway, db = make_gateway(settings)
-    with pytest.raises(CoScienceError) as caught:
-        await gateway.complete_json(
-            stage="paper_card",
-            payload={},
-            alias_map={},
-            project_id="project-1",
-        )
-    assert caught.value.code == "VALIDATION_FAILED"
-    assert provider.requests == []
-    assert model_calls(db) == []
-
-
-@pytest.mark.asyncio
-async def test_invalid_max_tokens_fails_before_any_request(tmp_path, provider) -> None:
-    settings = live_settings(tmp_path, provider, llm_max_output_tokens=0)
-    gateway, db = make_gateway(settings)
-    with pytest.raises(CoScienceError) as caught:
-        await gateway.complete_json(
-            stage="paper_card",
-            payload={},
-            alias_map={},
-            project_id="project-1",
-        )
-    assert caught.value.code == "VALIDATION_FAILED"
-    assert provider.requests == []
-    assert model_calls(db) == []
-
-
-@pytest.mark.asyncio
-async def test_adapter_rejects_invalid_effort_before_http(tmp_path, provider) -> None:
-    settings = live_settings(tmp_path, provider, llm_reasoning_effort="ultra")
-    adapter = OpenAICompatAdapter(settings, "", mode="live", base_url=settings.llm_base_url)
-    with pytest.raises(CoScienceError) as caught:
-        await adapter.complete(
-            [{"role": "user", "content": "question"}],
-            settings.llm_model,
-            temperature=0.0,
-            max_tokens=1000,
-            timeout=2,
-        )
-    assert caught.value.code == "VALIDATION_FAILED"
-    assert provider.requests == []
-
-
-@pytest.mark.asyncio
-async def test_adapter_rejects_invalid_max_tokens_before_http(tmp_path, provider) -> None:
-    settings = live_settings(tmp_path, provider)
-    adapter = OpenAICompatAdapter(settings, "", mode="live", base_url=settings.llm_base_url)
-    with pytest.raises(CoScienceError) as caught:
-        await adapter.complete(
-            [{"role": "user", "content": "question"}],
-            settings.llm_model,
-            temperature=0.0,
-            max_tokens=0,
-            timeout=2,
-        )
-    assert caught.value.code == "VALIDATION_FAILED"
-    assert provider.requests == []
-
-
-@pytest.mark.asyncio
-async def test_deadline_precheck_without_request_is_failed_not_unknown(tmp_path, provider) -> None:
-    settings = live_settings(tmp_path, provider)
-    gateway, db = make_gateway(settings)
-    with pytest.raises(CoScienceError) as caught:
-        await gateway.complete_json(
-            stage="paper_card",
-            payload={},
+        await gateway.complete_structured(
+            "query_rewrite",
+            {"question": "反馈如何影响学习？"},
             alias_map={},
             project_id="project-1",
             deadline_at=dt.datetime.now(dt.UTC) - dt.timedelta(seconds=1),
         )
     assert caught.value.code == "DEADLINE_EXCEEDED"
-    assert provider.requests == []
-    rows = model_calls(db)
+    assert fake.requests == []
+    assert _model_calls(db) == []
+
+
+@pytest.mark.asyncio
+async def test_unexpected_client_error_is_generic_and_ledgered(tmp_path: pathlib.Path) -> None:
+    settings = _settings(tmp_path)
+    fake = FakeAiRuntimeClient(mode="mock")
+
+    async def explode(*_args, **_kwargs):
+        raise RuntimeError("boom-internal-marker")
+
+    fake.generate = explode  # type: ignore[method-assign]
+    gateway, db = _make_gateway(settings, fake)
+    logger = observability.JsonlLogger(tmp_path / "logs")
+    original_logger = observability._LOGGER
+    observability._LOGGER = logger
+    try:
+        with pytest.raises(CoScienceError) as caught:
+            await gateway.complete_structured(
+                "query_rewrite",
+                {"question": "反馈如何影响学习？"},
+                alias_map={},
+                project_id="project-1",
+            )
+    finally:
+        observability._LOGGER = original_logger
+
+    error = caught.value
+    assert error.code == "INTERNAL_ERROR"
+    assert error.detail == {"stage": "query_rewrite"}
+    rendered = json.dumps(error.to_problem(), ensure_ascii=False)
+    assert "boom-internal-marker" not in rendered
+    assert "RuntimeError" not in rendered
+    assert "Traceback" not in rendered
+
+    records = [
+        json.loads(line)
+        for line in (tmp_path / "logs" / "sidecar.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    unexpected = [record for record in records if record.get("event") == "model.contract_unexpected_error"]
+    assert unexpected, "未预期异常必须写入服务端日志"
+    assert "RuntimeError: boom-internal-marker" in unexpected[-1]["error"]
+    rows = _model_calls(db)
     assert len(rows) == 1
-    assert rows[0].state == "failed"
-    assert rows[0].state != "unknown"
-    assert rows[0].error_code == "DEADLINE_EXCEEDED"
-    assert rows[0].tokens_in == 0 and rows[0].tokens_out == 0
+    assert rows[0].error_code == "INTERNAL_ERROR"
 
 
-@pytest.mark.asyncio
-async def test_repair_tokens_are_accumulated(tmp_path, provider) -> None:
-    provider.responses = [
-        (200, chat_envelope("not-json-at-all", tokens_in=11, tokens_out=3)),
-        (200, chat_envelope('{"ok":true}', tokens_in=17, tokens_out=5)),
-    ]
-    settings = live_settings(tmp_path, provider)
-    gateway, db = make_gateway(settings)
-    data = await gateway.complete_json(
-        stage="paper_card",
-        payload={},
-        alias_map={},
-        project_id="project-1",
-    )
-    assert data["ok"] is True
-    assert data["_meta"]["tokens_in"] == 28
-    assert data["_meta"]["tokens_out"] == 8
-    rows = model_calls(db)
-    assert len(rows) == 1
-    assert rows[0].state == "succeeded"
-    assert rows[0].tokens_in == 28
-    assert rows[0].tokens_out == 8
+def test_unknown_stage_never_reaches_the_runtime(tmp_path: pathlib.Path) -> None:
+    settings = _settings(tmp_path)
+    fake = FakeAiRuntimeClient(mode="mock")
+    gateway, db = _make_gateway(settings, fake)
+    with pytest.raises(ValueError):
+        import asyncio
 
-
-@pytest.mark.asyncio
-async def test_cancel_after_response_keeps_produced_tokens(tmp_path, provider) -> None:
-    settings = live_settings(tmp_path, provider)
-    gateway, db = make_gateway(settings)
-    cancel_event = asyncio.Event()
-
-    async def responding_request(*_args, **_kwargs):
-        cancel_event.set()
-        from app.llm.adapters import AdapterResponse
-
-        return AdapterResponse(content='{"ok":true}', model_id="test-model", tokens_in=9, tokens_out=4)
-
-    gateway._request = responding_request  # type: ignore[method-assign]
-    with pytest.raises(CoScienceError) as caught:
-        await gateway.complete_json(
-            stage="paper_card",
-            payload={},
-            alias_map={},
-            project_id="project-1",
-            cancel_event=cancel_event,
+        asyncio.run(
+            gateway.complete_json(
+                stage="not_a_stage",
+                payload={},
+                alias_map={},
+                project_id="project-1",
+            )
         )
-    assert caught.value.code == "CANCELLED"
-    rows = model_calls(db)
-    assert len(rows) == 1
-    assert rows[0].state == "cancelled"
-    assert rows[0].tokens_in == 9
-    assert rows[0].tokens_out == 4
+    assert fake.requests == []
+    assert _model_calls(db) == []
 
 
-@pytest.mark.asyncio
-async def test_mock_repair_preserves_original_stage() -> None:
-    from fastapi import FastAPI
-
-    from app.api.mock_stub import router
-
-    app = FastAPI()
-    app.include_router(router)
-    transport = httpx.ASGITransport(app=app)
-    messages = [
-        {"role": "system", "content": "rule"},
-        {"role": "user", "content": json.dumps({"task": "matrix", "payload": {"documents": [], "dimensions": []}})},
-        {"role": "assistant", "content": "not-json"},
-        {"role": "user", "content": "上面的输出不是合法 JSON 对象。请只输出一个合法 JSON 对象，不要任何其他文字。"},
-    ]
-    async with httpx.AsyncClient(transport=transport, base_url="http://mock") as client:
-        response = await client.post("/mock/v1/chat/completions", json={"model": "coscience-mock-1", "messages": messages})
-    assert response.status_code == 200, response.text
-    content = json.loads(response.json()["choices"][0]["message"]["content"])
-    assert "dimensions" in content
-    assert "cells" in content
-    assert "difference_groups" in content
-    assert "title" not in content
+# ---------------------------------------------------------------------------
+# Mock stub input validation
+# ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_mock_unrecognized_request_returns_400() -> None:
-    from fastapi import FastAPI
-
-    from app.api.mock_stub import router
-
-    app = FastAPI()
-    app.include_router(router)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://mock") as client:
-        response = await client.post(
-            "/mock/v1/chat/completions",
-            json={"model": "coscience-mock-1", "messages": [{"role": "user", "content": "please answer"}]},
-        )
-    assert response.status_code == 400, response.text
-    assert "error" in response.json()
-
-
-@pytest.mark.asyncio
-async def test_each_live_adapter_never_sends_handshake_token(tmp_path, provider) -> None:
-    provider.responses = [
-        (200, chat_envelope('{"ok":true}')),
-        (
-            200,
-            {
-                "id": "resp",
-                "model": "test-model",
-                "output": [{"type": "message", "content": [{"type": "output_text", "text": '{"ok":true}'}]}],
-                "usage": {},
-            },
-        ),
-        (
-            200,
-            {
-                "id": "msg",
-                "model": "test-model",
-                "content": [{"type": "text", "text": '{"ok":true}'}],
-                "usage": {},
-            },
-        ),
-    ]
-    settings = live_settings(
-        tmp_path,
-        provider,
-        llm_headers={"X-CoScience-Token": "leaked-handshake-token", "x-opencode-session": "conversation-7"},
-    )
-    base = settings.llm_base_url
-    adapters = [
-        OpenAICompatAdapter(settings, "handshake-token-xyz", mode="live", base_url=base),
-        OpenAIResponsesAdapter(settings, "handshake-token-xyz", mode="live", base_url=base),
-        AnthropicAdapter(settings, "handshake-token-xyz", mode="live", base_url=base),
-    ]
-    for adapter in adapters:
-        await adapter.complete(
-            [{"role": "system", "content": "rule"}, {"role": "user", "content": "question"}],
-            settings.llm_model,
-            temperature=0.0,
-            max_tokens=10000,
-            timeout=2,
-        )
-    assert len(provider.requests) == 3
-    for request in provider.requests:
-        assert "x-coscience-token" not in request["headers"]
-        assert "x-mock-fault" not in request["headers"]
-        assert "coscience_mock" not in request["json"]
-        assert request["headers"]["x-opencode-session"] == "conversation-7"
-
-
-@pytest.mark.asyncio
-async def test_mock_malformed_json_body_returns_400() -> None:
+async def _post_mock(payload: dict[str, Any] | bytes) -> httpx.Response:
     from fastapi import FastAPI
 
     from app.api.mock_stub import router
@@ -542,40 +187,104 @@ async def test_mock_malformed_json_body_returns_400() -> None:
     app.include_router(router)
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://mock") as client:
-        response = await client.post(
-            "/mock/v1/chat/completions",
-            content=b"{not-json",
-            headers={"content-type": "application/json"},
-        )
+        if isinstance(payload, bytes):
+            return await client.post(
+                "/mock/v1/chat/completions",
+                content=payload,
+                headers={"content-type": "application/json"},
+            )
+        return await client.post("/mock/v1/chat/completions", json={"model": "coscience-mock-1", "messages": payload})
+
+
+@pytest.mark.asyncio
+async def test_mock_unrecognized_request_returns_400() -> None:
+    response = await _post_mock([{"role": "user", "content": "please answer"}])
+    assert response.status_code == 400, response.text
+    assert "error" in response.json()
+
+
+@pytest.mark.asyncio
+async def test_mock_malformed_json_body_returns_400() -> None:
+    response = await _post_mock(b"{not-json")
     assert response.status_code == 400, response.text
 
 
 @pytest.mark.asyncio
 async def test_mock_unknown_stage_returns_400() -> None:
-    from fastapi import FastAPI
-
-    from app.api.mock_stub import router
-
-    app = FastAPI()
-    app.include_router(router)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://mock") as client:
-        response = await client.post(
-            "/mock/v1/chat/completions",
-            json={
-                "model": "coscience-mock-1",
-                "messages": [{"role": "user", "content": json.dumps({"task": "not_a_stage", "payload": {}})}],
-            },
-        )
+    response = await _post_mock(
+        [
+            {
+                "role": "user",
+                "content": json.dumps({"task": "not_a_stage", "payload": {}}),
+            }
+        ]
+    )
     assert response.status_code == 400, response.text
     assert "error" in response.json()
 
 
 def test_llm_helper_entry_points_are_stable() -> None:
-    """The transport/error/cancellation split keeps importable helper entry points."""
+    """Cancellation and pre-flight helpers stay importable; legacy modules do not."""
+    import importlib
 
-    from app.llm.cancellation import run_with_cancel
-    from app.llm.transport import build_headers, post_json, provider_error, redact_provider_text
-    from app.llm.validation import validate_request_params
+    from app.llm.cancellation import acquire_with_cancel, run_with_cancel
+    from app.llm.validation import normalized_reasoning_effort, validate_request_params
 
-    assert all(callable(item) for item in (run_with_cancel, build_headers, post_json, provider_error, redact_provider_text, validate_request_params))
+    assert all(
+        callable(item)
+        for item in (run_with_cancel, acquire_with_cancel, normalized_reasoning_effort, validate_request_params)
+    )
+    for legacy in ("app.llm.adapters", "app.llm.transport", "app.llm.streaming"):
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module(legacy)
+
+
+def test_production_sources_have_no_legacy_provider_kernel() -> None:
+    """The W4 audit: no provider transport, secret setting or JSON-repair path."""
+    app_dir = pathlib.Path(__file__).resolve().parents[1] / "app"
+    forbidden = (
+        "legacy_json",
+        "COSCIENCE_AI_CONTRACT_",
+        "llm_api_key",
+        "llm_headers",
+        "COSCIENCE_LLM_API_KEY",
+        "COSCIENCE_LLM_HEADERS",
+        "app.llm.adapters",
+        "app.llm.transport",
+        "app.llm.streaming",
+        "_parse_json",
+    )
+    hits: list[str] = []
+    for path in app_dir.rglob("*.py"):
+        source = path.read_text(encoding="utf-8")
+        for marker in forbidden:
+            if marker in source:
+                hits.append(f"{path.relative_to(app_dir)}: {marker}")
+    assert hits == []
+
+    for deleted in ("adapters.py", "transport.py", "streaming.py"):
+        assert not (app_dir / "llm" / deleted).exists(), deleted
+
+    for path in (app_dir / "llm").rglob("*.py"):
+        source = path.read_text(encoding="utf-8")
+        assert "httpx" not in source, path
+        assert "Authorization" not in source, path
+        assert "x-api-key" not in source, path
+        assert "不是合法 JSON 对象。请只输出" not in path.read_text(encoding="utf-8"), path
+
+
+def test_live_runtime_env_docs_use_the_canonical_full_names() -> None:
+    """README, benchmark guidance and .env.example must name the variables Python reads."""
+    root = pathlib.Path(__file__).resolve().parents[2]
+    for relative in ("README.md", "scripts/benchmark.py", ".env.example"):
+        text = (root / relative).read_text(encoding="utf-8")
+        assert "COSCIENCE_AI_RUNTIME_BASE_URL" in text, relative
+        assert "COSCIENCE_AI_RUNTIME_TOKEN" in text, relative
+        assert "COSCIENCE_AI_BASE_URL" not in text, relative
+        assert "COSCIENCE_AI_TOKEN" not in text, relative
+
+    env_example = (root / ".env.example").read_text(encoding="utf-8")
+    assert "COSCIENCE_AI_RUNTIME_CONFIG_REVISION" in env_example
+    assert "COSCIENCE_LLM_API_KEY" not in env_example
+    assert "COSCIENCE_LLM_HEADERS" not in env_example
+    assert "钥匙串" in env_example

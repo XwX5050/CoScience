@@ -8,7 +8,7 @@ Covers the quality-review probes:
   with a deep copy;
 - ``Setting.value_json`` may be legacy junk: startup ignores it, a save repairs
   it, only mode/base_url/model survive and a legacy api_key is removed;
-- live mode requires the full candidate configuration (URL, model and key);
+- live mode requires a valid provider URL/model and the local AI runtime;
 - a real template content change stales the associated current matrix and
   demotes verification, while PaperCards stay current for unchanged-field
   carry-over; an identical patch invalidates nothing;
@@ -64,7 +64,6 @@ def runtime(tmp_path):
         mode="mock",
         data_dir=tmp_path,
         log_dir=tmp_path / "logs",
-        llm_api_key="",
         llm_base_url="http://127.0.0.1:8765/mock/v1",
         llm_model="coscience-mock-1",
     )
@@ -245,7 +244,6 @@ def _fresh_settings(db: Database, **overrides: Any) -> Settings:
         "mode": "mock",
         "data_dir": db.settings.data_dir,
         "log_dir": db.settings.log_dir,
-        "llm_api_key": "",
         "llm_base_url": "http://127.0.0.1:8765/mock/v1",
         "llm_model": "coscience-mock-1",
     }
@@ -335,21 +333,22 @@ def test_save_runtime_settings_whitelists_and_drops_legacy_api_key(runtime) -> N
     assert "nested" not in stored
 
 
-@pytest.mark.parametrize("missing", ["base_url", "model", "key"])
+@pytest.mark.parametrize("missing", ["base_url", "model", "runtime"])
 def test_live_save_rejects_incomplete_candidate_before_persisting(runtime, missing) -> None:
     db, _settings = runtime
     values: dict[str, Any] = {
         "mode": "mock",
         "llm_base_url": "https://api.example.com/v1",
-        "llm_api_key": "sk-configured",
         "llm_model": "model-1",
+        "ai_runtime_base_url": "http://127.0.0.1:9911",
+        "ai_runtime_token": "runtime-token",
     }
     if missing == "base_url":
         values["llm_base_url"] = ""
     elif missing == "model":
         values["llm_model"] = ""
     else:
-        values["llm_api_key"] = ""
+        values["ai_runtime_token"] = ""
     settings = _fresh_settings(db, **values)
 
     with db.session() as session:
@@ -367,8 +366,9 @@ def test_live_save_accepts_fully_configured_candidate(runtime) -> None:
     settings = _fresh_settings(
         db,
         llm_base_url="https://api.example.com/v1",
-        llm_api_key="sk-configured",
         llm_model="model-1",
+        ai_runtime_base_url="http://127.0.0.1:9911",
+        ai_runtime_token="runtime-token",
     )
     with db.session() as session:
         saved = save_runtime_settings(

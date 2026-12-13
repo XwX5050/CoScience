@@ -478,13 +478,15 @@ def test_migration_upgrades_old_database_without_losing_pages(tmp_path: pathlib.
 def test_runtime_settings_roundtrip_and_no_key_storage(tmp_path: pathlib.Path) -> None:
     from app.config import Settings
     from app.db import Database, ensure_fts
+    from app.models import Setting
     from app.services.settings_store import load_runtime_settings, save_runtime_settings
 
-    settings = Settings(mode="mock", data_dir=tmp_path, log_dir=tmp_path / "logs", llm_api_key="canary-secret-key")
+    settings = Settings(mode="mock", data_dir=tmp_path, log_dir=tmp_path / "logs")
     db = Database(settings)
     db.migrate()
     ensure_fts(db.engine)
     with db.session() as session:
+        session.add(Setting(key="llm_runtime", value_json={"api_key": "canary-secret-key", "mode": "mock"}))
         save_runtime_settings(session, settings, mode="mock", base_url="http://127.0.0.1:9999/v1", model="local-model")
     reloaded = Settings(mode="mock", data_dir=tmp_path, log_dir=tmp_path / "logs")
     with db.session() as session:

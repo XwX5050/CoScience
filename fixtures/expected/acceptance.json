@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "synthetic": true,
-  "note": "本文件是回归用合成语料清单。设计文档 §14.3 要求现场验收使用授权明确的真实论文；本仓库未包含该类论文，因此性能与现场验收状态为 unverified。",
+  "note": "本文件是回归用合成语料清单。所有生成阶段走 AI runtime 的固定契约（tool_v1/agent_v1/text_v1）并按组调用；本文件同时记录六篇默认模板的预分组期望。设计文档 §14.3 要求现场验收使用授权明确的真实论文；本仓库未包含该类论文，因此性能与现场验收状态为 unverified。",
   "papers": [
     {
       "file": "fixtures/papers/P1_immediate_feedback.pdf",
@@ -117,5 +117,34 @@
       "student_answer": "该文用准实验比较反馈层级，样本为 96 名学生，结果显示效应量 0.31 且延迟测验效果衰减，局限是单一院校与短随访。",
       "expect_omission": false
     }
-  ]
+  ],
+  "generation_contracts": {
+    "registry": {
+      "query_rewrite": "query_rewrite.tool_v1",
+      "chat_text": "chat_text.text_v1",
+      "chat": "chat.agent_v1",
+      "understanding": "understanding.agent_v1",
+      "paper_card": "paper_card.tool_v1",
+      "matrix": "matrix.tool_v1",
+      "materials": "materials.tool_v1",
+      "report": "report.tool_v1"
+    },
+    "grouping_note": "每个数字是一次独立分组请求；不存在整卡或一次 48 格矩阵请求。",
+    "six_paper_default_template": {
+      "paper_card": {
+        "summary_groups_per_paper": 1,
+        "field_groups_per_paper": 3,
+        "template_groups_per_paper": 1,
+        "dependency_groups_per_paper": 0,
+        "groups_per_paper": 5,
+        "total_groups": 30
+      },
+      "matrix": {
+        "document_batches": 1,
+        "cell_groups": 4,
+        "difference_groups": 2,
+        "total_groups": 6
+      }
+    }
+  }
 }
