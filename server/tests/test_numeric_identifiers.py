@@ -61,3 +61,17 @@ def test_doi_and_uuid_are_not_measurements() -> None:
 
 def test_real_unsupported_count_still_fails() -> None:
     assert not verify_numbers("999 samples", ["96 samples"]).ok
+
+
+def test_idiomatic_shifen_is_not_a_measurement() -> None:
+    assert verify_numbers("这一方法十分重要。", []).ok
+    assert verify_numbers("这一方法十分重要。", ["研究采用了对照设计。"]).ok
+
+
+def test_adverbial_shifen_does_not_hide_real_numbers() -> None:
+    assert not verify_numbers("这一方法十分重要，共三组。", ["研究采用对照设计。"]).ok
+
+
+def test_digit_point_scale_is_still_checked() -> None:
+    assert verify_numbers("采用 7 分量表。", ["采用 7 分量表。"]).ok
+    assert not verify_numbers("采用 7 分量表。", ["采用 5 分量表。"]).ok

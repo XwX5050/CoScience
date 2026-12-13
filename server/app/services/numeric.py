@@ -141,8 +141,19 @@ def _deglue_measurements(text: str) -> str:
     return "".join(chunks)
 
 
+def _cn_adverbial_shifen(text: str, match: re.Match[str]) -> bool:
+    if match.group(1) != "十" or match.group(2) != "分":
+        return False
+    rest = text[match.end() :].lstrip()
+    return bool(rest) and "\u4e00" <= rest[0] <= "\u9fff"
+
+
 def _cn_values(text: str) -> list[tuple[float, str]]:
-    return [(float(_CN_DIGITS[match.group(1)]), match.group(2)) for match in CN_NUMBER.finditer(text)]
+    return [
+        (float(_CN_DIGITS[match.group(1)]), match.group(2))
+        for match in CN_NUMBER.finditer(text)
+        if not _cn_adverbial_shifen(text, match)
+    ]
 
 
 def _is_model_version(text: str, start: int) -> bool:
@@ -310,6 +321,8 @@ def verify_numbers(text: str, evidence_texts: list[str]) -> NumericReport:
         token = f"{raw}{unit}" if unit else raw
         issues.append(NumericIssue(token=token, reason=f"引用原文中未找到可对应的数值 {token}"))
     for match in CN_NUMBER.finditer(text):
+        if _cn_adverbial_shifen(text, match):
+            continue
         value = float(_CN_DIGITS[match.group(1)])
         unit = match.group(2)
         if _supported(value, unit, evidence_values):
