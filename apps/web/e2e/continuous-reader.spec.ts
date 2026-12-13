@@ -165,6 +165,60 @@ test.describe.serial("连续阅读器", () => {
     }
   });
 
+  test("延迟 PUT 期间 SPA 重进不排队旧页", async ({ page }) => {
+    const api = await authedRequest();
+    const putPages: number[] = [];
+    let delayed = false;
+    const gate: { release: (() => void) | null } = { release: null };
+    const putPattern = `**/api/v1/documents/${documentId}/progress`;
+    await page.route(putPattern, async (route) => {
+      if (route.request().method() === "PUT") {
+        const body = route.request().postDataJSON() as { page_index: number };
+        putPages.push(body.page_index);
+        if (!delayed && body.page_index === 1) {
+          delayed = true;
+          await new Promise<void>((resolve) => {
+            gate.release = resolve;
+          });
+        }
+      }
+      await route.continue();
+    });
+    try {
+      await page.goto(`/p/${projectId}/overview`);
+      await spaNavigate(page, `/p/${projectId}/pdf/${documentId}?page=0`);
+      await expect(page.locator('[data-page-index="0"] canvas')).toBeVisible({ timeout: 60_000 });
+      await page.waitForTimeout(500);
+
+      await page.getByRole("button", { name: "下一页" }).click();
+      await expect(page).toHaveURL(/page=1/);
+      await expect.poll(() => putPages.includes(1), { timeout: 20_000 }).toBe(true);
+
+      await spaNavigate(page, `/p/${projectId}/overview`);
+      await expect(page).toHaveURL(/\/overview$/);
+      await spaNavigate(page, `/p/${projectId}/pdf/${documentId}`);
+      await expect(page).toHaveURL(new RegExp(`/pdf/${documentId}$`));
+      await page.waitForTimeout(600);
+      expect(putPages.filter((page) => page === 0)).toHaveLength(1);
+
+      gate.release?.();
+      await expect(page.getByText("第 2 / 6 页")).toBeVisible({ timeout: 60_000 });
+      await expect(page.locator('[data-page-index="1"] canvas')).toBeVisible({ timeout: 60_000 });
+      await expect
+        .poll(async () => (await (await api.get(`/api/v1/documents/${documentId}/progress`)).json()).last_page_index, {
+          timeout: 20_000,
+          intervals: [250, 500, 1000],
+        })
+        .toBe(1);
+      await page.waitForTimeout(800);
+      expect(putPages.filter((page) => page === 0)).toHaveLength(1);
+      expect((await (await api.get(`/api/v1/documents/${documentId}/progress`)).json()).last_page_index).toBe(1);
+    } finally {
+      await page.unroute(putPattern);
+      await api.dispose();
+    }
+  });
+
   test("SPA 无 page 重进不覆盖已保存进度", async ({ page }) => {
     const api = await authedRequest();
     try {

@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { api, ApiError } from "../../api/client";
@@ -89,6 +89,8 @@ export function PdfPage() {
   const pageIndexRef = useRef(0);
   const skipScrollForIndex = useRef<number | null>(null);
   const initialScrollDoc = useRef<PDFDocumentProxy | null>(null);
+  const lastQueuedProgressPage = useRef<number | null>(null);
+  const progressReadyRef = useRef(false);
   const chat = useChat();
   const setDrawerOpen = useUiStore((state) => state.setDrawerOpen);
   const pushToast = useUiStore((state) => state.pushToast);
@@ -96,17 +98,22 @@ export function PdfPage() {
 
   const documentInfo = useQuery({ queryKey: ["document", paperId], queryFn: () => api.get<DocumentDetail>(`/api/v1/documents/${paperId}`) });
   const pageCount = documentInfo.data?.page_count || pdf.doc?.numPages || 0;
+  const progressQueryKey = useMemo(() => ["progress", paperId] as const, [paperId]);
+  const progressMutationKey = useMemo(() => ["progress-save", paperId] as const, [paperId]);
+  const pendingProgressSaves = useIsMutating({ mutationKey: progressMutationKey });
   const progress = useQuery({
-    queryKey: ["progress", paperId],
+    queryKey: progressQueryKey,
     queryFn: () => api.get<{ last_page_index: number }>(`/api/v1/documents/${paperId}/progress`),
     retry: false,
     staleTime: 0,
     refetchOnMount: "always",
+    enabled: requestedPageRaw !== null || pendingProgressSaves === 0,
   });
   const progressPage = progress.data?.last_page_index ?? 0;
   const progressReady =
     requestedPageRaw !== null ||
     (progress.isFetchedAfterMount && progress.isSuccess && !progress.isFetching && !progress.isRefetchError);
+  progressReadyRef.current = progressReady;
   const requested = requestedPageRaw !== null ? requestedPageIndex : progressPage;
   const pageIndex = pageCount > 0 ? Math.min(Math.max(0, requested), pageCount - 1) : 0;
   pageIndexRef.current = pageIndex;
@@ -218,16 +225,24 @@ export function PdfPage() {
     onError: (error) => pushToast(error instanceof Error ? error.message : "启动解析失败", "error"),
   });
   const { mutate: saveProgress } = useMutation({
+    mutationKey: progressMutationKey,
     mutationFn: (index: number) =>
       api.put<{ last_page_index: number }>(`/api/v1/documents/${paperId}/progress`, { page_index: index }),
     scope: { id: `reader-progress-${paperId}` },
     onSuccess: (saved) => {
       if (saved && typeof saved.last_page_index === "number") {
-        queryClient.setQueryData(["progress", paperId], saved);
+        queryClient.setQueryData(progressQueryKey, saved);
       }
     },
     onError: (error) => pushToast(error instanceof Error ? `阅读进度保存失败：${error.message}` : "阅读进度保存失败", "error"),
   });
+
+  const queueProgressSave = (index: number) => {
+    if (lastQueuedProgressPage.current === index) return;
+    lastQueuedProgressPage.current = index;
+    void queryClient.cancelQueries({ queryKey: progressQueryKey });
+    saveProgress(index);
+  };
   const createNote = useMutation({
     mutationFn: (body: Record<string, unknown>) => api.post(`/api/v1/documents/${paperId}/annotations`, body),
     onSuccess: () => {
@@ -248,10 +263,34 @@ export function PdfPage() {
   }, [documentInfo.isSuccess, pageCount, pageIndex, params, requestedPageRaw, setParams]);
 
   useEffect(() => {
+    lastQueuedProgressPage.current = null;
+  }, [paperId]);
+
+  useEffect(() => {
     if (!documentInfo.isSuccess || pageCount === 0 || !progressReady) return;
-    const timer = window.setTimeout(() => saveProgress(pageIndex), 300);
+    if (lastQueuedProgressPage.current === pageIndex) return;
+    if (requestedPageRaw === null && pendingProgressSaves > 0) return;
+    const timer = window.setTimeout(() => {
+      if (requestedPageRaw === null) {
+        if (queryClient.isMutating({ mutationKey: progressMutationKey }) > 0) return;
+        if (!progressReadyRef.current) return;
+      }
+      queueProgressSave(pageIndex);
+    }, 300);
     return () => window.clearTimeout(timer);
-  }, [documentInfo.isSuccess, pageCount, paperId, pageIndex, saveProgress, progressReady]);
+  }, [
+    documentInfo.isSuccess,
+    pageCount,
+    paperId,
+    pageIndex,
+    saveProgress,
+    progressReady,
+    pendingProgressSaves,
+    requestedPageRaw,
+    queryClient,
+    progressMutationKey,
+    progressQueryKey,
+  ]);
 
   useEffect(() => {
     if (skipScrollForIndex.current === pageIndex) {

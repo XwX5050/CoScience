@@ -225,6 +225,81 @@ interface SPAProgressOptions {
   gets?: Array<"ok" | "defer" | "fail">;
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+interface ProgressPayload {
+  document_id: string;
+  last_page_index: number;
+  max_page_read: number;
+  status: string;
+  updated_at: null;
+}
+
+function progressPayload(index: number): ProgressPayload {
+  return {
+    document_id: "doc_1",
+    last_page_index: index,
+    max_page_read: index,
+    status: "in_progress",
+    updated_at: null,
+  };
+}
+
+function installProgressCoordinationApi(options: {
+  serverPage?: number;
+  deferFirstGet?: boolean;
+  deferFirstPut?: boolean;
+} = {}) {
+  let serverPage = options.serverPage ?? 0;
+  let getCount = 0;
+  const putPages: number[] = [];
+  const firstGet = deferred<{ last_page_index: number }>();
+  const firstPut = deferred<ProgressPayload>();
+  apiMock.get.mockImplementation(async (path: string) => {
+    if (path === "/api/v1/documents/doc_1") return { ...DOCUMENT, page_count: PAGES.length };
+    if (path.endsWith("/progress")) {
+      getCount += 1;
+      if (options.deferFirstGet && getCount === 1) {
+        const snapshot = serverPage;
+        const response = await firstGet.promise;
+        return { last_page_index: response.last_page_index ?? snapshot };
+      }
+      return { last_page_index: serverPage };
+    }
+    const match = path.match(/\/api\/v1\/documents\/doc_1\/pages\/(\d+)$/);
+    if (match) return PAGES[Number(match[1])];
+    if (path.startsWith("/api/v1/projects/prj_test/annotations")) return { items: [] };
+    throw new Error(`unexpected GET: ${path}`);
+  });
+  apiMock.put.mockImplementation((_path: string, body: { page_index: number }) => {
+    putPages.push(body.page_index);
+    const payload = progressPayload(body.page_index);
+    if (options.deferFirstPut && putPages.length === 1) {
+      return firstPut.promise.then((saved) => {
+        serverPage = saved.last_page_index;
+        return saved;
+      });
+    }
+    serverPage = body.page_index;
+    return Promise.resolve(payload);
+  });
+  return {
+    getCount: () => getCount,
+    putPages,
+    serverPage: () => serverPage,
+    resolveFirstGet: (index: number) => firstGet.resolve({ last_page_index: index }),
+    resolveFirstPut: (index: number) => firstPut.resolve(progressPayload(index)),
+  };
+}
+
 function installSpaApi(options: SPAProgressOptions = {}) {
   let serverPage = options.serverPage ?? 0;
   let getCount = 0;
@@ -821,6 +896,54 @@ describe("原文优先连续阅读", () => {
     });
     expect(apiMock.put).not.toHaveBeenCalledWith("/api/v1/documents/doc_1/progress", { page_index: 0 });
     await waitFor(() => expect(document.querySelector(".paper-no")).toHaveTextContent("第 2 / 3 页"));
+  });
+
+  it("上一轮 deferred PUT 未完成时重进不排队旧页覆盖", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 5000 }, mutations: { retry: false } } });
+    const coordination = installProgressCoordinationApi({ serverPage: 0, deferFirstPut: true });
+    const first = renderReader("/p/prj_test/pdf/doc_1?page=0", { client });
+    await waitForSections(3);
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    await waitFor(() => expect(coordination.putPages).toEqual([1]));
+    first.unmount();
+
+    renderReader("/p/prj_test/pdf/doc_1", { client });
+    await waitForSections(3);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 450));
+    });
+    expect(coordination.putPages).toEqual([1]);
+
+    await act(async () => {
+      coordination.resolveFirstPut(1);
+    });
+    await waitFor(() => expect(document.querySelector(".paper-no")).toHaveTextContent("第 2 / 3 页"));
+    await waitFor(() => expect(coordination.serverPage()).toBe(1));
+    expect(coordination.putPages).not.toContain(0);
+    await waitFor(() =>
+      expect(client.getQueryData(["progress", "doc_1"])).toEqual(expect.objectContaining({ last_page_index: 1 })),
+    );
+  });
+
+  it("旧 progress GET 在 PUT 成功后返回不覆盖新页", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 5000 }, mutations: { retry: false } } });
+    const coordination = installProgressCoordinationApi({ serverPage: 0, deferFirstGet: true });
+    renderReader("/p/prj_test/pdf/doc_1?page=0", { client });
+    await waitForSections(3);
+    await waitFor(() => expect(coordination.getCount()).toBe(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    await waitFor(() => expect(coordination.putPages).toEqual([1]));
+    await act(async () => {
+      coordination.resolveFirstGet(0);
+    });
+
+    expect(coordination.serverPage()).toBe(1);
+    await waitFor(() =>
+      expect(client.getQueryData(["progress", "doc_1"])).toEqual(expect.objectContaining({ last_page_index: 1 })),
+    );
+    expect(await screen.findByText("第 2 / 3 页")).toBeInTheDocument();
+    expect(coordination.putPages).not.toContain(0);
   });
 
   it("重排 dialog 关闭先调用 native close()，Escape 与按钮共用", async () => {
