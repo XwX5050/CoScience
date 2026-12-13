@@ -1,35 +1,30 @@
-# 原文优先保真与阅读器实现计划（FIDELITY37）
+# 原文优先保真与阅读器实现计划（FIDELITY37，修订版）
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 修复表格/正文保真缺陷，增加可执行的原文 golden 与运行时门禁，把阅读器改成 PDF.js 原文主视图，并修复候选/数字/状态/核验说明与标签展示。
+**Goal:** 修复已复现的表格/正文保真缺陷，增加默认只读的正文 golden 与运行时门禁，把阅读器改成原文优先且不丢现有入口/进度/批注/重排能力，并修复证据、数字、状态与核验展示。
 
-**Architecture:** 解析侧先修 `image_body` 表格保留、图注表格门控和“表格增益优先”的整页仲裁；再用纯函数 `fidelity.py` 以 PDFium 文本层评估最终页文本，失败时整篇 `standard` 回退（方案 B），仍失败则拒绝写入新解析。阅读器侧用现有 `pdfjs-dist@4.10.38` 的 `TextLayer` 渲染原生文本层，主区显示原始页，重排移到可选辅助抽屉；证据映射改为 `block_id` 优先、quote/bbox 兜底。
+**Architecture:** 解析侧只对“表格图注下的 image_body / 真实 table_body”做表格保真，普通图形正文不入门禁；公式按块排除而不是整页跳过；tiered 未过门禁时同篇 `standard` 回退，标准仍失败则拒绝写入并保留旧解析。阅读器在现有 `PdfPage` 上增量改造：PDF.js 原文主视图 + 原生 textLayer，重排进辅助抽屉，保留 reprocess、progress、深链接、批注、取消/重试/错误。证据过滤用 kind/block_type/section 与保守跨页家具规则，过滤后再 limit/quota；数字只跳过模型版本上下文。
 
-**Tech Stack:** Python 3.11+、FastAPI、SQLAlchemy 2、MinerU 4.2.3、pypdfium2、pytest；React 18、TypeScript 5.6、pdfjs-dist 4.10.38、Vitest、Playwright、Tauri（构建验收）。
+**Tech Stack:** Python 3.11+、FastAPI、SQLAlchemy 2、MinerU 4.2.3、pypdfium2、pytest；React 18、TypeScript 5.6、pdfjs-dist 4.10.38、Vitest、Playwright、Tauri。
 
 ---
 
 ## 实施前提
 
-在 `wt-37` 工作树执行。该工作树没有 `.venv`/`node_modules` 时，先建立本地工具链（不提交）：
-
 ```bash
 cd /Users/xiongweini/workspace/CoScience/.tower/worktrees/wt-37
 corepack pnpm install --frozen-lockfile
-# 只在本工作树使用主 checkout 的 Python 环境；不要把该软链加入 git
-ln -s /Users/xiongweini/workspace/CoScience/server/.venv server/.venv
+ln -s /Users/xiongweini/workspace/CoScience/server/.venv server/.venv   # 不要提交该软链
 ```
 
-所有 `pytest` 命令都在 `server/` 下执行；所有前端命令都在仓库根执行。测试失败时先读失败断言，不要先改实现。
-
-验收语料：`fixtures/open-papers/P1..P6` 六篇公开论文；私有样本只在本机用 `--documents` 路径运行，输出到 `artifacts/`（已 gitignore），不得提交或上传。
+`pytest` 在 `server/` 下执行；前端命令在仓库根执行。私有 PDF 只在本机读取，输出到 `artifacts/`（gitignored），不提交、不上传。
 
 ---
 
-## Phase 0：保真指标与正文 golden
+## Phase 0：解析保真
 
-### Task 1：表格文本工具与保真指标模块
+### Task 1：表格文本与保真指标（公式排除、采样噪声、kind 校验）
 
 **Files:**
 - Create: `server/app/parsing/table_text.py`
@@ -60,11 +55,11 @@ def _probe(text: str, page_index: int = 0) -> PageProbe:
     )
 
 
-def _page(text: str, blocks: list[dict] | None = None, page_index: int = 0) -> dict:
-    return {"page_index": page_index, "text": text, "blocks": blocks or []}
+def _page(text: str, blocks: list[dict] | None = None) -> dict:
+    return {"page_index": 0, "text": text, "blocks": blocks or []}
 
 
-def _image_page(body: str, caption: str = "Table 1. Model Fit Summaries.") -> dict:
+def _raw_image(body: str, caption: str) -> dict:
     return {
         "blocks": [
             {
@@ -78,76 +73,108 @@ def _image_page(body: str, caption: str = "Table 1. Model Fit Summaries.") -> di
     }
 
 
-def test_word_glue_is_a_fidelity_failure() -> None:
+def test_word_glue_fails_but_spacing_passes() -> None:
     source = (
         "datasets with up to 10,000 samples and 500 features were used in the experiment "
         "and the results were compared across both conditions for all participants in the study"
     )
-    parsed = (
+    glued = (
         "datasetswithupto10,000samplesand500featureswereusedintheexperiment"
         "andtheresultswerecomparedacrossbothconditionsforallparticipantsinthestudy"
     )
+    glued_report = evaluate_fidelity([_page(glued)], [_probe(source)], {0: {"blocks": []}}, ["native"])
+    assert glued_report.status == "failed"
+    assert "word_glue" in glued_report.pages[0].reasons
+
+    spaced_report = evaluate_fidelity([_page(source)], [_probe(source)], {0: {"blocks": []}}, ["native"])
+    assert spaced_report.status == "passed"
+
+
+def test_non_table_image_body_is_not_a_body_recall_gate() -> None:
+    image = "label one label two label three label four label five"
     report = evaluate_fidelity(
-        [_page(parsed)],
-        [_probe(source)],
-        {0: {"blocks": []}},
+        [_page("Figure 1 shows the maze. Participants completed the task.")],
+        [_probe("Figure 1 shows the maze. Participants completed the task.")],
+        {0: _raw_image(image, "Figure 1. Maze.")},
         ["native"],
     )
-    assert report.status == "failed"
-    assert "word_glue" in report.pages[0].reasons
-    assert report.failed_pages == (0,)
+    assert report.status in {"passed", "not_applicable"}
+    assert all("table_loss" not in page.reasons for page in report.pages)
 
 
-def test_proper_spacing_passes() -> None:
-    text = (
-        "datasets with up to 10,000 samples and 500 features were used in the experiment "
-        "and the results were compared across both conditions for all participants in the study"
-    )
-    report = evaluate_fidelity([_page(text)], [_probe(text)], {0: {"blocks": []}}, ["native"])
-    assert report.status == "passed"
-    assert report.failed_pages == ()
-
-
-def test_dropped_image_table_body_is_a_table_loss() -> None:
-    body = "Model\nSpiking Neuron Network 1 4319.86 4666.63 37.14 37.53\nBayes 0 6449.06 7052.62 35.81 36.26"
-    parsed = "Table 1. Model Fit Summaries.\nFor the main experiment participants improved."
+def test_table_caption_image_body_loss_fails() -> None:
+    body = "Model\nSpiking Neuron Network 1 4319.86 4666.63\nBayes 0 6449.06 7052.62"
     report = evaluate_fidelity(
-        [_page(parsed)],
-        [_probe("Model Spiking Neuron Network 4319.86 4666.63 Bayes 6449.06 7052.62")],
-        {0: _image_page(body)},
+        [_page("Table 1. Model Fit Summaries.\nFor the main experiment participants improved.")],
+        [_probe("Model Spiking Neuron Network 4319.86 Bayes 6449.06")],
+        {0: _raw_image(body, "Table 1. Model Fit Summaries.")},
         ["native"],
     )
     assert report.status == "failed"
     assert "table_loss" in report.pages[0].reasons
 
 
-def test_flattened_table_rows_fail_table_structure() -> None:
-    body = "<table><tr><td>Model</td><td>k</td></tr><tr><td>Spiking</td><td>1</td></tr></table>"
-    parsed = "Model k Spiking 1"
-    report = evaluate_fidelity(
-        [_page(parsed, [{"block_type": "table", "text": parsed}])],
-        [_probe("Model k Spiking 1")],
-        {0: _image_page(body)},
-        ["native"],
-    )
+def test_table_shape_requires_kind_table_and_real_columns() -> None:
+    raw = {
+        "blocks": [
+            {
+                "type": "table",
+                "content": [
+                    {
+                        "type": "table_body",
+                        "content": "<table><tr><td>Model</td><td>k</td></tr><tr><td>Spiking</td><td>1</td></tr></table>",
+                    }
+                ],
+            }
+        ]
+    }
+    flattened = _page("Model k Spiking 1", [{"block_type": "table", "kind": "table", "text": "Model k Spiking 1"}])
+    report = evaluate_fidelity([flattened], [_probe("Model k Spiking 1")], {0: raw}, ["native"])
+    assert "table_structure" in report.pages[0].reasons
+
+    tabbed = _page("Model\tk\nSpiking\t1", [{"block_type": "table", "kind": "table", "text": "Model\tk\nSpiking\t1"}])
+    passed = evaluate_fidelity([tabbed], [_probe("Model k Spiking 1")], {0: raw}, ["native"])
+    assert passed.status == "passed"
+
+
+def test_table_text_without_kind_table_does_not_count_as_structure() -> None:
+    raw = {
+        "blocks": [
+            {
+                "type": "table",
+                "content": [
+                    {
+                        "type": "table_body",
+                        "content": "<table><tr><td>Model</td><td>k</td></tr><tr><td>Spiking</td><td>1</td></tr></table>",
+                    }
+                ],
+            }
+        ]
+    }
+    page = _page("Model\tk\nSpiking\t1", [{"block_type": "table", "kind": "text", "text": "Model\tk\nSpiking\t1"}])
+    report = evaluate_fidelity([page], [_probe("Model k Spiking 1")], {0: raw}, ["native"])
     assert "table_structure" in report.pages[0].reasons
 
 
-def test_table_text_with_rows_and_tabs_passes_structure() -> None:
-    body = "<table><tr><td>Model</td><td>k</td></tr><tr><td>Spiking</td><td>1</td></tr></table>"
-    parsed = "Model\tk\nSpiking\t1"
-    report = evaluate_fidelity(
-        [_page(parsed, [{"block_type": "table", "text": parsed}])],
-        [_probe("Model k Spiking 1")],
-        {0: _image_page(body)},
-        ["native"],
+def test_formula_block_does_not_hide_missing_body_sentence() -> None:
+    source = (
+        "Equation E = mc2 describes mass energy. Participants were 96 children in the main experiment "
+        "and completed all trials."
     )
-    assert report.status == "passed", report.pages[0].reasons
+    page = _page(
+        "Equation E = mc2 describes mass energy.",
+        [{"block_type": "equation", "kind": "text", "text": "E = mc2"}],
+    )
+    report = evaluate_fidelity([page], [_probe(source)], {0: {"blocks": []}}, ["native"])
+    assert "text_loss" in report.pages[0].reasons
+    assert report.pages[0].missing_examples
 
 
-def test_scanned_page_without_text_layer_is_not_applicable() -> None:
-    report = evaluate_fidelity([_page("")], [_probe("")], {0: {"blocks": []}}, ["ocr"])
-    assert report.status == "not_applicable"
+def test_equation_only_page_is_not_a_body_loss() -> None:
+    source = "E = mc2"
+    page = _page(source, [{"block_type": "equation", "kind": "text", "text": "E = mc2"}])
+    report = evaluate_fidelity([page], [_probe(source)], {0: {"blocks": []}}, ["native"])
+    assert "text_loss" not in [reason for item in report.pages for reason in item.reasons]
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -202,10 +229,9 @@ Create `server/app/parsing/fidelity.py`:
 ```python
 """Original-text fidelity gates for the tiered parser (FIDELITY37).
 
-The gates compare the adapted page text with the PDFium text layer of the same
-physical page. They never load a model and never touch the database, so a
-parser change that drops or glues text fails here even when routing reports
-success.
+Only table captions and real table bodies are table-fidelity inputs; a normal
+figure's pixels are the PDF viewer's responsibility. Formula blocks are removed
+from the text comparison instead of disabling the whole page.
 """
 
 from __future__ import annotations
@@ -225,26 +251,30 @@ MIN_SOURCE_TOKENS = 30
 MIN_WORD_BOUNDARY = 0.98
 MIN_TEXT_RECALL = 0.97
 MIN_TABLE_RECALL = 0.98
-MIN_IMAGE_BODY_RECALL = 0.95
 MIN_TABLE_SHAPE = 0.80
+NOISE_RATIO = 0.01
+MIN_NOISE_TOKENS = 3
 
 _WORD = re.compile(r"[A-Za-z]{3,}")
 _TOKEN = re.compile(r"[a-z0-9]+")
 _CJK = re.compile(r"[\u4e00-\u9fff]+")
 _TAG = re.compile(r"<[^>]+>")
 _TABLE_CAPTION = re.compile(r"^\s*(?:table|表)\s*\d+", re.I)
+_SENTENCE_END = re.compile(r"[。！？!?]|\.(?:\s|$)")
+_LATEX = re.compile(r"\\[A-Za-z]+|\\begin\{|\\frac|\\sum|\\int|\\sqrt")
 _SPACE = re.compile(r"\s+")
+_MATH_CHARS = set("=+-*/^_{}[]()<>≤≥∑∫√±×÷")
 
 
-def _text(value: Any) -> str:
+def _plain(value: Any) -> str:
     if value is None:
         return ""
     if isinstance(value, str):
         return _TAG.sub(" ", value)
     if isinstance(value, list):
-        return "\n".join(part for part in (_text(item) for item in value) if part)
+        return "\n".join(part for part in (_plain(item) for item in value) if part)
     if isinstance(value, dict):
-        return _text(value.get("content"))
+        return _plain(value.get("content"))
     return ""
 
 
@@ -267,38 +297,98 @@ def _tokens(text: str) -> list[str]:
     return tokens
 
 
+def _subtract(tokens: Sequence[str], remove: Sequence[str]) -> list[str]:
+    remaining = Counter(tokens)
+    remaining.subtract(Counter(remove))
+    result: list[str] = []
+    for token, count in remaining.items():
+        if count > 0:
+            result.extend([token] * count)
+    return result
+
+
+def _looks_like_formula(text: str) -> bool:
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+    if _SENTENCE_END.search(stripped) and len(_words(stripped)) >= 5:
+        return False
+    if _LATEX.search(stripped):
+        return True
+    symbols = sum(1 for char in stripped if char in _MATH_CHARS)
+    return symbols / max(1, len(stripped)) > 0.12
+
+
+def _formula_text(blocks: Sequence[Mapping[str, Any]]) -> str:
+    return "\n".join(
+        str(block.get("text") or "")
+        for block in blocks
+        if block.get("block_type") == "equation" and _looks_like_formula(str(block.get("text") or ""))
+    )
+
+
 def _round(value: float | None) -> float | None:
     return None if value is None else round(value, 4)
 
 
-def word_boundary_ratio(source: str, parsed: str) -> float | None:
-    """Fraction of source words that survive as whole words in parsed text."""
-    words = _words(source)
-    if len(words) < MIN_SOURCE_WORDS:
+def word_boundary_ratio(source: str, parsed: str, formula: str = "") -> float | None:
+    source_words = _subtract(_words(source), _words(formula))
+    if len(source_words) < MIN_SOURCE_WORDS:
         return None
     parsed_words = set(_words(parsed))
-    return sum(1 for word in words if word in parsed_words) / len(words)
+    return sum(1 for word in source_words if word in parsed_words) / len(source_words)
 
 
-def text_recall(source: str, parsed: str) -> float | None:
-    """Fraction of source alphanumeric tokens present in parsed text."""
-    tokens = _tokens(source)
-    if len(tokens) < MIN_SOURCE_TOKENS:
+def text_recall(source: str, parsed: str, formula: str = "") -> float | None:
+    source_tokens = _subtract(_tokens(source), _tokens(formula))
+    if len(source_tokens) < MIN_SOURCE_TOKENS:
         return None
-    haystack = "".join(_tokens(parsed))
-    if not haystack:
+    parsed_tokens = _tokens(parsed)
+    if not parsed_tokens:
         return 0.0
-    return sum(1 for token in tokens if token in haystack) / len(tokens)
+    haystack = "".join(parsed_tokens)
+    return sum(1 for token in source_tokens if token in haystack) / len(source_tokens)
 
 
-def _token_recall(expected: str, parsed: str) -> float | None:
-    tokens = _tokens(expected)
-    if len(tokens) < 5:
-        return None
-    haystack = "".join(_tokens(parsed))
-    if not haystack:
-        return 0.0
-    return sum(1 for token in tokens if token in haystack) / len(tokens)
+def _missing_examples(source: str, parsed: str, formula: str) -> tuple[list[str], int]:
+    parsed_tokens = set(_tokens(parsed))
+    formula_tokens = _tokens(formula)
+    examples: list[str] = []
+    total_missing = 0
+    for line in (source or "").splitlines():
+        line_tokens = _subtract(_tokens(line), formula_tokens)
+        if len(line_tokens) < 4:
+            continue
+        missing = [token for token in line_tokens if token not in parsed_tokens]
+        total_missing += len(missing)
+        if len(missing) / len(line_tokens) >= 0.40:
+            examples.append(" ".join(missing[:8]))
+    return examples[:5], total_missing
+
+
+def _expected_table_text(raw_page: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    for block in raw_page.get("blocks") or []:
+        if not isinstance(block, Mapping) or block.get("type") not in {"image", "chart", "table"}:
+            continue
+        children = [child for child in (block.get("content") or []) if isinstance(child, Mapping)]
+        caption_is_table = any(
+            child.get("type") in {"image_caption", "chart_caption", "table_caption"}
+            and _TABLE_CAPTION.match(_plain(child.get("content")))
+            for child in children
+        )
+        for child in children:
+            child_type = str(child.get("type") or "")
+            raw = child.get("content")
+            if child_type == "table_body":
+                text = html_table_text(raw) if isinstance(raw, str) else _plain(raw)
+                if text.strip():
+                    parts.append(text)
+            elif child_type in {"image_body", "chart_body"} and caption_is_table:
+                text = html_table_text(raw) if isinstance(raw, str) else _plain(raw)
+                if text.strip() or looks_like_table_body(text):
+                    parts.append(text)
+    return "\n".join(parts)
 
 
 def _shape(text: str) -> tuple[int, int]:
@@ -312,43 +402,12 @@ def _page_table_shape(blocks: Sequence[Mapping[str, Any]]) -> tuple[int, int]:
     rows = 0
     columns = 0
     for block in blocks:
-        if block.get("block_type") != "table":
+        if block.get("kind") != "table":
             continue
         block_rows, block_columns = _shape(str(block.get("text") or ""))
         rows += block_rows
         columns = max(columns, block_columns)
     return rows, columns
-
-
-def _expected_table_and_image_text(raw_page: Mapping[str, Any]) -> tuple[str, str]:
-    table_parts: list[str] = []
-    image_parts: list[str] = []
-    for block in raw_page.get("blocks") or []:
-        if not isinstance(block, Mapping) or block.get("type") not in {"image", "chart", "table"}:
-            continue
-        children = [child for child in (block.get("content") or []) if isinstance(child, Mapping)]
-        caption_is_table = any(
-            child.get("type") in {"image_caption", "chart_caption", "table_caption"}
-            and _TABLE_CAPTION.match(_text(child.get("content")))
-            for child in children
-        )
-        for child in children:
-            child_type = str(child.get("type") or "")
-            if child_type == "table_body":
-                raw = child.get("content")
-                text = html_table_text(raw) if isinstance(raw, str) else _text(raw)
-                if text.strip():
-                    table_parts.append(text)
-            elif child_type in {"image_body", "chart_body"}:
-                text = _text(child.get("content"))
-                if not text.strip():
-                    continue
-                if caption_is_table or looks_like_table_body(text):
-                    raw = child.get("content")
-                    table_parts.append(html_table_text(raw) if isinstance(raw, str) else text)
-                else:
-                    image_parts.append(text)
-    return "\n".join(table_parts), "\n".join(image_parts)
 
 
 @dataclass(frozen=True)
@@ -357,7 +416,9 @@ class PageFidelity:
     word_boundary: float | None
     text_recall: float | None
     table_recall: float | None
-    image_body_recall: float | None
+    table_rows: tuple[int, int]
+    table_columns: tuple[int, int]
+    missing_examples: tuple[str, ...]
     reasons: tuple[str, ...]
 
     @property
@@ -370,7 +431,9 @@ class PageFidelity:
             "word_boundary": _round(self.word_boundary),
             "text_recall": _round(self.text_recall),
             "table_recall": _round(self.table_recall),
-            "image_body_recall": _round(self.image_body_recall),
+            "table_rows": list(self.table_rows),
+            "table_columns": list(self.table_columns),
+            "missing_examples": list(self.missing_examples),
             "reasons": list(self.reasons),
         }
 
@@ -414,42 +477,46 @@ def evaluate_fidelity(
         if page is None or route in {"unavailable", "ocr", "rotated"}:
             continue
         blocks = [block for block in (page.get("blocks") or []) if isinstance(block, Mapping)]
-        has_equation = any(
-            block.get("block_type") == "equation" and str(block.get("text") or "").strip()
+        formula = _formula_text(blocks)
+        body_blocks = [
+            block
             for block in blocks
-        )
-        parsed = str(page.get("text") or "")
+            if not (block.get("block_type") == "equation" and _looks_like_formula(str(block.get("text") or "")))
+        ]
+        body_text = "\n".join(str(block.get("text") or "") for block in body_blocks if str(block.get("text") or "").strip())
         raw = raw_by_page.get(probe.page_index) or {}
-        table_text, image_text = _expected_table_and_image_text(raw)
+        table_text = _expected_table_text(raw)
+        expected_rows, expected_columns = _shape(table_text)
+        found_rows, found_columns = _page_table_shape(blocks)
         reasons: list[str] = []
 
-        boundary = None if has_equation else word_boundary_ratio(probe.text, parsed)
+        boundary = word_boundary_ratio(probe.text, body_text, formula)
         if boundary is not None and boundary < MIN_WORD_BOUNDARY:
             reasons.append("word_glue")
-        recall = None if has_equation else text_recall(probe.text, parsed)
-        if recall is not None and recall < MIN_TEXT_RECALL:
+        recall = text_recall(probe.text, body_text, formula)
+        examples, missing_total = _missing_examples(probe.text, body_text, formula)
+        noise_budget = max(MIN_NOISE_TOKENS, int(len(_tokens(probe.text)) * NOISE_RATIO))
+        if examples or (recall is not None and recall < MIN_TEXT_RECALL and missing_total > noise_budget):
             reasons.append("text_loss")
-        table_recall = _token_recall(table_text, parsed) if table_text else None
-        if table_recall is not None and table_recall < MIN_TABLE_RECALL:
-            reasons.append("table_loss")
-        image_recall = _token_recall(image_text, parsed) if image_text else None
-        if image_recall is not None and image_recall < MIN_IMAGE_BODY_RECALL:
-            reasons.append("image_body_loss")
 
-        expected_rows, expected_columns = _shape(table_text)
-        page_rows, page_columns = _page_table_shape(blocks)
-        if expected_rows >= 2 and page_rows < max(2, int(expected_rows * MIN_TABLE_SHAPE)):
+        table_recall = None
+        if table_text:
+            table_tokens = _tokens(table_text)
+            body_tokens = "".join(_tokens(body_text))
+            if len(table_tokens) >= 5:
+                table_recall = sum(1 for token in table_tokens if token in body_tokens) / len(table_tokens)
+                if table_recall < MIN_TABLE_RECALL:
+                    reasons.append("table_loss")
+        if expected_rows >= 2 and found_rows < max(1, int(expected_rows * MIN_TABLE_SHAPE)):
             reasons.append("table_structure")
-        elif expected_columns >= 2 and page_columns < max(2, int(expected_columns * MIN_TABLE_SHAPE)):
+        elif expected_columns >= 2 and found_columns < 2:
             reasons.append("table_structure")
 
         if (
             boundary is None
             and recall is None
             and table_recall is None
-            and image_recall is None
             and not table_text
-            and not image_text
             and not reasons
         ):
             continue
@@ -459,7 +526,9 @@ def evaluate_fidelity(
                 word_boundary=boundary,
                 text_recall=recall,
                 table_recall=table_recall,
-                image_body_recall=image_recall,
+                table_rows=(expected_rows, found_rows),
+                table_columns=(expected_columns, found_columns),
+                missing_examples=tuple(examples),
                 reasons=tuple(reasons),
             )
         )
@@ -468,28 +537,89 @@ def evaluate_fidelity(
     counts = Counter(reason for page in results for reason in page.reasons)
     status = "not_applicable" if not results else ("failed" if failed else "passed")
     return DocumentFidelity(status, tuple(results), failed, len(results), dict(counts))
+
+
+def fidelity_rank(payload: Mapping[str, Any]) -> tuple[int, int, float]:
+    status = payload.get("status")
+    status_rank = 0 if status == "passed" else 1 if status == "not_applicable" else 2
+    failed = len(payload.get("failed_pages") or [])
+    score = float(payload.get("score") or 0.0)
+    return (status_rank, failed, -score)
+
+
+def choose_fidelity_candidate(fast: Mapping[str, Any], standard: Mapping[str, Any]) -> str:
+    return "standard" if fidelity_rank(standard) < fidelity_rank(fast) else "fast"
 ```
 
 - [ ] **Step 5: 运行测试确认通过**
 
 Run: `cd server && .venv/bin/python -m pytest tests/test_fidelity_metrics.py -q`
 
-Expected: PASS（9 passed）。
+Expected: PASS（8 passed）。若 `test_formula_block_does_not_hide_missing_body_sentence` 未触发，检查 `missing_examples` 与 `noise_budget`，不要放宽行级 40% 规则。
 
 - [ ] **Step 6: 提交**
 
 ```bash
 git add server/app/parsing/table_text.py server/app/parsing/fidelity.py server/tests/test_fidelity_metrics.py
-git commit -m "feat(fidelity37): add original-text fidelity metrics"
+git commit -m "feat(fidelity37): add table-aware original-text fidelity metrics"
 ```
 
-### Task 2：表格增益仲裁与图片图注门控
+### Task 2：适配器、图注门控与表格增益仲裁
 
 **Files:**
+- Modify: `server/app/parsing/mineru_adapter.py:156-243`
 - Modify: `server/app/parsing/pdf_router.py:515-518, 621-653`
+- Modify: `server/app/parsing/pdf.py:57-59`
+- Test: `server/tests/test_adapter_table_body.py`
 - Test: `server/tests/test_pdf_router.py`
+- Test: `server/tests/test_tiered_parsing_real.py`
 
 - [ ] **Step 1: 写失败测试**
+
+Create `server/tests/test_adapter_table_body.py`:
+
+```python
+from app.parsing.mineru_adapter import _block_records
+
+
+def _image(body: str, caption: str) -> dict:
+    return {
+        "type": "image",
+        "bbox": [0.05, 0.1, 0.95, 0.3],
+        "content": [
+            {"type": "image_caption", "bbox": [0.05, 0.09, 0.4, 0.1], "content": [{"type": "text", "content": caption}]},
+            {"type": "image_body", "bbox": [0.05, 0.1, 0.95, 0.3], "content": body},
+        ],
+    }
+
+
+def test_table_caption_image_body_becomes_table_body() -> None:
+    records = _block_records(_image("Model\nSpiking Neuron Network 1 4319.86", "Table 1. Model Fit Summaries."))
+    assert [record.native_type for record in records] == ["image_caption", "table_body"]
+    assert "Spiking Neuron Network" in records[1].text
+    assert "\n" in records[1].text
+
+
+def test_non_table_image_body_is_not_promoted() -> None:
+    records = _block_records(_image("a photograph of a maze with labels", "Figure 1. Maze."))
+    assert [record.native_type for record in records] == ["image_caption"]
+
+
+def test_table_html_keeps_rows_and_columns() -> None:
+    block = {
+        "type": "table",
+        "bbox": [0.05, 0.1, 0.95, 0.3],
+        "content": [
+            {"type": "table_caption", "content": [{"type": "text", "content": "Table 1. Fit."}]},
+            {
+                "type": "table_body",
+                "content": "<table><tr><td>Model</td><td>k</td></tr><tr><td>Spiking</td><td>1</td></tr></table>",
+            },
+        ],
+    }
+    table = next(record for record in _block_records(block) if record.native_type == "table_body")
+    assert table.text == "Model\tk\nSpiking\t1"
+```
 
 在 `server/tests/test_pdf_router.py` 末尾追加：
 
@@ -515,8 +645,8 @@ def _score(**overrides):
 
 
 def test_table_gain_with_none_recall_is_accepted() -> None:
-    original = _score(recall=0.8373, content_chars=2948, tables=0, nonempty_tables=0)
-    upgraded = _score(recall=None, content_chars=3279, tables=1, nonempty_tables=1, table_chars=343)
+    original = _score(recall=0.8373, content_chars=2948)
+    upgraded = _score(recall=None, content_chars=3200, tables=1, nonempty_tables=1, table_chars=300)
     decision = arbitrate(original, upgraded, ["low_text_recall"])
     assert decision.accepted
     assert decision.outcome == "kept_higher"
@@ -524,145 +654,29 @@ def test_table_gain_with_none_recall_is_accepted() -> None:
 
 def test_table_gain_with_content_loss_is_rejected() -> None:
     original = _score(recall=0.8373, content_chars=3000)
-    upgraded = _score(recall=None, content_chars=2500, tables=1, nonempty_tables=1, table_chars=343)
+    upgraded = _score(recall=None, content_chars=2500, tables=1, nonempty_tables=1, table_chars=300)
     assert not arbitrate(original, upgraded, ["low_text_recall"]).accepted
 
 
 def test_image_caption_with_table_label_is_a_table_caption() -> None:
     caption = GateBlock(native_type="image_caption", text="Table 1. Model Fit Summaries.", bbox=(0.1, 0.1, 0.9, 0.12))
-    reason = _table_gate_reason([caption])
-    assert reason == "table_caption_without_table"
+    assert _table_gate_reason([caption]) == "table_caption_without_table"
 
 
-def test_figure_caption_without_table_label_is_not_a_table_caption() -> None:
+def test_figure_caption_is_not_a_table_caption() -> None:
     caption = GateBlock(native_type="image_caption", text="Figure 2. Learning curves.", bbox=(0.1, 0.1, 0.9, 0.12))
     assert _table_gate_reason([caption]) is None
 ```
 
-需要把 `_table_gate_reason` 和 `PageScore` 加入现有 import（文件顶部已有 `arbitrate`、`GateBlock`，补 `PageScore, _table_gate_reason`）。
+测试文件顶部补 import：`PageScore, _table_gate_reason`。
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd server && .venv/bin/python -m pytest tests/test_pdf_router.py -q`
+Run: `cd server && .venv/bin/python -m pytest tests/test_adapter_table_body.py tests/test_pdf_router.py -q`
 
-Expected: FAIL：`test_table_gain_with_none_recall_is_accepted` 得到 `kept_lower`；`test_image_caption...` 得到 `None`。
+Expected: FAIL：image body 未提升；图注表格未识别；表格增益被拒。
 
-- [ ] **Step 3: 修改 `_is_table_caption`**
-
-```python
-def _is_table_caption(block: GateBlock) -> bool:
-    if block.native_type == "table_caption":
-        return True
-    if block.native_type in {"text", "image_caption", "chart_caption"}:
-        return len(block.text.strip()) <= 300 and bool(TABLE_CAPTION_TEXT.match(block.text.strip()))
-    return False
-```
-
-- [ ] **Step 4: 修改 `arbitrate` 的 recall 分支**
-
-在 `arbitrate` 的非结构分支开头、现有 `if original.recall is None or upgraded.recall is None:` 之前插入：
-
-```python
-    # A table page disables G1 in both tiers, so recall is None on both sides.
-    # Accept the upgrade only when it adds real table content without losing
-    # body text; this is the difference between "cheaper" and "faithful".
-    table_gain = (
-        upgraded.nonempty_tables > original.nonempty_tables
-        or upgraded.table_chars > original.table_chars + 20
-    )
-    if (
-        upgraded.recall is None
-        and table_gain
-        and upgraded.content_chars >= original.content_chars * 0.95
-        and upgraded.order_violations <= original.order_violations
-        and upgraded.bbox_invalid <= original.bbox_invalid
-    ):
-        return Arbitration(True, "kept_higher")
-```
-
-保留原有 `if original.recall is None or upgraded.recall is None: return Arbitration(False, "kept_lower")` 作为兜底。
-
-- [ ] **Step 5: 运行测试确认通过**
-
-Run: `cd server && .venv/bin/python -m pytest tests/test_pdf_router.py -q`
-
-Expected: PASS。
-
-- [ ] **Step 6: 提交**
-
-```bash
-git add server/app/parsing/pdf_router.py server/tests/test_pdf_router.py
-git commit -m "fix(fidelity37): accept table gains when recall is unavailable"
-```
-
-### Task 3：适配器保留图片中的表格正文
-
-**Files:**
-- Modify: `server/app/parsing/mineru_adapter.py:156-243`
-- Test: `server/tests/test_adapter_table_body.py`
-
-- [ ] **Step 1: 写失败测试**
-
-Create `server/tests/test_adapter_table_body.py`:
-
-```python
-from __future__ import annotations
-
-from app.parsing.mineru_adapter import _block_records
-
-
-def _image_block(body: str, caption: str = "Table 1. Model Fit Summaries.") -> dict:
-    return {
-        "type": "image",
-        "bbox": [0.05, 0.1, 0.95, 0.3],
-        "content": [
-            {"type": "image_caption", "bbox": [0.05, 0.09, 0.4, 0.1], "content": [{"type": "text", "content": caption}]},
-            {"type": "image_body", "bbox": [0.05, 0.1, 0.95, 0.3], "content": body},
-            {"type": "image_footnote", "bbox": [0.05, 0.3, 0.4, 0.31], "content": [{"type": "text", "content": "Note."}]},
-        ],
-    }
-
-
-def test_image_body_under_table_caption_becomes_table_body() -> None:
-    body = "Model\nSpiking Neuron Network 1 4319.86 4666.63\nBayes 0 6449.06 7052.62"
-    records = _block_records(_image_block(body))
-    assert [record.native_type for record in records] == ["image_caption", "table_body", "image_footnote"]
-    table = records[1]
-    assert "Spiking Neuron Network" in table.text
-    assert "\n" in table.text
-    assert table.bbox == [0.05, 0.1, 0.95, 0.3]
-
-
-def test_image_body_without_table_signal_is_not_promoted() -> None:
-    block = _image_block("a photograph of a maze", caption="Figure 1. Maze.")
-    records = _block_records(block)
-    assert [record.native_type for record in records] == ["image_caption", "image_footnote"]
-
-
-def test_table_body_html_keeps_rows_and_columns() -> None:
-    block = {
-        "type": "table",
-        "bbox": [0.05, 0.1, 0.95, 0.3],
-        "content": [
-            {"type": "table_caption", "content": [{"type": "text", "content": "Table 1. Fit."}]},
-            {
-                "type": "table_body",
-                "content": "<table><tr><td>Model</td><td>k</td></tr><tr><td>Spiking</td><td>1</td></tr></table>",
-            },
-        ],
-    }
-    records = _block_records(block)
-    table = next(record for record in records if record.native_type == "table_body")
-    assert table.text == "Model\tk\nSpiking\t1"
-```
-
-- [ ] **Step 2: 运行测试确认失败**
-
-Run: `cd server && .venv/bin/python -m pytest tests/test_adapter_table_body.py -q`
-
-Expected: FAIL：image body 被丢弃；HTML 表格被压成 `Model k Spiking 1`。
-
-- [ ] **Step 3: 引入共享表格工具并保留图片正文**
+- [ ] **Step 3: 适配器保留表格图注下的 image_body**
 
 在 `mineru_adapter.py` 顶部加入：
 
@@ -671,7 +685,7 @@ from .pdf_router import TABLE_CAPTION_TEXT
 from .table_text import html_table_text, looks_like_table_body
 ```
 
-把 `_block_records` 的 `image/chart` 分支替换为：
+把 `image/chart` 分支替换为：
 
 ```python
     if parent_type in {"image", "chart"}:
@@ -705,16 +719,12 @@ from .table_text import html_table_text, looks_like_table_body
         return records
 ```
 
-- [ ] **Step 4: 让 `table_body` 文本保留行列**
-
-修改 `_content_text` 中 table_body 分支：
+`_content_text` 的 table_body 分支和 `_table_body_text`：
 
 ```python
         if value.get("type") == "table_body" and isinstance(content, str):
             return html_table_text(content) if "<table" in content.lower() else content.strip()
 ```
-
-修改 `_table_body_text`：
 
 ```python
 def _table_body_text(child: Mapping[str, Any]) -> str:
@@ -724,168 +734,37 @@ def _table_body_text(child: Mapping[str, Any]) -> str:
     return _content_text(content)
 ```
 
-- [ ] **Step 5: 运行测试确认通过**
+- [ ] **Step 4: 门控与仲裁**
 
-Run: `cd server && .venv/bin/python -m pytest tests/test_adapter_table_body.py -q`
-
-Expected: PASS（3 passed）。
-
-- [ ] **Step 6: 提交**
-
-```bash
-git add server/app/parsing/mineru_adapter.py server/tests/test_adapter_table_body.py
-git commit -m "fix(fidelity37): keep table bodies embedded in image blocks"
-```
-
-### Task 4：保真门禁接入解析流程与标准回退
-
-**Files:**
-- Modify: `server/app/parsing/pdf_router.py:20-35, 36-76`（原因码）
-- Modify: `server/app/parsing/mineru_adapter.py:744-1216, 1303-1423`
-- Modify: `server/app/parsing/pdf.py:57-59`
-- Test: `server/tests/test_fidelity_fallback.py`
-- Test: `server/tests/test_tiered_parsing_real.py`
-
-- [ ] **Step 1: 写失败测试（候选选择）**
-
-Create `server/tests/test_fidelity_fallback.py`:
+`_is_table_caption`：
 
 ```python
-from app.parsing.fidelity import choose_fidelity_candidate, fidelity_rank
-
-
-def _report(status: str, failed: list[int], score: float) -> dict:
-    return {"status": status, "failed_pages": failed, "score": score}
-
-
-def test_pass_standard_beats_failed_fast() -> None:
-    fast = _report("failed", [5], 0.9)
-    standard = _report("passed", [], 1.0)
-    assert choose_fidelity_candidate(fast, standard) == "standard"
-
-
-def test_fast_stays_when_both_pass() -> None:
-    fast = _report("passed", [], 1.0)
-    standard = _report("passed", [], 1.0)
-    assert choose_fidelity_candidate(fast, standard) == "fast"
-
-
-def test_standard_wins_when_both_fail_but_fewer_pages() -> None:
-    fast = _report("failed", [3, 5, 8], 0.6)
-    standard = _report("failed", [5], 0.9)
-    assert choose_fidelity_candidate(fast, standard) == "standard"
-
-
-def test_rank_prefers_pass_then_fewer_failures() -> None:
-    assert fidelity_rank(_report("passed", [], 0.8)) < fidelity_rank(_report("failed", [], 1.0))
-    assert fidelity_rank(_report("failed", [1], 0.8)) < fidelity_rank(_report("failed", [1, 2], 1.0))
+def _is_table_caption(block: GateBlock) -> bool:
+    if block.native_type == "table_caption":
+        return True
+    if block.native_type in {"text", "image_caption", "chart_caption"}:
+        return len(block.text.strip()) <= 300 and bool(TABLE_CAPTION_TEXT.match(block.text.strip()))
+    return False
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
-
-Run: `cd server && .venv/bin/python -m pytest tests/test_fidelity_fallback.py -q`
-
-Expected: FAIL，`ImportError: cannot import name 'choose_fidelity_candidate'`。
-
-- [ ] **Step 3: 实现候选排序**
-
-在 `server/app/parsing/fidelity.py` 末尾加入：
+`arbitrate` 非结构分支在 `if original.recall is None or upgraded.recall is None:` 之前加入：
 
 ```python
-def fidelity_rank(payload: Mapping[str, Any]) -> tuple[int, int, float]:
-    """Lower is better: pass first, then fewer failed pages, then higher score."""
-    status = payload.get("status")
-    status_rank = 0 if status == "passed" else 1 if status == "not_applicable" else 2
-    failed = len(payload.get("failed_pages") or [])
-    score = float(payload.get("score") or 0.0)
-    return (status_rank, failed, -score)
-
-
-def choose_fidelity_candidate(fast: Mapping[str, Any], standard: Mapping[str, Any]) -> str:
-    """Return ``standard`` only when it is strictly better than ``fast``."""
-    return "standard" if fidelity_rank(standard) < fidelity_rank(fast) else "fast"
+    table_gain = (
+        upgraded.nonempty_tables > original.nonempty_tables
+        or upgraded.table_chars > original.table_chars + 20
+    )
+    if (
+        upgraded.recall is None
+        and table_gain
+        and upgraded.content_chars >= original.content_chars * 0.95
+        and upgraded.order_violations <= original.order_violations
+        and upgraded.bbox_invalid <= original.bbox_invalid
+    ):
+        return Arbitration(True, "kept_higher")
 ```
 
-Run: `cd server && .venv/bin/python -m pytest tests/test_fidelity_fallback.py -q`
-
-Expected: PASS（4 passed）。
-
-- [ ] **Step 4: 增加 fidelity 原因码**
-
-`pdf_router.py` 的 `REASON_CODES` 加入 `"fidelity_failed"`，`UNRESOLVED_REASONS` 加入 `"fidelity_failed"`；`documents_persist.py` 的 `_ROUTING_WARNING_CODES` 通过 `REASON_CODES` 自动获得，无需另改。
-
-- [ ] **Step 5: `_parse_tiered` 支持强制标准并写入 fidelity**
-
-在 `_parse_tiered` 签名加入 `force_standard: bool = False`。把开头的 plan 选择改成：
-
-```python
-    all_pages = list(range(page_count))
-    if force_standard:
-        classes = initial_plan(probes).page_classes if probes and not probe_failed else ()
-        plan = RoutePlan(
-            "standard",
-            tuple("standard" for _ in all_pages),
-            (RouteGroup(tuple(all_pages), "standard", "auto"),),
-            {},
-            classes,
-        )
-        warnings: dict[str, int] = {"forced_standard": 1}
-    elif probe_failed or not probes:
-        plan = RoutePlan(
-            "scan",
-            tuple("ocr" for _ in all_pages),
-            (RouteGroup(tuple(all_pages), "basic", "auto"),),
-            {},
-            (),
-        )
-        warnings = {"probe_failed": 1}
-    else:
-        plan = initial_plan(probes)
-        warnings = {}
-```
-
-在 `unresolved` 集合初始化之后、`readable` 计算之前加入（此时 `chosen_raw` 和 `final_route_list` 都已存在）：
-
-```python
-    from .fidelity import evaluate_fidelity
-
-    fidelity = evaluate_fidelity(pages, probes, chosen_raw, final_route_list)
-    routing["fidelity"] = fidelity.as_dict()
-    if fidelity.status == "failed":
-        unresolved.add("fidelity_failed")
-```
-
-注意 `chosen_raw` 已在函数上方定义为 `{page_index: state.raw ...}`；直接把该变量传入。不要在此之前引用 `unresolved`。
-
-- [ ] **Step 6: `parse_pdf_file` 增加一次标准回退**
-
-把 `_parse_tiered` 调用改成：
-
-```python
-        else:
-            pages, routes, routing, info = _parse_tiered(
-                probes, probe_failed, page_count, page_sizes, executor
-            )
-            fast_fidelity = routing.get("fidelity") or {}
-            if fast_fidelity.get("status") == "failed":
-                standard_pages, standard_routes, standard_routing, standard_info = _parse_tiered(
-                    probes, probe_failed, page_count, page_sizes, executor, force_standard=True
-                )
-                from .fidelity import choose_fidelity_candidate
-
-                if choose_fidelity_candidate(fast_fidelity, standard_routing.get("fidelity") or {}) == "standard":
-                    standard_routing.setdefault("fidelity", {})["fallback"] = "standard"
-                    pages, routes, routing, info = (
-                        standard_pages,
-                        standard_routes,
-                        standard_routing,
-                        standard_info,
-                    )
-```
-
-若快速结果没有 fidelity（不应发生），保持原结果。
-
-- [ ] **Step 7: 提升解析版本**
+- [ ] **Step 5: 版本与真实解析断言**
 
 `server/app/parsing/pdf.py`：
 
@@ -893,251 +772,167 @@ Expected: PASS（4 passed）。
 PARSER_VERSION = "4.2.3-adapter-6"
 ```
 
-`PARSER_MAJOR` 保持 `3`，避免证据主版本整体失效。
-
-- [ ] **Step 8: 给真实解析测试加断言**
-
 在 `server/tests/test_tiered_parsing_real.py` 追加：
 
 ```python
 def test_p1_page_six_keeps_the_image_table_body(papers: dict[str, dict]) -> None:
     page = papers["P1"]["pages"][5]
-    assert papers["P1"]["routing"]["fidelity"]["status"] == "passed"
-    tables = [block for block in page["blocks"] if block["block_type"] == "table" and block["text"].strip()]
-    assert tables, [(block["block_type"], block["text"][:60]) for block in page["blocks"]]
+    tables = [block for block in page["blocks"] if block["kind"] == "table" and block["text"].strip()]
+    assert tables, [(block["block_type"], block["kind"], block["text"][:60]) for block in page["blocks"]]
     table_text = "\n".join(block["text"] for block in tables)
     assert "Spiking Neuron Network" in table_text
     assert "\t" in table_text
-    assert len(table_text) >= 300
-    routes = {entry["page_index"]: entry for entry in papers["P1"]["routing"]["pages"]}
-    assert routes[5]["route"] in {"native", "structured"}
+    assert papers["P1"]["routing"]["fidelity"]["status"] == "passed"
 ```
 
-- [ ] **Step 9: 运行真实解析测试**
+- [ ] **Step 6: 运行测试**
 
-Run: `cd server && .venv/bin/python -m pytest tests/test_tiered_parsing_real.py -q`
+Run: `cd server && .venv/bin/python -m pytest tests/test_adapter_table_body.py tests/test_pdf_router.py tests/test_tiered_parsing_real.py -q`
 
-Expected: PASS。若 P1 第 6 页仍无 table block，回到 Task 3 检查 `_block_records`；若 fidelity failed，先看 `routing["fidelity"]["pages"][0]["reasons"]`，不要放宽阈值。
+Expected: PASS。P1 第 6 页出现 `kind=="table"` 且含 tab 的表格块；不要求固定行数/列数。
 
-- [ ] **Step 10: 提交**
+- [ ] **Step 7: 提交**
 
 ```bash
-git add server/app/parsing/pdf_router.py server/app/parsing/mineru_adapter.py server/app/parsing/pdf.py server/tests/test_fidelity_fallback.py server/tests/test_tiered_parsing_real.py
-git commit -m "feat(fidelity37): gate parses on original-text fidelity with standard fallback"
+git add server/app/parsing/mineru_adapter.py server/app/parsing/pdf_router.py server/app/parsing/pdf.py server/tests/test_adapter_table_body.py server/tests/test_pdf_router.py server/tests/test_tiered_parsing_real.py
+git commit -m "fix(fidelity37): keep table image bodies and accept table gains"
 ```
 
-### Task 5：拒绝未过门禁的新解析，保留旧结果
+### Task 3：`--check` 正文 golden（片段与 cell 序列）
 
 **Files:**
-- Modify: `server/app/services/documents_persist.py:50-58, 204-257, 811-825`
-- Test: `server/tests/test_fidelity_rejection.py`
+- Create: `scripts/original_fidelity.py`
+- Create: `fixtures/expected/original_fidelity_golden.json`
+- Test: `server/tests/test_original_fidelity.py`
 
-- [ ] **Step 1: 写失败测试**
+- [ ] **Step 1: 写 golden 初始文件**
 
-Create `server/tests/test_fidelity_rejection.py`:
+Create `fixtures/expected/original_fidelity_golden.json`（片段人工选取；`observed` 由 `--write-golden` 填充）：
+
+```json
+{
+  "schema_version": "1.0",
+  "provenance": {
+    "reviewed": false,
+    "parser_version": "4.2.3-adapter-6",
+    "note": "fragments and table cell rows are manually selected from the public PDFs; observed metrics are filled by --write-golden"
+  },
+  "documents": {
+    "P1_delayed_sparse_feedback.pdf": {
+      "pages": [
+        {"page_index": 0, "fragments": ["Human and Machine Learning in Non-Markovian Decision Making", "RESEARCH ARTICLE"]},
+        {"page_index": 5, "fragments": ["Table 1. Model Fit Summaries.", "Spiking Neuron Network", "Bayes"]}
+      ],
+      "table_cells": [
+        {"page_index": 5, "rows": [["Model", "k", "RSS 1", "RSS 2", "AICc 1", "AICc 2"], ["Spiking Neuron Network", "1", "4319.86", "4666.63", "37.14", "37.53"]]}
+      ],
+      "gates": {"word_boundary": 0.98, "text_recall": 0.97, "table_recall": 0.98}
+    },
+    "P2_generic_feedback_children.pdf": {
+      "pages": [
+        {"page_index": 0, "fragments": ["Effects of Generic versus Non-Generic Feedback on", "Motor Learning in Children"]},
+        {"page_index": 1, "fragments": ["those participants who performed the task"]}
+      ],
+      "table_cells": [],
+      "gates": {"word_boundary": 0.98, "text_recall": 0.97, "table_recall": 0.98}
+    },
+    "P3_deferred_feedback_category_learning.pdf": {
+      "pages": [
+        {"page_index": 0, "fragments": ["PLOS ONE", "Deferred feedback effects on category learning"]}
+      ],
+      "table_cells": [],
+      "gates": {"word_boundary": 0.98, "text_recall": 0.97, "table_recall": 0.98}
+    },
+    "P4_podcast_driving_retention.pdf": {
+      "pages": [
+        {"page_index": 0, "fragments": ["PLOS One", "OPEN ACCESS"]},
+        {"page_index": 8, "fragments": ["Limitations and future directions"]}
+      ],
+      "table_cells": [],
+      "gates": {"word_boundary": 0.98, "text_recall": 0.97, "table_recall": 0.98}
+    },
+    "P5_vr_simulator_feedback.pdf": {
+      "pages": [
+        {"page_index": 0, "fragments": ["RESEARCH ARTICLE", "3D stereopsis"]},
+        {"page_index": 5, "fragments": ["Stereo rendering"]}
+      ],
+      "table_cells": [],
+      "gates": {"word_boundary": 0.98, "text_recall": 0.97, "table_recall": 0.98}
+    },
+    "P6_feedback_feedforward_scoping.pdf": {
+      "pages": [
+        {"page_index": 0, "fragments": ["PLOS One", "OPEN ACCESS"]},
+        {"page_index": 8, "fragments": ["3555 records were excluded"]}
+      ],
+      "table_cells": [],
+      "gates": {"word_boundary": 0.98, "text_recall": 0.97, "table_recall": 0.98}
+    },
+    "spaced_two_tables.pdf": {
+      "pages": [
+        {"page_index": 0, "fragments": ["Intro paragraph before the tables.", "MIDDLE BODY PARAGRAPH"]}
+      ],
+      "table_cells": [],
+      "gates": {"word_boundary": 0.98, "text_recall": 0.97, "table_recall": 0.98}
+    }
+  }
+}
+```
+
+P6 表格页片段以实际 `--check` 结果为准；如果某片段在公开 PDF 中不存在，修正片段后重新人工核对，不要绕过 golden。
+
+- [ ] **Step 2: 写失败测试**
+
+Create `server/tests/test_original_fidelity.py`:
 
 ```python
 from __future__ import annotations
 
+import json
 import pathlib
+import subprocess
+import sys
 
-import pytest
-from sqlalchemy import select
-
-from app.config import Settings
-from app.db import Database
-from app.errors import CoScienceError
-from app.models import Base, Document, Page, ParseRun, Project
-from app.services import documents_persist
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+GOLDEN = ROOT / "fixtures/expected/original_fidelity_golden.json"
 
 
-def test_failed_fidelity_does_not_replace_the_previous_parse(tmp_path: pathlib.Path, monkeypatch) -> None:
-    settings = Settings(mode="mock", data_dir=tmp_path / "data", log_dir=tmp_path / "logs")
-    db = Database(settings)
-    Base.metadata.create_all(db.engine)
-    with db.session() as session:
-        session.add(Project(id="prj_fidelity", name="保真测试", research_direction="解析"))
-        session.flush()
-        document = Document(
-            id="doc_fidelity",
-            project_id="prj_fidelity",
-            paper_no="P1",
-            title="旧解析",
-            file_sha256="hash",
-            stored_path="synthetic.pdf",
-            page_count=1,
-            status="ready",
-            quality="good",
-        )
-        session.add(document)
-        session.flush()
-        run = ParseRun(
-            id="pr_old",
-            document_id=document.id,
-            status="succeeded",
-            parser_version="4.2.3-adapter-5",
-        )
-        session.add(run)
-        session.flush()
-        session.add(
-            Page(
-                id="pg_old",
-                document_id=document.id,
-                parse_run_id=run.id,
-                pdf_page_index=0,
-                width=600,
-                height=800,
-                text="旧正文",
-            )
-        )
-        session.commit()
+def test_golden_is_manual_fragments_not_full_text() -> None:
+    payload = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    p1 = payload["documents"]["P1_delayed_sparse_feedback.pdf"]
+    assert p1["pages"][1]["fragments"]
+    assert p1["table_cells"][0]["rows"][0][0] == "Model"
+    serialized = json.dumps(payload, ensure_ascii=False)
+    assert "RESEARCH ARTICLE" in serialized
+    assert "/Users/" not in serialized
 
-    failed = {
-        "page_count": 1,
-        "quality": "low",
-        "parser_version": "4.2.3-adapter-6",
-        "routing": {
-            "version": "tiered-1",
-            "document_route": "native",
-            "page_routes": ["native"],
-            "fidelity": {"status": "failed", "score": 0.0, "failed_pages": [0], "reason_counts": {"table_loss": 1}},
-        },
-        "pages": [{"page_index": 0, "width": 600, "height": 800, "text": "新正文", "blocks": []}],
-    }
-    monkeypatch.setattr(documents_persist, "parse_sync", lambda path: failed)
-    monkeypatch.setattr(
-        documents_persist,
-        "document_path",
-        lambda session, settings, document_id: pathlib.Path("/tmp/synthetic.pdf"),
+
+def test_check_mode_passes_without_rewriting_golden() -> None:
+    before = GOLDEN.read_bytes()
+    result = subprocess.run(
+        [sys.executable, "scripts/original_fidelity.py", "--check"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
     )
-
-    with db.session() as session:
-        with pytest.raises(CoScienceError) as caught:
-            documents_persist.parse_document(session, settings, "doc_fidelity")
-        assert caught.value.code == "PARSE_FIDELITY_FAILED"
-        session.commit()
-        runs = session.execute(select(ParseRun).where(ParseRun.document_id == "doc_fidelity")).scalars().all()
-        assert [row.status for row in runs] == ["succeeded"]
-        page = session.execute(select(Page).where(Page.document_id == "doc_fidelity")).scalars().one()
-        assert page.text == "旧正文"
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert GOLDEN.read_bytes() == before
 ```
 
-该测试自己创建数据库，不使用不存在的 `db`/`settings` fixture；`Settings`/`Database`/`Base` 的用法与 `server/tests/test_parse_migration.py:115-116` 一致。
+- [ ] **Step 3: 运行测试确认失败**
 
-- [ ] **Step 2: 运行测试确认失败**
+Run: `cd server && .venv/bin/python -m pytest tests/test_original_fidelity.py -q`
 
-Run: `cd server && .venv/bin/python -m pytest tests/test_fidelity_rejection.py -q`
+Expected: FAIL，`scripts/original_fidelity.py` 不存在。
 
-Expected: FAIL：新解析被写入，旧 Page 被替换或异常未抛出。
-
-- [ ] **Step 3: 在 `parse_document` 中拒绝失败结果**
-
-```python
-def parse_document(session: Session, settings: Settings, document_id: str, run_id: str | None = None) -> dict[str, Any]:
-    path = document_path(session, settings, document_id)
-    try:
-        parsed = parse_sync(path)
-    except PermissionError as exc:
-        mark_parse_failed(session, document_id, "PDF_ENCRYPTED")
-        raise CoScienceError("PDF_ENCRYPTED", scope={"document_id": document_id}) from exc
-    except ValueError as exc:
-        mark_parse_failed(session, document_id, "PDF_CORRUPTED")
-        raise CoScienceError("PDF_CORRUPTED", detail={"reason": str(exc)[:120]}, scope={"document_id": document_id}) from exc
-
-    fidelity = (parsed.get("routing") or {}).get("fidelity") or {}
-    if fidelity.get("status") == "failed":
-        mark_parse_failed(session, document_id, "PARSE_FIDELITY_FAILED")
-        raise CoScienceError(
-            "PARSE_FIDELITY_FAILED",
-            message="新解析未通过原文保真门禁，已保留上一次可用结果；原 PDF 仍可阅读。",
-            scope={"document_id": document_id},
-            detail={
-                "failed_pages": list(fidelity.get("failed_pages") or [])[:10],
-                "reason_counts": dict(fidelity.get("reason_counts") or {}),
-            },
-        )
-
-    result = persist_parse(session, settings, document_id, parsed, run_id=run_id)
-    if parsed.get("quality") == "no_text_layer":
-        result["warning"] = {"code": "PDF_NO_TEXT_LAYER", "message": "该 PDF 无文本层，已降级为仅可人工翻阅。"}
-    return result
-```
-
-- [ ] **Step 4: 增加失败质量映射与 routing 白名单**
-
-`_FAILED_QUALITY_BY_CODE` 加入：
-
-```python
-_FAILED_QUALITY_BY_CODE = {
-    "PDF_CORRUPTED": "corrupted",
-    "PDF_ENCRYPTED": "encrypted",
-    "PARSE_FIDELITY_FAILED": "low",
-}
-```
-
-`_sanitize_routing` 在 `pages` 之后加入 fidelity 白名单（只保留指标，不保留正文）：
-
-```python
-    raw_fidelity = routing.get("fidelity")
-    if isinstance(raw_fidelity, Mapping):
-        status = raw_fidelity.get("status")
-        if status in {"passed", "failed", "not_applicable"}:
-            reason_counts = {
-                str(key): number
-                for key, value in (raw_fidelity.get("reason_counts") or {}).items()
-                if isinstance(key, str) and key in REASON_CODES and (number := _routing_int(value)) is not None
-            }
-            failed_pages = [
-                page_index
-                for value in (raw_fidelity.get("failed_pages") or [])
-                if (page_index := _routing_int(value)) is not None
-            ][:50]
-            clean["fidelity"] = {
-                "status": status,
-                "score": _routing_float(raw_fidelity.get("score")) or 0.0,
-                "source_pages": _routing_int(raw_fidelity.get("source_pages")) or 0,
-                "failed_pages": failed_pages,
-                "reason_counts": reason_counts,
-                "truncated": bool(raw_fidelity.get("truncated")),
-            }
-            fallback = raw_fidelity.get("fallback")
-            if fallback == "standard":
-                clean["fidelity"]["fallback"] = "standard"
-```
-
-`documents_persist.py` 顶部已导入 `REASON_CODES`（`from ..parsing.pdf_router import DOCUMENT_ROUTE_VALUES, REASON_CODES, ROUTE_VALUES`），不需要新增 import。
-
-- [ ] **Step 5: 运行测试确认通过**
-
-Run: `cd server && .venv/bin/python -m pytest tests/test_fidelity_rejection.py tests/test_parse_diagnostics.py -q`
-
-Expected: PASS。旧 Page 仍为“旧正文”，ParseRun 只有旧的 succeeded，文档状态为 failed（旧内容仍可读）。
-
-- [ ] **Step 6: 提交**
-
-```bash
-git add server/app/services/documents_persist.py server/tests/test_fidelity_rejection.py
-git commit -m "fix(fidelity37): keep the previous parse when fidelity fails"
-```
-
-### Task 6：正文 golden 与公开语料回归
-
-**Files:**
-- Create: `scripts/original_fidelity.py`
-- Create: `fixtures/expected/original_fidelity_golden.json`（由脚本生成）
-- Create: `server/tests/test_original_fidelity.py`
-
-- [ ] **Step 1: 写 golden 生成脚本**
-
-Create `scripts/original_fidelity.py`:
+- [ ] **Step 4: 写 `scripts/original_fidelity.py`**
 
 ```python
 #!/usr/bin/env python3
-"""Freeze and compare original-text fidelity for public fixtures (FIDELITY37).
+"""Check or explicitly rewrite original-text fidelity golden (FIDELITY37).
 
-Public fixtures only. Private PDFs are passed explicitly with ``--documents``
-and written to ``artifacts/`` (gitignored); the committed golden never contains
-a private path or text.
+Default ``--check`` never writes the golden. ``--write-golden`` is a deliberate
+manual operation after reviewing the public PDF fragments and table cells.
+Private PDFs are passed with ``--documents`` and only write under ``artifacts/``.
 """
 
 from __future__ import annotations
@@ -1148,7 +943,9 @@ import hashlib
 import json
 import pathlib
 import platform
+import re
 import sys
+from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SERVER = ROOT / "server"
@@ -1167,168 +964,506 @@ def _sha256(path: pathlib.Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _document(path: pathlib.Path) -> dict:
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def _public_paths() -> list[pathlib.Path]:
+    entries = json.loads(SOURCES.read_text(encoding="utf-8"))["papers"]
+    return [OPEN / entry["file"] for entry in entries] + [CONTROLLED]
+
+
+def _check_document(path: pathlib.Path, spec: dict[str, Any]) -> list[str]:
+    failures: list[str] = []
     parsed = parse_pdf_file(str(path))
+    fidelity = parsed["routing"].get("fidelity") or {}
+    if fidelity.get("status") != "passed":
+        failures.append(f"{path.name} fidelity status: {fidelity.get('status')} {fidelity.get('reason_counts')}")
+    pages = {int(page["page_index"]): page for page in parsed["pages"]}
+    for page_spec in spec.get("pages", []):
+        page = pages.get(int(page_spec["page_index"]))
+        text = _norm("\n".join(str(block.get("text") or "") for block in (page or {}).get("blocks", [])))
+        for fragment in page_spec.get("fragments", []):
+            if _norm(fragment) not in text:
+                failures.append(f"{path.name} page {page_spec['page_index']} missing fragment: {fragment}")
+    for table_spec in spec.get("table_cells", []):
+        page = pages.get(int(table_spec["page_index"]))
+        rows = [
+            [cell for cell in str(block.get("text") or "").split("\t")]
+            for block in (page or {}).get("blocks", [])
+            if block.get("kind") == "table"
+        ]
+        for expected in table_spec.get("rows", []):
+            if not any(len(row) >= len(expected) and row[: len(expected)] == expected for row in rows):
+                failures.append(f"{path.name} page {table_spec['page_index']} missing table row: {expected}")
+    return failures
+
+
+def _check(paths: list[pathlib.Path], golden: dict[str, Any]) -> dict[str, Any]:
+    results: list[dict[str, Any]] = []
+    for path in paths:
+        spec = golden["documents"].get(path.name)
+        if spec is None:
+            results.append({"file": path.name, "ok": False, "failures": ["not in golden"]})
+            continue
+        failures = _check_document(path, spec)
+        results.append({"file": path.name, "sha256": _sha256(path), "ok": not failures, "failures": failures})
     return {
-        "file": path.name,
-        "sha256": _sha256(path),
-        "parser_version": parsed["parser_version"],
-        "fidelity": parsed["routing"].get("fidelity") or {},
-        "pages": [
-            {
-                "page_index": page["page_index"],
-                "text_source": page["text_source"],
-                "blocks": [
-                    {
-                        "block_no": block["block_no"],
-                        "reading_order": block["reading_order"],
-                        "block_type": block["block_type"],
-                        "bbox": block["bbox"],
-                        "text": block["text"],
-                    }
-                    for block in page["blocks"]
-                ],
-            }
-            for page in parsed["pages"]
-        ],
+        "generated_at_utc": dt.datetime.now(dt.UTC).isoformat().replace("+00:00", "Z"),
+        "mode": "check",
+        "ok": all(item["ok"] for item in results),
+        "documents": results,
     }
+
+
+def _write(paths: list[pathlib.Path], golden: dict[str, Any]) -> dict[str, Any]:
+    observed: dict[str, Any] = {}
+    for path in paths:
+        parsed = parse_pdf_file(str(path))
+        observed[path.name] = {
+            "sha256": _sha256(path),
+            "fidelity": parsed["routing"].get("fidelity") or {},
+        }
+    golden["provenance"] = {
+        "reviewed": True,
+        "generated_at_utc": dt.datetime.now(dt.UTC).isoformat().replace("+00:00", "Z"),
+        "generator": "scripts/original_fidelity.py --write-golden",
+        "parser_version": "4.2.3-adapter-6",
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+    }
+    golden["observed"] = observed
+    return golden
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--documents", nargs="*", default=[], help="本机私有 PDF；输出到 artifacts/")
-    parser.add_argument("--output", default=str(GOLDEN))
-    parser.add_argument("--private-output", default=str(ROOT / "artifacts/original-fidelity-private.json"))
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--write-golden", action="store_true")
+    parser.add_argument("--documents", nargs="*", default=[])
+    parser.add_argument("--output", default=str(ROOT / "artifacts/original-fidelity-check.json"))
     args = parser.parse_args()
 
-    public = [OPEN / entry["file"] for entry in json.loads(SOURCES.read_text(encoding="utf-8"))["papers"]]
-    public.append(CONTROLLED)
-    payload = {
-        "schema_version": "1.0",
-        "provenance": {
-            "generated_at_utc": dt.datetime.now(dt.UTC).isoformat().replace("+00:00", "Z"),
-            "generator": "scripts/original_fidelity.py",
-            "command": "python3 scripts/original_fidelity.py",
-            "python": platform.python_version(),
-            "platform": platform.platform(),
-        },
-        "documents": {path.name: _document(path) for path in public},
-    }
-    output = pathlib.Path(args.output)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"wrote {output} ({output.stat().st_size} bytes)")
-
+    if args.write_golden and args.documents:
+        print("--write-golden 不能用于私有 --documents", file=sys.stderr)
+        return 2
     if args.documents:
-        private = {
-            "schema_version": "1.0",
-            "private": True,
-            "documents": {pathlib.Path(path).name: _document(pathlib.Path(path)) for path in args.documents},
-        }
-        target = pathlib.Path(args.private_output)
+        documents: dict[str, Any] = {}
+        for item in args.documents:
+            path = pathlib.Path(item)
+            parsed = parse_pdf_file(str(path))
+            documents[path.name] = {
+                "sha256": _sha256(path),
+                "parser_version": parsed.get("parser_version"),
+                "page_count": parsed.get("page_count"),
+                "fidelity": parsed["routing"].get("fidelity") or {},
+            }
+        payload = {"private": True, "documents": documents}
+        target = pathlib.Path(args.output)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(private, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print(f"wrote {target} (private; do not commit)")
-    return 0
+        target.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"private report written to {target}")
+        return 0
+
+    golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    paths = _public_paths()
+    if args.write_golden:
+        GOLDEN.write_text(json.dumps(_write(paths, golden), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"updated {GOLDEN}")
+        return 0
+
+    report = _check(paths, golden)
+    target = pathlib.Path(args.output)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"ok": report["ok"], "documents": len(report["documents"])}, ensure_ascii=False))
+    return 0 if report["ok"] else 1
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
 ```
 
-- [ ] **Step 2: 写失败测试**
+- [ ] **Step 5: 填 observed（手动核对后）**
 
-Create `server/tests/test_original_fidelity.py`:
+先人工打开公开 PDF 核对 golden 片段/cell；然后：
+
+```bash
+python3 scripts/original_fidelity.py --write-golden
+python3 scripts/original_fidelity.py --check
+```
+
+Expected: `--write-golden` 只写 `observed`/provenance，不改 `fragments`/`table_cells`；`--check` 返回 `ok: true`。Task 19 不得再次执行 `--write-golden`。
+
+- [ ] **Step 6: 运行测试确认通过**
+
+Run: `cd server && .venv/bin/python -m pytest tests/test_original_fidelity.py -q`
+
+Expected: PASS（2 passed）。
+
+- [ ] **Step 7: 提交**
+
+```bash
+git add scripts/original_fidelity.py fixtures/expected/original_fidelity_golden.json server/tests/test_original_fidelity.py
+git commit -m "test(fidelity37): add read-only fragment and table-cell golden"
+```
+
+### Task 4：保真门禁、标准回退与失败持久化语义
+
+**Files:**
+- Modify: `server/app/parsing/pdf_router.py`（原因码）
+- Modify: `server/app/parsing/mineru_adapter.py:744-1216, 1303-1423`
+- Modify: `server/app/services/documents_persist.py:435-825`
+- Test: `server/tests/test_fidelity_fallback.py`
+- Test: `server/tests/test_fidelity_rejection.py`
+
+- [ ] **Step 1: 写失败测试**
+
+Create `server/tests/test_fidelity_fallback.py`:
+
+```python
+from app.parsing.fidelity import choose_fidelity_candidate
+
+
+def _report(status: str, failed: list[int], score: float) -> dict:
+    return {"status": status, "failed_pages": failed, "score": score}
+
+
+def test_standard_is_chosen_only_when_better() -> None:
+    assert choose_fidelity_candidate(_report("failed", [5], 0.9), _report("passed", [], 1.0)) == "standard"
+    assert choose_fidelity_candidate(_report("passed", [], 1.0), _report("passed", [], 1.0)) == "fast"
+    assert choose_fidelity_candidate(_report("failed", [3, 5], 0.6), _report("failed", [5], 0.9)) == "standard"
+```
+
+`server/tests/test_fidelity_rejection.py`：
 
 ```python
 from __future__ import annotations
 
-import json
 import pathlib
 
-from app.parsing.mineru_adapter import parse_pdf_file
+import pytest
+from sqlalchemy import select
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
-GOLDEN = ROOT / "fixtures/expected/original_fidelity_golden.json"
-P1 = ROOT / "fixtures/open-papers/P1_delayed_sparse_feedback.pdf"
-
-
-def test_p1_parser_output_matches_frozen_block_text() -> None:
-    parsed = parse_pdf_file(str(P1))
-    golden = json.loads(GOLDEN.read_text(encoding="utf-8"))["documents"]["P1_delayed_sparse_feedback.pdf"]
-    assert [block["text"] for page in parsed["pages"] for block in page["blocks"]] == [
-        block["text"] for page in golden["pages"] for block in page["blocks"]
-    ]
+from app.config import Settings
+from app.db import Database
+from app.errors import CoScienceError
+from app.models import Annotation, Base, Block, Document, Evidence, Page, ParseRun, Project
+from app.services import documents_persist
+from app.services.documents_query import page_payload
 
 
-def test_golden_contains_block_text_and_fidelity() -> None:
-    assert GOLDEN.is_file(), "run: python3 scripts/original_fidelity.py"
-    payload = json.loads(GOLDEN.read_text(encoding="utf-8"))
-    assert payload["schema_version"] == "1.0"
-    p1 = payload["documents"]["P1_delayed_sparse_feedback.pdf"]
-    assert p1["fidelity"]["status"] == "passed"
-    page = p1["pages"][5]
-    tables = [block for block in page["blocks"] if block["block_type"] == "table" and block["text"].strip()]
-    assert tables, "P1 page 6 must keep the image table body"
-    assert "Spiking Neuron Network" in "\n".join(block["text"] for block in tables)
-    assert any("\t" in block["text"] for block in tables)
+def _seed(tmp_path: pathlib.Path) -> tuple[Settings, Database]:
+    settings = Settings(mode="mock", data_dir=tmp_path / "data", log_dir=tmp_path / "logs")
+    db = Database(settings)
+    Base.metadata.create_all(db.engine)
+    with db.session() as session:
+        session.add(Project(id="prj_fid", name="保真", research_direction="解析"))
+        session.flush()
+        session.add(
+            Document(
+                id="doc_fid",
+                project_id="prj_fid",
+                paper_no="P1",
+                title="旧解析",
+                file_sha256="hash",
+                stored_path="synthetic.pdf",
+                page_count=1,
+                status="ready",
+                quality="good",
+            )
+        )
+        session.flush()
+        session.add(ParseRun(id="pr_old", document_id="doc_fid", status="succeeded", parser_version="4.2.3-adapter-5"))
+        session.flush()
+        session.add(Page(id="pg_old", document_id="doc_fid", parse_run_id="pr_old", pdf_page_index=0, text="旧正文"))
+        session.flush()
+        session.add(
+            Block(
+                id="blk_old",
+                document_id="doc_fid",
+                page_id="pg_old",
+                page_index=0,
+                block_no=0,
+                reading_order=0,
+                kind="text",
+                section="body",
+                indexed=True,
+                text="旧正文",
+            )
+        )
+        session.flush()
+        session.add(
+            Evidence(
+                id="ev_old",
+                project_id="prj_fid",
+                document_id="doc_fid",
+                block_id="blk_old",
+                page_id="pg_old",
+                page_index=0,
+                quote_raw="旧正文",
+                quote_norm="旧正文",
+                quote_hash="old-hash",
+                bbox_json=[0.1, 0.1, 0.9, 0.2],
+                parser_version="4.2.3-adapter-5",
+                state="active",
+            )
+        )
+        session.add(
+            Annotation(
+                id="ann_old",
+                project_id="prj_fid",
+                document_id="doc_fid",
+                evidence_id="ev_old",
+                kind="support",
+                comment="旧批注",
+                quote="旧正文",
+                locator_json={"page_index": 0},
+            )
+        )
+        session.commit()
+    return settings, db
 
 
-def test_golden_has_no_private_paths() -> None:
-    payload = json.loads(GOLDEN.read_text(encoding="utf-8"))
-    serialized = json.dumps(payload, ensure_ascii=False)
-    assert "/Users/" not in serialized
-    assert "Library/Application Support" not in serialized
+def test_evidence_id_collision_is_rejected_before_overwriting(tmp_path: pathlib.Path, monkeypatch) -> None:
+    settings, db = _seed(tmp_path)
+    monkeypatch.setattr(documents_persist, "build_evidence_id", lambda *args, **kwargs: "ev_old")
+    parsed = {
+        "page_count": 1,
+        "quality": "good",
+        "parser_name": "mineru",
+        "parser_version": "4.2.3-adapter-6",
+        "text_layer_ratio": 1.0,
+        "pages": [
+            {
+                "page_index": 0,
+                "width": 600,
+                "height": 800,
+                "rotation": 0,
+                "text": "新正文",
+                "text_source": "mineru_native",
+                "blocks": [
+                    {"block_no": 0, "reading_order": 0, "kind": "text", "block_type": "body", "bbox": [0.1, 0.1, 0.9, 0.2], "text": "新正文", "section": "body", "indexed": True, "char_start": 0, "char_end": 3}
+                ],
+            }
+        ],
+    }
+    with db.session() as session:
+        with pytest.raises(CoScienceError) as caught:
+            documents_persist.persist_parse(session, settings, "doc_fid", parsed)
+        assert caught.value.code == "EVIDENCE_ID_COLLISION"
+        session.rollback()
+    with db.session() as session:
+        evidence = session.get(Evidence, "ev_old")
+        assert evidence is not None and evidence.quote_raw == "旧正文"
+
+
+def test_fidelity_failure_keeps_old_parse_and_does_not_mark_document_failed(tmp_path: pathlib.Path, monkeypatch) -> None:
+    settings, db = _seed(tmp_path)
+    failed = {
+        "page_count": 1,
+        "quality": "low",
+        "parser_version": "4.2.3-adapter-6",
+        "routing": {
+            "version": "tiered-1",
+            "document_route": "native",
+            "page_routes": ["native"],
+            "fidelity": {"status": "failed", "score": 0.0, "failed_pages": [0], "reason_counts": {"table_loss": 1}},
+        },
+        "pages": [{"page_index": 0, "width": 600, "height": 800, "text": "新正文", "blocks": []}],
+    }
+    monkeypatch.setattr(documents_persist, "parse_sync", lambda path: failed)
+    monkeypatch.setattr(
+        documents_persist,
+        "document_path",
+        lambda session, settings, document_id: pathlib.Path("/tmp/synthetic.pdf"),
+    )
+    with db.session() as session:
+        with pytest.raises(CoScienceError) as caught:
+            documents_persist.parse_document(session, settings, "doc_fid")
+        assert caught.value.code == "PARSE_FIDELITY_FAILED"
+        session.commit()
+    with db.session() as session:
+        document = session.get(Document, "doc_fid")
+        assert document is not None and document.status == "ready"
+        runs = session.execute(select(ParseRun).where(ParseRun.document_id == "doc_fid")).scalars().all()
+        assert [row.status for row in runs] == ["succeeded"]
+        page = session.execute(select(Page).where(Page.document_id == "doc_fid")).scalars().one()
+        assert page.text == "旧正文"
+        payload = page_payload(session, "doc_fid", 0)
+        assert payload["blocks"][0]["text"] == "旧正文"
+        assert payload["evidence"][0]["quote"] == "旧正文"
+        assert session.get(Annotation, "ann_old") is not None
 ```
 
-- [ ] **Step 3: 运行测试确认失败**
+- [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd server && .venv/bin/python -m pytest tests/test_original_fidelity.py -q`
+Run: `cd server && .venv/bin/python -m pytest tests/test_fidelity_fallback.py tests/test_fidelity_rejection.py -q`
 
-Expected: FAIL，`AssertionError: run: python3 scripts/original_fidelity.py`。
+Expected: FAIL：`choose_fidelity_candidate` 已存在但 rejection 尚未改。
 
-- [ ] **Step 4: 生成 golden**
+- [ ] **Step 3: 增加原因码与 `_parse_tiered` 门禁**
 
-Run: `python3 scripts/original_fidelity.py`
+`pdf_router.py` 的 `REASON_CODES` 和 `UNRESOLVED_REASONS` 加入 `"fidelity_failed"`。
 
-Expected: 输出 `wrote fixtures/expected/original_fidelity_golden.json`；若 P1 第 6 页无表格，脚本仍会生成但测试会失败，回到 Task 3/4。
+`_parse_tiered` 签名改为：
 
-- [ ] **Step 5: 运行测试确认通过**
+```python
+def _parse_tiered(
+    probes: list[PageProbe],
+    probe_failed: bool,
+    page_count: int,
+    page_sizes: Mapping[int, tuple[float, float]],
+    executor: _TierExecutor,
+    *,
+    force_standard: bool = False,
+) -> tuple[list[dict[str, Any]], list[str], dict[str, Any], dict[str, int]]:
+```
 
-Run: `cd server && .venv/bin/python -m pytest tests/test_original_fidelity.py -q`
+函数开头：
 
-Expected: PASS（3 passed；`test_p1_parser_output_matches_frozen_block_text` 会重新解析 P1）。
+```python
+    if force_standard:
+        classes = initial_plan(probes).page_classes if probes and not probe_failed else ()
+        plan = RoutePlan(
+            "standard",
+            tuple("standard" for _ in all_pages),
+            (RouteGroup(tuple(all_pages), "standard", "auto"),),
+            {},
+            classes,
+        )
+        warnings: dict[str, int] = {"forced_standard": 1}
+    elif probe_failed or not probes:
+        plan = RoutePlan("scan", tuple("ocr" for _ in all_pages), (RouteGroup(tuple(all_pages), "basic", "auto"),), {}, ())
+        warnings = {"probe_failed": 1}
+    else:
+        plan = initial_plan(probes)
+        warnings = {}
+```
 
-- [ ] **Step 6: 提交**
+在 `unresolved` 初始化之后、`readable` 之前：
+
+```python
+    from .fidelity import evaluate_fidelity
+
+    fidelity = evaluate_fidelity(pages, probes, chosen_raw, final_route_list)
+    routing["fidelity"] = fidelity.as_dict()
+    if fidelity.status == "failed":
+        unresolved.add("fidelity_failed")
+```
+
+- [ ] **Step 4: `parse_pdf_file` 标准回退**
+
+在非旋转分支 `_parse_tiered` 调用之后：
+
+```python
+            fast_fidelity = routing.get("fidelity") or {}
+            if fast_fidelity.get("status") == "failed":
+                standard_pages, standard_routes, standard_routing, standard_info = _parse_tiered(
+                    probes, probe_failed, page_count, page_sizes, executor, force_standard=True
+                )
+                from .fidelity import choose_fidelity_candidate
+
+                if choose_fidelity_candidate(fast_fidelity, standard_routing.get("fidelity") or {}) == "standard":
+                    standard_routing.setdefault("fidelity", {})["fallback"] = "standard"
+                    pages, routes, routing, info = standard_pages, standard_routes, standard_routing, standard_info
+```
+
+- [ ] **Step 5: `parse_document` 失败分支不写库**
+
+```python
+    fidelity = (parsed.get("routing") or {}).get("fidelity") or {}
+    if fidelity.get("status") == "failed":
+        raise CoScienceError(
+            "PARSE_FIDELITY_FAILED",
+            message="新解析未通过原文保真门禁；已保留旧解析，原 PDF 仍可阅读。",
+            scope={"document_id": document_id},
+            detail={
+                "failed_pages": list(fidelity.get("failed_pages") or [])[:10],
+                "reason_counts": dict(fidelity.get("reason_counts") or {}),
+            },
+        )
+```
+
+不要在 fidelity 分支调用 `mark_parse_failed`。任务运行器把 step 标 failed；Document.status 不变。首次解析失败保持 `imported`。
+
+`_sanitize_routing` 增加 fidelity 白名单（只保留指标，不保留正文）：
+
+```python
+    raw_fidelity = routing.get("fidelity")
+    if isinstance(raw_fidelity, Mapping) and raw_fidelity.get("status") in {"passed", "failed", "not_applicable"}:
+        clean["fidelity"] = {
+            "status": raw_fidelity["status"],
+            "score": _routing_float(raw_fidelity.get("score")) or 0.0,
+            "source_pages": _routing_int(raw_fidelity.get("source_pages")) or 0,
+            "failed_pages": [
+                page_index
+                for value in (raw_fidelity.get("failed_pages") or [])
+                if (page_index := _routing_int(value)) is not None
+            ][:50],
+            "reason_counts": {
+                str(key): number
+                for key, value in (raw_fidelity.get("reason_counts") or {}).items()
+                if isinstance(key, str) and key in REASON_CODES and (number := _routing_int(value)) is not None
+            },
+            "truncated": bool(raw_fidelity.get("truncated")),
+        }
+        if raw_fidelity.get("fallback") == "standard":
+            clean["fidelity"]["fallback"] = "standard"
+```
+
+- [ ] **Step 6: 旧证据复用保护**
+
+在 `_persist_parse_locked` 的 `if evidence_id in existing_evidence:` 内、追加 `reuse_actions` 前：
+
+```python
+                existing = existing_evidence[evidence_id]
+                if existing.quote_hash != quote_hash(block_text) or normalize_quote(existing.quote_raw) != normalize_quote(block_text):
+                    raise CoScienceError(
+                        "EVIDENCE_ID_COLLISION",
+                        message="解析结果与旧证据 ID 冲突，已拒绝覆盖旧证据。",
+                        scope={"document_id": document_id, "evidence_id": evidence_id},
+                    )
+```
+
+该错误在持久化前抛出，旧数据不受影响；当前解析任务标记失败。哈希碰撞极少，优先保证不沿用错误内容。
+
+- [ ] **Step 7: 运行测试**
+
+Run: `cd server && .venv/bin/python -m pytest tests/test_fidelity_fallback.py tests/test_fidelity_rejection.py tests/test_parse_migration.py tests/test_parse_diagnostics.py -q`
+
+Expected: PASS。
+
+- [ ] **Step 8: 提交**
 
 ```bash
-git add scripts/original_fidelity.py fixtures/expected/original_fidelity_golden.json server/tests/test_original_fidelity.py
-git commit -m "test(fidelity37): freeze original block text for public fixtures"
+git add server/app/parsing/pdf_router.py server/app/parsing/mineru_adapter.py server/app/services/documents_persist.py server/tests/test_fidelity_fallback.py server/tests/test_fidelity_rejection.py
+git commit -m "feat(fidelity37): gate parses without losing the previous result"
 ```
 
 ---
 
-## Phase 1：候选、检索、数字、状态与核验说明
+## Phase 1：证据、数字与标签
 
-### Task 7：页面/块过滤与候选证据选择
+### Task 5：kind/block_type 证据过滤与过滤后配额
 
 **Files:**
 - Create: `server/app/services/page_filters.py`
-- Modify: `server/app/services/retrieval.py:167-207`
+- Modify: `server/app/services/retrieval.py:46-164, 167-207`
+- Modify: `server/app/services/retrieval_candidates.py:40-145`
 - Test: `server/tests/test_page_filters.py`
-- Test: `server/tests/test_evidence_selection.py`
+- Test: `server/tests/test_retrieval_evidence_filters.py`
 
 - [ ] **Step 1: 写过滤谓词测试**
 
 Create `server/tests/test_page_filters.py`:
 
 ```python
-from app.services.page_filters import cover_page, evidence_allowed, title_like, usable_evidence
+from app.services.page_filters import PagePosition, cover_page, running_furniture, title_like, usable_evidence
 
 
 def test_cover_page_requires_no_abstract_and_two_markers() -> None:
-    cover = "引用本文：张三. 某研究. DOI: 10.1234/abc. 在线阅读 您可能感兴趣的其他文章"
-    assert cover_page(cover)
+    assert cover_page("引用本文：张三. DOI: 10.1234/abc. 在线阅读 您可能感兴趣的其他文章")
     assert not cover_page("摘要：本文研究反馈。引用本文 DOI 在线阅读")
     assert not cover_page("Introduction. This paper studies feedback.")
 
@@ -1341,58 +1476,54 @@ def test_title_like_only_matches_explicit_headings() -> None:
     assert title_like("Limitations and future work")
     assert title_like("摘要")
     assert title_like("结论。")
-    assert not title_like("N = 87 participants")
-    assert not title_like("87")
-    assert not title_like("42.5")
     assert not title_like("Data availability")
-    assert not title_like("The intervention improved learning outcomes.")
+    assert not title_like("N = 87 participants")
+    assert not title_like("Feedback improves learning.")
+    assert not title_like("87")
 
 
-def test_usable_evidence_excludes_furniture_and_titles() -> None:
-    assert not usable_evidence("header", "Human and Machine Learning")
-    assert not usable_evidence("reference", "Smith J. 2020.")
-    assert not usable_evidence("body", "Discussion")
-    assert usable_evidence("body", "Participants were 96 children.")
+def test_short_english_body_is_not_filtered_by_length() -> None:
+    assert usable_evidence("text", None, None, "Feedback improves learning.")
+    assert usable_evidence("text", "body", "abstract", "Feedback improves learning.")
+    assert usable_evidence("text", None, "body", "共 96 名儿童参与。")
 
 
-def test_evidence_allowed_rejects_cover_and_page_start_header() -> None:
-    cover = "引用本文 DOI 在线阅读 您可能感兴趣的其他文章"
-    assert not evidence_allowed(
-        block_type="body",
-        text="引用本文 DOI 在线阅读",
-        page_text=cover,
-        page_index=0,
-    )
-    assert not evidence_allowed(
-        block_type="body",
-        text="Human and Machine Learning",
-        page_text="Human and Machine Learning\nParticipants were 96 children.",
-        page_index=1,
-    )
-    assert evidence_allowed(
-        block_type="body",
-        text="Participants were 96 children.",
-        page_text="Human and Machine Learning\nParticipants were 96 children.",
-        page_index=1,
-    )
+def test_legacy_figure_caption_and_headings_are_filtered() -> None:
+    assert not usable_evidence("figure_caption", None, None, "Figure 1. Learning curves.")
+    assert not usable_evidence("text", "header", None, "Human and Machine Learning")
+    assert not usable_evidence("text", None, None, "Discussion")
+    assert not usable_evidence("text", None, "references", "Smith J. 2020.")
+
+
+def test_running_furniture_requires_repeat_and_same_edge_band() -> None:
+    header = PagePosition(0, "Human and Machine Learning", (0.1, 0.02, 0.9, 0.04), 800.0, "Human and Machine Learning\nBody text.")
+    repeated = PagePosition(1, "Human and Machine Learning", (0.1, 0.03, 0.9, 0.05), 800.0, "Human and Machine Learning\nOther body.")
+    body = PagePosition(1, "This is the first body sentence.", (0.1, 0.2, 0.9, 0.25), 800.0, "Header\nThis is the first body sentence.")
+    assert running_furniture(header.text, [header, repeated, body])
+    assert not running_furniture(body.text, [header, repeated, body])
+
+
+def test_running_furniture_does_not_drop_a_page_start_body_sentence() -> None:
+    first = PagePosition(0, "Feedback improves learning.", (0.1, 0.1, 0.9, 0.15), 800.0, "Feedback improves learning.\nMore body.")
+    second = PagePosition(1, "Feedback improves learning.", (0.1, 0.1, 0.9, 0.15), 800.0, "Feedback improves learning.\nOther body.")
+    assert not running_furniture("Feedback improves learning.", [first, second])
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
 
 Run: `cd server && .venv/bin/python -m pytest tests/test_page_filters.py -q`
 
-Expected: FAIL，`ModuleNotFoundError: No module named 'app.services.page_filters'`。
+Expected: FAIL，模块不存在。
 
-- [ ] **Step 3: 写页面/块过滤模块**
-
-Create `server/app/services/page_filters.py`:
+- [ ] **Step 3: 写 `page_filters.py`**
 
 ```python
-"""Page- and block-level filters for evidence selection (FIDELITY37)."""
+"""Page- and block-level evidence filters (FIDELITY37)."""
 
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 COVER_MARKERS = (
     "引用本文",
@@ -1402,7 +1533,6 @@ COVER_MARKERS = (
     "download citation",
     "journal homepage",
 )
-
 NON_EVIDENCE_BLOCK_TYPES = frozenset(
     {
         "title",
@@ -1418,6 +1548,8 @@ NON_EVIDENCE_BLOCK_TYPES = frozenset(
         "footnote",
     }
 )
+LEGACY_NON_EVIDENCE_KINDS = frozenset({"figure_caption"})
+EXCLUDED_SECTIONS = frozenset({"references", "acknowledgements", "appendix", "supplementary"})
 
 _SECTION_HEADING_WORDS = frozenset(
     {
@@ -1487,6 +1619,19 @@ _NUMBER_PREFIX = re.compile(
     re.I,
 )
 _TRAILING = re.compile(r"[.。:：—-]+\s*$")
+_EXPLICIT_HEADER = re.compile(
+    r"^(?:PLOS ONE|PLOS One|RESEARCH ARTICLE|OPEN ACCESS|https?://doi|doi:\s*10\.|第\s*\d+\s*页|\d+\s*/\s*\d+$)",
+    re.I,
+)
+
+
+@dataclass(frozen=True)
+class PagePosition:
+    page_index: int
+    text: str
+    bbox: tuple[float, float, float, float] | None
+    page_height: float | None
+    page_text: str
 
 
 def _normalise(text: str) -> str:
@@ -1494,7 +1639,6 @@ def _normalise(text: str) -> str:
 
 
 def cover_page(text: str) -> bool:
-    """A journal cover/masthead page: no abstract and at least two markers."""
     lowered = _normalise(text).lower()
     if not lowered:
         return False
@@ -1504,7 +1648,6 @@ def cover_page(text: str) -> bool:
 
 
 def title_like(text: str) -> bool:
-    """True only for an explicit section heading, never a length guess."""
     stripped = (text or "").strip()
     if not stripped:
         return False
@@ -1514,57 +1657,183 @@ def title_like(text: str) -> bool:
     remainder = _NUMBER_PREFIX.sub("", remainder).strip()
     if not remainder:
         return False
-    lowered = remainder.lower()
-    return lowered in _SECTION_HEADING_WORDS or remainder in _SECTION_HEADING_ZH
+    return remainder.lower() in _SECTION_HEADING_WORDS or remainder in _SECTION_HEADING_ZH
 
 
-def usable_evidence(block_type: str | None, text: str) -> bool:
-    if block_type in NON_EVIDENCE_BLOCK_TYPES:
+def usable_evidence(
+    block_kind: str | None,
+    block_type: str | None,
+    section: str | None,
+    text: str,
+) -> bool:
+    if block_type in NON_EVIDENCE_BLOCK_TYPES or block_kind in LEGACY_NON_EVIDENCE_KINDS:
+        return False
+    if section in EXCLUDED_SECTIONS:
         return False
     if title_like(text):
         return False
-    compact = _normalise(text)
-    # A short label without a sentence end or a number is a running header or
-    # a label, not a fact. "N = 87 participants" and "42.5" stay evidence.
-    if len(compact) < 48 and not re.search(r"[。！？!?]", compact) and not re.search(r"\d", compact):
+    return bool(_normalise(text))
+
+
+def running_furniture(text: str, positions: list[PagePosition]) -> bool:
+    normalised = _normalise(text)
+    if not normalised:
         return False
-    return True
-
-
-def running_furniture(text: str, page_text: str) -> bool:
-    text_norm = _normalise(text)
-    page_norm = _normalise(page_text)
-    return (
-        bool(text_norm)
-        and len(text_norm) <= 120
-        and not re.search(r"[。！？!?]", text_norm)
-        and page_norm.startswith(text_norm)
-    )
+    hits = [position for position in positions if _normalise(position.text) == normalised]
+    pages = {position.page_index for position in hits}
+    if len(pages) < 2:
+        return False
+    edge_bands: set[str] = set()
+    for position in hits:
+        if position.bbox is None or not position.page_height:
+            continue
+        center = (position.bbox[1] + position.bbox[3]) / 2
+        if center < 0.12:
+            edge_bands.add("top")
+        elif center > 0.88:
+            edge_bands.add("bottom")
+    if edge_bands:
+        return True
+    return bool(_EXPLICIT_HEADER.search(normalised))
 
 
 def evidence_allowed(
     *,
+    block_kind: str | None,
     block_type: str | None,
+    section: str | None,
     text: str,
-    page_text: str,
-    page_index: int,
+    position: PagePosition | None,
+    positions: list[PagePosition],
 ) -> bool:
-    if page_index == 0 and cover_page(page_text):
+    if not usable_evidence(block_kind, block_type, section, text):
         return False
-    if not usable_evidence(block_type, text):
+    if position is not None and position.page_index == 0 and cover_page(position.page_text):
         return False
-    if running_furniture(text, page_text):
+    if position is not None and running_furniture(text, positions):
         return False
     return True
 ```
 
-- [ ] **Step 4: 修改 `candidates_for_document`**
+- [ ] **Step 4: 写候选与检索测试**
 
-将 `retrieval.py` 的查询改为同时取 `Page`：
+Create `server/tests/test_retrieval_evidence_filters.py`:
+
+```python
+from __future__ import annotations
+
+import pathlib
+
+from app.config import Settings
+from app.db import Database
+from app.models import Base, Block, Document, Evidence, Page, ParseRun, Project
+from app.services.retrieval import candidates_for_document, search
+
+
+def _seed(tmp_path: pathlib.Path) -> tuple[Settings, Database]:
+    settings = Settings(mode="mock", data_dir=tmp_path / "data", log_dir=tmp_path / "logs")
+    db = Database(settings)
+    Base.metadata.create_all(db.engine)
+    with db.session() as session:
+        session.add(Project(id="prj_filter", name="过滤", research_direction="反馈"))
+        session.flush()
+        session.add(
+            Document(
+                id="doc_filter",
+                project_id="prj_filter",
+                paper_no="P3",
+                title="过滤",
+                file_sha256="hash",
+                stored_path="synthetic.pdf",
+                page_count=3,
+                status="ready",
+            )
+        )
+        session.flush()
+        session.add(ParseRun(id="pr_filter", document_id="doc_filter", status="succeeded"))
+        session.flush()
+        pages = {}
+        for index, text in (
+            (0, "引用本文 DOI 在线阅读 您可能感兴趣的其他文章 反馈"),
+            (1, "Discussion\n反馈\nTable 1. 结果\nFigure 1. 图"),
+            (2, "摘要：反馈 improves learning. 本研究共有 96 名儿童参与。"),
+        ):
+            page = Page(id=f"pg_filter_{index}", document_id="doc_filter", parse_run_id="pr_filter", pdf_page_index=index, text=text, height=800, width=600)
+            pages[index] = page
+            session.add(page)
+        session.flush()
+        for ordinal, (index, text, kind, block_type) in enumerate((
+            (0, "引用本文 DOI 在线阅读 您可能感兴趣的其他文章 反馈", "text", None),
+            (1, "Discussion", "text", "heading"),
+            (1, "反馈", "text", "heading"),
+            (1, "Table 1. 结果", "table", "table_caption"),
+            (1, "Figure 1. 图", "figure_caption", None),
+            (2, "摘要：反馈 improves learning. 本研究共有 96 名儿童参与。", "text", "body"),
+        )):
+            block = Block(
+                id=f"blk_filter_{ordinal}",
+                document_id="doc_filter",
+                page_id=pages[index].id,
+                page_index=index,
+                block_no=0,
+                reading_order=0,
+                kind=kind,
+                block_type=block_type,
+                section="body" if index == 2 else None,
+                indexed=True,
+                text=text,
+                bbox_json=[0.1, 0.1, 0.9, 0.2],
+            )
+            session.add(block)
+            session.flush()
+            session.add(
+                Evidence(
+                    id=f"ev_filter_{ordinal}",
+                    project_id="prj_filter",
+                    document_id="doc_filter",
+                    block_id=block.id,
+                    page_id=page.id,
+                    page_index=index,
+                    quote_raw=text,
+                    quote_norm=text.lower(),
+                    quote_hash=f"hash-{index}-{len(text)}",
+                    bbox_json=[0.1, 0.1, 0.9, 0.2],
+                    char_start=0,
+                    char_end=len(text),
+                    parser_version="4.2.3-adapter-6",
+                    state="active",
+                    confidence="high",
+                )
+            )
+        session.commit()
+    return settings, db
+
+
+def test_candidates_skip_cover_titles_and_legacy_captions(tmp_path: pathlib.Path) -> None:
+    settings, db = _seed(tmp_path)
+    with db.session() as session:
+        selected = candidates_for_document(session, "prj_filter", "doc_filter", limit=12)
+        assert [item.quote_raw for item in selected] == ["摘要：反馈 improves learning. 本研究共有 96 名儿童参与。"]
+
+
+def test_search_still_returns_valid_body_after_filtered_titles(tmp_path: pathlib.Path) -> None:
+    settings, db = _seed(tmp_path)
+    with db.session() as session:
+        result = search(session, project_id="prj_filter", query="反馈", document_ids=["doc_filter"], limit=10)
+        assert [item["quote"] for item in result["results"]] == ["摘要：反馈 improves learning. 本研究共有 96 名儿童参与。"]
+```
+
+- [ ] **Step 5: 运行测试确认失败**
+
+Run: `cd server && .venv/bin/python -m pytest tests/test_page_filters.py tests/test_retrieval_evidence_filters.py -q`
+
+Expected: FAIL，模块/过滤不存在；有效正文被标题/封面挤掉。
+
+- [ ] **Step 6: 修改 `candidates_for_document`**
 
 ```python
 from ..models import Block, Document, Evidence, Page
-from .page_filters import evidence_allowed
+from .page_filters import PagePosition, evidence_allowed
 
 def candidates_for_document(session: Session, project_id: str, document_id: str, limit: int = 12) -> list[Evidence]:
     rows = session.execute(
@@ -1584,16 +1853,29 @@ def candidates_for_document(session: Session, project_id: str, document_id: str,
     ).all()
     if not rows:
         return []
-    kept: list[tuple[Evidence, Block]] = []
-    for evidence, block, page in rows:
-        if not evidence_allowed(
+    positions = {
+        evidence.id: PagePosition(
+            page.pdf_page_index,
+            block.text or "",
+            tuple(block.bbox_json or ()) if block.bbox_json else None,
+            page.height,
+            page.text or "",
+        )
+        for evidence, block, page in rows
+    }
+    all_positions = list(positions.values())
+    kept = [
+        (evidence, block)
+        for evidence, block, page in rows
+        if evidence_allowed(
+            block_kind=block.kind,
             block_type=block.block_type,
+            section=block.section,
             text=block.text or "",
-            page_text=page.text or "",
-            page_index=evidence.page_index,
-        ):
-            continue
-        kept.append((evidence, block))
+            position=positions[evidence.id],
+            positions=all_positions,
+        )
+    ]
     buckets: dict[str, list[Evidence]] = {}
     for evidence, block in kept:
         buckets.setdefault(block.section or "body", []).append(evidence)
@@ -1619,385 +1901,240 @@ def candidates_for_document(session: Session, project_id: str, document_id: str,
     return selected
 ```
 
-- [ ] **Step 5: 写候选选择 DB 测试**
+- [ ] **Step 7: 检索 overfetch、过滤后 quota**
 
-Create `server/tests/test_evidence_selection.py`:
+`retrieval_candidates.py` 顶部 `from ..models import Block, Document, Evidence, Page`；精确改动：
 
-```python
-from __future__ import annotations
-
-import pathlib
-
-from app.config import Settings
-from app.db import Database
-from app.models import Base, Block, Document, Evidence, Page, ParseRun, Project
-from app.services.retrieval import candidates_for_document
-
-
-def test_cover_page_evidence_is_not_a_candidate(tmp_path: pathlib.Path) -> None:
-    settings = Settings(mode="mock", data_dir=tmp_path / "data", log_dir=tmp_path / "logs")
-    db = Database(settings)
-    Base.metadata.create_all(db.engine)
-    with db.session() as session:
-        session.add(Project(id="prj_cand", name="候选", research_direction="反馈"))
-        session.flush()
-        session.add(
-            Document(
-                id="doc_cand",
-                project_id="prj_cand",
-                paper_no="P3",
-                title="中文期刊",
-                file_sha256="hash",
-                stored_path="synthetic.pdf",
-                page_count=2,
-                status="ready",
-            )
-        )
-        session.flush()
-        session.add(ParseRun(id="pr_cand", document_id="doc_cand", status="succeeded"))
-        session.flush()
-        cover = Page(
-            id="pg_cover",
-            document_id="doc_cand",
-            parse_run_id="pr_cand",
-            pdf_page_index=0,
-            text="引用本文：张三. DOI: 10.1234/abc. 在线阅读 您可能感兴趣的其他文章",
-        )
-        body = Page(
-            id="pg_body",
-            document_id="doc_cand",
-            parse_run_id="pr_cand",
-            pdf_page_index=1,
-            text="摘要：本研究共有 96 名儿童参与，结果显示反馈显著改善学习。",
-        )
-        session.add_all([cover, body])
-        session.flush()
-        cover_block = Block(
-            id="blk_cover",
-            document_id="doc_cand",
-            page_id="pg_cover",
-            page_index=0,
-            block_no=0,
-            reading_order=0,
-            kind="text",
-            section=None,
-            indexed=True,
-            text="引用本文 DOI 在线阅读 您可能感兴趣的其他文章",
-        )
-        body_block = Block(
-            id="blk_body",
-            document_id="doc_cand",
-            page_id="pg_body",
-            page_index=1,
-            block_no=0,
-            reading_order=0,
-            kind="text",
-            section="abstract",
-            indexed=True,
-            text="本研究共有 96 名儿童参与，结果显示反馈显著改善学习。",
-        )
-        session.add_all([cover_block, body_block])
-        session.flush()
-        for evidence_id, block in (("ev_cover", cover_block), ("ev_body", body_block)):
-            session.add(
-                Evidence(
-                    id=evidence_id,
-                    project_id="prj_cand",
-                    document_id="doc_cand",
-                    block_id=block.id,
-                    page_id=block.page_id,
-                    page_index=block.page_index,
-                    quote_raw=block.text,
-                    quote_norm=block.text.lower(),
-                    quote_hash=evidence_id,
-                    bbox_json=[0.1, 0.1, 0.9, 0.2],
-                    char_start=0,
-                    char_end=len(block.text),
-                    parser_version="4.2.3-adapter-6",
-                    state="active",
-                    confidence="high",
-                )
-            )
-        session.commit()
-        selected = candidates_for_document(session, "prj_cand", "doc_cand", limit=12)
-        assert [evidence.id for evidence in selected] == ["ev_body"]
-```
-
-- [ ] **Step 6: 运行测试确认通过**
-
-Run: `cd server && .venv/bin/python -m pytest tests/test_page_filters.py tests/test_evidence_selection.py -q`
-
-Expected: PASS。
-
-- [ ] **Step 7: 提交**
-
-```bash
-git add server/app/services/page_filters.py server/app/services/retrieval.py server/tests/test_page_filters.py server/tests/test_evidence_selection.py
-git commit -m "fix(fidelity37): exclude cover pages and furniture from evidence candidates"
-```
-
-### Task 8：聊天与负向检索共用同一证据过滤
-
-**Files:**
-- Modify: `server/app/services/retrieval.py:85-164, 206-232`
-- Modify: `server/app/services/retrieval_candidates.py:110-160`（`EvidenceContext` 与 `load_evidence_context` 在这里）
-- Test: `server/tests/test_chat_evidence_filter.py`
-
-- [ ] **Step 1: 写失败测试**
-
-Create `server/tests/test_chat_evidence_filter.py`:
+1. `collect_candidates` 签名加 `offset: int = 0`；FTS SQL 末尾改 `" ORDER BY score LIMIT :lim OFFSET :off"`，params 增加 `"lim": limit, "off": offset`；LIKE 分支改 `stmt.offset(offset).limit(limit)`。
+2. `EvidenceContext` 增加字段：
 
 ```python
-from __future__ import annotations
-
-import pathlib
-
-from app.config import Settings
-from app.db import Database
-from app.models import Base, Block, Document, Evidence, Page, ParseRun, Project
-from app.services.retrieval import search
-
-
-def test_search_skips_cover_page_evidence(tmp_path: pathlib.Path) -> None:
-    settings = Settings(mode="mock", data_dir=tmp_path / "data", log_dir=tmp_path / "logs")
-    db = Database(settings)
-    Base.metadata.create_all(db.engine)
-    with db.session() as session:
-        session.add(Project(id="prj_search", name="检索", research_direction="反馈"))
-        session.flush()
-        session.add(
-            Document(
-                id="doc_search",
-                project_id="prj_search",
-                paper_no="P3",
-                title="中文期刊",
-                file_sha256="hash",
-                stored_path="synthetic.pdf",
-                page_count=2,
-                status="ready",
-            )
-        )
-        session.flush()
-        session.add(ParseRun(id="pr_search", document_id="doc_search", status="succeeded"))
-        session.flush()
-        for page_index, text in (
-            (0, "引用本文 DOI 在线阅读 您可能感兴趣的其他文章 反馈"),
-            (1, "摘要：本研究共有 96 名儿童参与，反馈显著改善学习。"),
-        ):
-            page = Page(
-                id=f"pg_search_{page_index}",
-                document_id="doc_search",
-                parse_run_id="pr_search",
-                pdf_page_index=page_index,
-                text=text,
-            )
-            session.add(page)
-            session.flush()
-            block = Block(
-                id=f"blk_search_{page_index}",
-                document_id="doc_search",
-                page_id=page.id,
-                page_index=page_index,
-                block_no=0,
-                reading_order=0,
-                kind="text",
-                section="abstract" if page_index == 1 else None,
-                indexed=True,
-                text=text,
-            )
-            session.add(block)
-            session.flush()
-            session.add(
-                Evidence(
-                    id=f"ev_search_{page_index}",
-                    project_id="prj_search",
-                    document_id="doc_search",
-                    block_id=block.id,
-                    page_id=page.id,
-                    page_index=page_index,
-                    quote_raw=text,
-                    quote_norm=text.lower(),
-                    quote_hash=f"hash-{page_index}",
-                    bbox_json=[0.1, 0.1, 0.9, 0.2],
-                    char_start=0,
-                    char_end=len(text),
-                    parser_version="4.2.3-adapter-6",
-                    state="active",
-                    confidence="high",
-                )
-            )
-        session.commit()
-        result = search(session, project_id="prj_search", query="反馈", document_ids=["doc_search"], limit=10)
-        assert [item["evidence_id"] for item in result["results"]] == ["ev_search_1"]
+    blocks: dict[str, Block]
+    page_texts: dict[str, str]
+    positions: dict[str, PagePosition]
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
-
-Run: `cd server && .venv/bin/python -m pytest tests/test_chat_evidence_filter.py -q`
-
-Expected: FAIL：封面证据也命中。
-
-- [ ] **Step 3: 扩展 `EvidenceContext` 并过滤**
-
-在 `server/app/services/retrieval_candidates.py` 中给 `EvidenceContext` 增加 `blocks: dict[str, Block]` 和 `page_texts: dict[tuple[str, int], str]`。`load_evidence_context` 在加载 evidence 后：
+3. `load_evidence_context` 在现有 `sections` 之后加：
 
 ```python
-    block_ids = {evidence.block_id for evidence in evidence_rows.values()}
     blocks = {
         block.id: block
-        for block in session.execute(select(Block).where(Block.id.in_(block_ids))).scalars()
+        for block in session.execute(select(Block).where(Block.id.in_(block_ids))).scalars().all()
     }
-    page_ids = {evidence.page_id for evidence in evidence_rows.values()}
+    page_ids = {block.page_id for block in blocks.values()}
     pages = {
         page.id: page
-        for page in session.execute(select(Page).where(Page.id.in_(page_ids))).scalars()
+        for page in session.execute(select(Page).where(Page.id.in_(page_ids))).scalars().all()
+    }
+    positions = {
+        block_id: PagePosition(
+            block.page_index,
+            block.text or "",
+            tuple(block.bbox_json or ()) if block.bbox_json else None,
+            pages[block.page_id].height if block.page_id in pages else None,
+            (pages[block.page_id].text or "") if block.page_id in pages else "",
+        )
+        for block_id, block in blocks.items()
     }
     page_texts = {
-        (evidence.document_id, evidence.page_index): pages[evidence.page_id].text
+        evidence.page_id: pages[evidence.page_id].text or ""
         for evidence in evidence_rows.values()
         if evidence.page_id in pages
     }
 ```
 
-返回时带上 `blocks=blocks, page_texts=page_texts`。
+返回对象加 `blocks=blocks, page_texts=page_texts, positions=positions`。
 
-在 `search` 的 `for evidence_id, score in rows:` 循环里，`scored.append` 之前加入：
+`retrieval.py`：
 
 ```python
-        block = context.blocks.get(evidence.block_id)
-        if block is None:
-            continue
-        page_text = context.page_texts.get((evidence.document_id, evidence.page_index), "")
-        if not evidence_allowed(
-            block_type=block.block_type,
-            text=block.text or "",
-            page_text=page_text,
-            page_index=evidence.page_index,
-        ):
-            continue
+from .page_filters import cover_page, evidence_allowed
+
+
+def _filter_reason(context: EvidenceContext, evidence: Evidence) -> str | None:
+    block = context.blocks.get(evidence.block_id)
+    if block is None:
+        return "missing_block"
+    position = context.positions.get(evidence.block_id)
+    positions = list(context.positions.values())
+    if position is not None and evidence.page_index == 0 and cover_page(position.page_text):
+        return "cover_page"
+    if not evidence_allowed(
+        block_kind=block.kind,
+        block_type=block.block_type,
+        section=block.section,
+        text=block.text or "",
+        position=position,
+        positions=positions,
+    ):
+        return "furniture_or_heading"
+    return None
+
+
+def search(
+    session: Session,
+    *,
+    project_id: str,
+    query: str,
+    document_ids: list[str] | None = None,
+    limit: int = 12,
+    per_document: int = 4,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    query = (query or "").strip()
+    if not query:
+        return {"strategy": "none", "results": [], "trace_id": None}
+    candidate_limit = min(400, max(limit * 4, 48))
+    strategy = "none"
+    scored: list[tuple[float, Evidence]] = []
+    filtered: dict[str, int] = {}
+    scope_ids = _active_scope_ids(session, project_id=project_id, document_ids=document_ids)
+    for offset in (0, candidate_limit):
+        candidates = collect_candidates(
+            session,
+            project_id=project_id,
+            query=query,
+            document_ids=scope_ids,
+            limit=candidate_limit,
+            offset=offset,
+        )
+        strategy = candidates.strategy
+        rows = list(candidates.rows)
+        if not rows:
+            break
+        context = load_evidence_context(session, project_id=project_id, evidence_ids=[item[0] for item in rows])
+        for evidence_id, score in rows:
+            evidence = context.evidence.get(evidence_id)
+            if evidence is None or evidence.state != "active":
+                continue
+            if document_ids and evidence.document_id not in document_ids:
+                continue
+            if evidence.document_id not in context.active_document_ids:
+                continue
+            reason = _filter_reason(context, evidence)
+            if reason is not None:
+                filtered[reason] = filtered.get(reason, 0) + 1
+                continue
+            weight = SECTION_WEIGHT.get(context.sections.get(evidence.block_id) or "", 1.0)
+            scored.append((weight - score, evidence))
+        if len(scored) >= limit:
+            break
+    if not scored:
+        trace = _write_trace(
+            session,
+            project_id=project_id,
+            run_id=run_id,
+            query=query,
+            document_ids=document_ids,
+            candidates=[],
+            strategy=strategy,
+            filtered=filtered,
+        )
+        return {"strategy": strategy, "results": [], "trace_id": trace.id}
+    scored.sort(key=lambda item: item[0], reverse=True)
+    selected = apply_per_document_quota(scored, per_document=per_document, limit=limit)
+    results = [
+        {
+            "evidence_id": evidence.id,
+            "document_id": evidence.document_id,
+            "paper_no": context.documents[evidence.document_id].paper_no if evidence.document_id in context.documents else "",
+            "title": context.documents[evidence.document_id].title if evidence.document_id in context.documents else "",
+            "page_index": evidence.page_index,
+            "page_number": evidence.page_index + 1,
+            "bbox": evidence.bbox_json,
+            "quote": evidence.quote_raw,
+            "section": context.sections.get(evidence.block_id),
+            "state": evidence.state,
+        }
+        for evidence in selected
+    ]
+    trace = _write_trace(
+        session,
+        project_id=project_id,
+        run_id=run_id,
+        query=query,
+        document_ids=document_ids,
+        candidates=[{"evidence_id": item["evidence_id"], "document_id": item["document_id"]} for item in results],
+        strategy=strategy,
+        filtered=filtered,
+    )
+    return {"strategy": strategy, "results": results, "trace_id": trace.id}
 ```
 
-`retrieval_candidates.py` 顶部导入 `Page`；`retrieval.py` 顶部导入 `evidence_allowed`。
+`_write_trace` 加参数并写入：
 
-- [ ] **Step 4: 运行测试确认通过**
+```python
+def _write_trace(
+    session: Session,
+    *,
+    project_id: str,
+    run_id: str | None,
+    query: str,
+    document_ids: list[str] | None,
+    candidates: list[Any],
+    strategy: str,
+    filtered: dict[str, int] | None = None,
+) -> RetrievalTrace:
+    trace = RetrievalTrace(
+        id=new_id("rt"),
+        project_id=project_id,
+        run_id=run_id,
+        query=query,
+        filters_json={"document_ids": document_ids or [], "filtered": filtered or {}},
+        candidates_json=candidates,
+        strategy=strategy,
+    )
+    session.add(trace)
+    return trace
+```
 
-Run: `cd server && .venv/bin/python -m pytest tests/test_chat_evidence_filter.py tests/test_evidence_selection.py -q`
+- [ ] **Step 8: 运行测试**
 
-Expected: PASS。
+Run: `cd server && .venv/bin/python -m pytest tests/test_page_filters.py tests/test_retrieval_evidence_filters.py tests/test_quality_retrieval_chat.py tests/test_review_retrieval_chat.py -q`
 
-- [ ] **Step 5: 提交**
+Expected: PASS；负向检索 hit_count 语义未改。
+
+- [ ] **Step 9: 提交**
 
 ```bash
-git add server/app/services/retrieval.py server/tests/test_chat_evidence_filter.py
-git commit -m "fix(fidelity37): apply evidence filters to chat and negative checks"
+git add server/app/services/page_filters.py server/app/services/retrieval.py server/app/services/retrieval_candidates.py server/tests/test_page_filters.py server/tests/test_retrieval_evidence_filters.py
+git commit -m "fix(fidelity37): filter evidence by kind and quota after filtering"
 ```
 
-### Task 9：数字去粘连与小整数版本号
+### Task 6：数字与 clean not_reported
 
 **Files:**
-- Modify: `server/app/services/numeric.py:18-36, 62-111`
-- Test: `server/tests/test_numeric_identifiers.py`
-
-- [ ] **Step 1: 写失败测试**
-
-在 `test_numeric_identifiers.py` 追加：
-
-```python
-def test_glued_sample_counts_are_recovered() -> None:
-    evidence = "datasetswithupto10,000samplesand500features"
-    assert verify_numbers("10,000 samples and 500 features were used.", [evidence]).ok
-
-
-def test_model_version_numbers_are_not_measurements() -> None:
-    assert verify_numbers(
-        "CatBoost 9 and XGBoost 7 were compared on 10,000 samples.",
-        ["CatBoost9 and XGB7 on 10,000 samples"],
-    ).ok
-
-
-def test_real_unsupported_count_is_still_flagged_after_deglue() -> None:
-    assert not verify_numbers("999 samples", ["96 samples"]).ok
-
-
-def test_decimal_effect_size_is_still_checked() -> None:
-    assert not verify_numbers("effect size 0.42", ["effect size 0.31"]).ok
-```
-
-- [ ] **Step 2: 运行测试确认失败**
-
-Run: `cd server && .venv/bin/python -m pytest tests/test_numeric_identifiers.py -q`
-
-Expected: FAIL：两个新用例被误报。
-
-- [ ] **Step 3: 增加去粘连函数并应用**
-
-在 `NUMBER` 定义之后加入：
-
-```python
-_GLUED_UNIT = (
-    r"(?:samples?|features?|participants?|subjects?|children|students?|years?|points?|"
-    r"images?|classes?|groups?|conditions?|trials?|sites?|items?)"
-)
-
-
-def _deglue_measurements(text: str) -> str:
-    """Insert spaces only around measurement numbers glued to prose/units.
-
-    ``10,000samples`` -> ``10,000 samples``; ``to10,000`` -> ``to 10,000``.
-    Model names such as ``CatBoost9``/``XGB7`` have no unit suffix and no
-    thousands separator, so they stay opaque.
-    """
-    text = re.sub(rf"(?<=\d)(?={_GLUED_UNIT}\b)", " ", text)
-    text = re.sub(r"(?<=[A-Za-z])(?=\d{1,3}(?:,\d{3})+(?![0-9]))", " ", text)
-    text = re.sub(rf"(?<=[A-Za-z])(?=\d+(?={_GLUED_UNIT}\b))", " ", text)
-    return text
-```
-
-在 `_values` 开头 `values: list...` 之前加：
-
-```python
-    text = _deglue_measurements(text)
-```
-
-在 `verify_numbers` 开头 `evidence_values = ...` 之前加：
-
-```python
-    text = _deglue_measurements(text)
-```
-
-- [ ] **Step 4: 修改 `_critical`**
-
-```python
-def _critical(value: float, unit: str, context: str) -> bool:
-    if unit in CRITICAL_UNITS:
-        return True
-    if float(value).is_integer():
-        # Model version labels (CatBoost 9, XGBoost 7) are short integers
-        # without a unit; only integers >= 10 are treated as measurements.
-        return value >= 10
-    return bool(MEASURE_CONTEXT.search(context))
-```
-
-- [ ] **Step 5: 运行测试确认通过**
-
-Run: `cd server && .venv/bin/python -m pytest tests/test_numeric_identifiers.py tests/test_quality_retrieval_chat.py -q`
-
-Expected: PASS；`999 samples` 仍失败，`0.42` 仍失败。
-
-- [ ] **Step 6: 提交**
-
-```bash
-git add server/app/services/numeric.py server/tests/test_numeric_identifiers.py
-git commit -m "fix(fidelity37): recover glued measurements without flagging model versions"
-```
-
-### Task 10：干净 not_reported 不再标 needs_review
-
-**Files:**
+- Modify: `server/app/services/numeric.py`
 - Modify: `server/app/services/paper_cards.py:364-372, 1725-1745, 1780-1800`
+- Test: `server/tests/test_numeric_identifiers.py`
 - Test: `server/tests/test_review_status_filters.py`
 
 - [ ] **Step 1: 写失败测试**
+
+`server/tests/test_numeric_identifiers.py` 追加：
+
+```python
+def test_glued_measurements_are_recovered_on_evidence_side() -> None:
+    assert verify_numbers("10,000 samples and 500 features", ["datasetswithupto10,000samplesand500features"]).ok
+
+
+def test_model_versions_are_not_measurements() -> None:
+    assert verify_numbers("CatBoost 9 and XGBoost 7 were compared on 10,000 samples.", ["CatBoost9 and XGB7 on 10,000 samples"]).ok
+
+
+def test_small_scale_facts_are_still_checked() -> None:
+    assert verify_numbers("共三组，每组 7 分。", ["共三组，每组 7 分。"]).ok
+    assert not verify_numbers("共三组，每组 7 分。", ["共两组，每组 6 分。"]).ok
+
+
+def test_doi_and_uuid_are_not_measurements() -> None:
+    assert verify_numbers("doi:10.1234/abcd", ["doi:10.1234/abcd"]).ok
+    assert verify_numbers("8e02236d-053f-4302-8a1d-0e2550afc78f", []).ok
+
+
+def test_real_unsupported_count_still_fails() -> None:
+    assert not verify_numbers("999 samples", ["96 samples"]).ok
+```
 
 Create `server/tests/test_review_status_filters.py`:
 
@@ -2009,29 +2146,115 @@ def test_clean_not_reported_does_not_need_review() -> None:
     assert not _item_needs_review({"text": "论文未报告样本量。", "statement_type": "not_reported"}, [])
 
 
-def test_not_reported_conflict_still_needs_review() -> None:
+def test_not_reported_conflict_needs_review() -> None:
     assert _item_needs_review({"text": "论文未报告样本量。", "statement_type": "not_reported_conflict"}, [])
 
 
-def test_unverified_still_needs_review() -> None:
+def test_unverified_needs_review() -> None:
     assert _item_needs_review({"text": "样本量较大。", "statement_type": "unverified"}, [])
 
 
-def test_direct_without_evidence_still_needs_review() -> None:
+def test_direct_without_evidence_needs_review() -> None:
     assert _item_needs_review({"text": "样本为 96 人。", "statement_type": "direct"}, [])
-
-
-def test_blank_text_with_evidence_needs_review() -> None:
-    assert _item_needs_review({"text": "", "statement_type": "direct"}, ["ev_1"])
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd server && .venv/bin/python -m pytest tests/test_review_status_filters.py -q`
+Run: `cd server && .venv/bin/python -m pytest tests/test_numeric_identifiers.py tests/test_review_status_filters.py -q`
 
-Expected: FAIL，干净 `not_reported` 返回 True。
+Expected: FAIL：粘连/模型版本/中文小单位/clean not_reported。
 
-- [ ] **Step 3: 修改谓词**
+- [ ] **Step 3: numeric 修复**
+
+在 `numeric.py` 增加：
+
+```python
+_GLUED_UNIT = (
+    r"(?:samples?|features?|participants?|subjects?|children|students?|years?|points?|"
+    r"images?|classes?|groups?|conditions?|trials?|sites?|items?)"
+)
+_CN_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+CN_NUMBER = re.compile(r"([一二两三四五六七八九十])\s*(组|名|人|项|条|种|类|分)")
+_MODEL_NAME = re.compile(
+    r"(catboost|xgboost|xgb|lgbm|lightgbm|resnet|bert|gpt|vit|roberta|deberta|llama|qwen|"
+    r"mobilenet|efficientnet|yolo|t5|clip|sam|convnext|whisper|version|v)\s*$",
+    re.I,
+)
+
+
+def _deglue_measurements(text: str) -> str:
+    text = re.sub(rf"(?<=\d)(?={_GLUED_UNIT}\b)", " ", text)
+    text = re.sub(r"(?<=[A-Za-z])(?=\d{1,3}(?:,\d{3})+(?![0-9]))", " ", text)
+    text = re.sub(rf"(?<=[A-Za-z])(?=\d+(?={_GLUED_UNIT}\b))", " ", text)
+    return text
+
+
+def _cn_values(text: str) -> list[tuple[float, str]]:
+    return [(float(_CN_DIGITS[match.group(1)]), match.group(2)) for match in CN_NUMBER.finditer(text)]
+
+
+def _is_model_version(text: str, start: int) -> bool:
+    return bool(_MODEL_NAME.search(text[max(0, start - 24) : start]))
+```
+
+把 `NUMBER` 的单位分支改为：
+
+```python
+    r"(%|％|名|人|岁|组|次|分钟|天|周|个月|月|年|万|千|分|项|个|条|种|类|"
+    r"participants?|children|students?|years?|points?|" + _SCALE_UNIT + r")?",
+```
+
+`CRITICAL_UNITS` 增加 `分/项/个/条/种/类`。
+
+`_values` 开头仅在 `evidence_side` 时：
+
+```python
+    if evidence_side:
+        text = _deglue_measurements(text)
+```
+
+`_values` 末尾返回前加：
+
+```python
+    values.extend(_cn_values(text))
+```
+
+`verify_numbers`：
+
+- 不调用 `_deglue_measurements`（claim 侧保持原文）。
+- `evidence_values` 已含 evidence 侧去粘连和 CN。
+- 在 NUMBER 循环中，`_critical` 前加：
+
+```python
+        if _is_model_version(text, start):
+            continue
+```
+
+- 在 NUMBER 循环后加：
+
+```python
+    for match in CN_NUMBER.finditer(text):
+        value = float(_CN_DIGITS[match.group(1)])
+        unit = match.group(2)
+        if _supported(value, unit, evidence_values):
+            continue
+        issues.append(NumericIssue(token=match.group(0), reason=f"引用原文中未找到可对应的数值 {match.group(0)}"))
+```
+
+`_critical` 保持：
+
+```python
+def _critical(value: float, unit: str, context: str) -> bool:
+    if unit in CRITICAL_UNITS:
+        return True
+    if float(value).is_integer() and value >= 10:
+        return True
+    return bool(MEASURE_CONTEXT.search(context))
+```
+
+不要恢复“整数 <10 一律非关键”。
+
+- [ ] **Step 4: `_item_needs_review`**
 
 ```python
 def _item_needs_review(item: dict[str, Any], evidence_ids: list[str]) -> bool:
@@ -2039,23 +2262,13 @@ def _item_needs_review(item: dict[str, Any], evidence_ids: list[str]) -> bool:
     if item.get("verification_note") or statement_type in ("unverified", "not_reported_conflict"):
         return True
     if statement_type == "not_reported":
-        # not_reported deliberately carries no evidence; the negative check,
-        # not the absence of links, decides whether it becomes a conflict.
         return False
     text = item.get("text")
     blank_text = isinstance(text, str) and not text.strip()
     return not evidence_ids or (blank_text and bool(evidence_ids))
 ```
 
-- [ ] **Step 4: 字段/模板 claim 使用 not_reported 状态**
-
-在 `_store_field_claims` 和 `_store_template_field_claims` 中，把：
-
-```python
-                status="needs_review" if needs_review else "ok",
-```
-
-改为：
+字段/模板 claim 的 status 使用：
 
 ```python
                 status=(
@@ -2065,24 +2278,30 @@ def _item_needs_review(item: dict[str, Any], evidence_ids: list[str]) -> bool:
                 ),
 ```
 
-- [ ] **Step 5: 运行测试确认通过**
+- [ ] **Step 5: 运行测试**
 
-Run: `cd server && .venv/bin/python -m pytest tests/test_review_status_filters.py tests/test_quality_cards.py -q`
+Run: `cd server && .venv/bin/python -m pytest tests/test_numeric_identifiers.py tests/test_review_status_filters.py tests/test_quality_cards.py tests/test_quality_retrieval_chat.py -q`
 
 Expected: PASS。
 
 - [ ] **Step 6: 提交**
 
 ```bash
-git add server/app/services/paper_cards.py server/tests/test_review_status_filters.py
-git commit -m "fix(fidelity37): keep clean not_reported claims out of needs_review"
+git add server/app/services/numeric.py server/app/services/paper_cards.py server/tests/test_numeric_identifiers.py server/tests/test_review_status_filters.py
+git commit -m "fix(fidelity37): keep small facts and clean not_reported"
 ```
 
-### Task 11：模型说明与确定性检查分离
+### Task 7：聊天核验聚合与标签 UI
 
 **Files:**
 - Modify: `server/app/services/chat.py:1075-1155`
+- Modify: `apps/web/src/api/types.ts:223-258`
+- Modify: `apps/web/src/features/chat/Thread.tsx:120-205`
+- Modify: `apps/web/src/features/papers/OverviewPage.tsx:365-380`
+- Create: `apps/web/src/features/status/StatusBadge.tsx`
 - Test: `server/tests/test_chat_verification_split.py`
+- Test: `apps/web/tests/status-badges.test.tsx`
+- Test: `apps/web/tests/verification-summary.test.tsx`
 
 - [ ] **Step 1: 写失败测试**
 
@@ -2103,20 +2322,101 @@ def test_model_note_and_numeric_check_are_separate() -> None:
     assert not block["text"].startswith("（待核验")
 
 
-def test_clean_citation_has_no_checks_or_note() -> None:
+def test_clean_citation_has_no_note_or_checks() -> None:
     evidence = SimpleNamespace(quote_raw="Participants were 96 children.")
     block = _citation_block("样本为 96 名儿童。", ["ev_1"], {"ev_1": evidence})
-    assert block["verification"] == {"model_note": None, "checks": []}
+    assert block["verification"] == {"model_note": None, "checks": [], "needs_review": False}
     assert block["citation_state"] == "verified"
+```
+
+Create `apps/web/tests/status-badges.test.tsx`:
+
+```tsx
+import { render, screen } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { StatusBadge } from "../src/features/status/StatusBadge";
+
+describe("状态标签", () => {
+  it("只显示需要复核的标签", () => {
+    render(<StatusBadge kind="needs_review" detail="引用原文中未找到可对应的数值 999" />);
+    expect(screen.getByText("待核验")).toBeInTheDocument();
+    expect(screen.getByTitle(/999/)).toBeInTheDocument();
+  });
+
+  it("干净 not_reported 显示未报告", () => {
+    render(<StatusBadge kind="not_reported" />);
+    expect(screen.getByText("未报告（已做否定检索）")).toBeInTheDocument();
+  });
+
+  it("没有默认通过徽标", () => {
+    const { container } = render(<StatusBadge kind="none" />);
+    expect(container.textContent).toBe("");
+  });
+});
+```
+
+Create `apps/web/tests/verification-summary.test.tsx`:
+
+```tsx
+import { render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import type { ChatMessage } from "../src/api/types";
+import { MessageBlocks } from "../src/features/chat/Thread";
+
+vi.mock("../src/components/EvidenceChip", () => ({
+  EvidenceChip: ({ evidenceId }: { evidenceId: string }) => <span>{evidenceId}</span>,
+}));
+
+function message(content: ChatMessage["content"]): ChatMessage {
+  return {
+    id: "msg_1",
+    seq: 1,
+    role: "assistant",
+    status: "complete",
+    run_id: null,
+    content,
+    used_document_ids: [],
+  };
+}
+
+const base = {
+  blocks: [
+    {
+      type: "citation" as const,
+      text: "样本为 999 名儿童。",
+      evidence_ids: ["ev_1"],
+      citation_state: "unverified",
+      verification_note: "模型不确定样本量",
+      verification: { model_note: "模型不确定样本量", checks: [{ kind: "numeric" as const, detail: "未找到 999" }], needs_review: true },
+    },
+  ],
+};
+
+describe("消息级核验摘要", () => {
+  it("重复说明只出现一次，且不显示通用待核验徽标", () => {
+    render(<MessageBlocks message={message({ ...base, verification_summary: { needs_review_count: 1, model_notes: ["模型不确定样本量"], deterministic_checks: [{ kind: "numeric", detail: "未找到 999" }] } })} />);
+    expect(screen.getByText("1 条引用需复核")).toBeInTheDocument();
+    expect(screen.getAllByText(/模型不确定样本量/)).toHaveLength(1);
+    expect(screen.queryByText("待核验")).toBeNull();
+    expect(screen.getAllByText("数字未对上").length).toBeGreaterThan(0);
+  });
+
+  it("流式增量更新摘要而不是重复", () => {
+    const { rerender } = render(<MessageBlocks message={message({ blocks: [], verification_summary: { needs_review_count: 0, model_notes: [], deterministic_checks: [] } })} />);
+    rerender(<MessageBlocks message={message({ ...base, verification_summary: { needs_review_count: 1, model_notes: ["模型不确定样本量"], deterministic_checks: [{ kind: "numeric", detail: "未找到 999" }] } })} />);
+    expect(screen.getByText("1 条引用需复核")).toBeInTheDocument();
+    expect(screen.getAllByText(/模型不确定样本量/)).toHaveLength(1);
+  });
+});
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd server && .venv/bin/python -m pytest tests/test_chat_verification_split.py -q`
+Run: `cd server && .venv/bin/python -m pytest tests/test_chat_verification_split.py -q`；`corepack pnpm --dir apps/web exec vitest run tests/status-badges.test.tsx tests/verification-summary.test.tsx`
 
-Expected: FAIL，`verification` 字段不存在。
+Expected: FAIL。
 
-- [ ] **Step 3: 修改 `_citation_block`**
+- [ ] **Step 3: 后端 `_citation_block` 与 summary**
 
 ```python
 def _citation_block(text, evidence_ids, evidence_rows, verification_note=None):
@@ -2139,107 +2439,156 @@ def _citation_block(text, evidence_ids, evidence_rows, verification_note=None):
         "text": text,
         "evidence_ids": evidence_ids,
         "citation_state": "unverified" if note else "verified",
-        "verification": {"model_note": model_note, "checks": checks},
+        "verification": {"model_note": model_note, "checks": checks, "needs_review": bool(note)},
         "verification_note": note,
     }
 ```
 
-- [ ] **Step 4: 去掉正文前缀并去重说明**
-
-在 `_build_answer_content` 中删除：
+`_build_answer_content` 无证据分支：
 
 ```python
-            block["text"] = f"（待核验：{note}）{text}"
+        if not evidence_ids:
+            blocks.append({"type": "text", "text": text, "uncited": True})
+            continue
 ```
 
-保留 `verification_notes.append(note)`；函数返回前改成：
+删除 `block["text"] = f"（待核验：{note}）{text}"`。返回前：
 
 ```python
         "verification_notes": list(dict.fromkeys(verification_notes)),
+        "verification_summary": _verification_summary(blocks),
 ```
 
-- [ ] **Step 5: 运行测试确认通过**
+新增：
 
-Run: `cd server && .venv/bin/python -m pytest tests/test_chat_verification_split.py tests/test_model01_chat_output.py -q`
-
-Expected: PASS。
-
-- [ ] **Step 6: 提交**
-
-```bash
-git add server/app/services/chat.py server/tests/test_chat_verification_split.py
-git commit -m "fix(fidelity37): separate model notes from deterministic citation checks"
+```python
+def _verification_summary(blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    citations = [block for block in blocks if block.get("type") == "citation"]
+    uncited = [block for block in blocks if block.get("uncited")]
+    notes: list[str] = []
+    checks: list[dict[str, str]] = []
+    for block in citations:
+        verification = block.get("verification") or {}
+        if verification.get("model_note"):
+            notes.append(verification["model_note"])
+        for check in verification.get("checks") or []:
+            checks.append(check)
+    needs_review = sum(1 for block in citations if block.get("citation_state") == "unverified") + len(uncited)
+    return {
+        "needs_review_count": needs_review,
+        "model_notes": list(dict.fromkeys(notes)),
+        "deterministic_checks": list({(check["kind"], check["detail"]): check for check in checks}.values()),
+    }
 ```
 
-### Task 12：统一状态标签 UI
+- [ ] **Step 4: 前端类型与 StatusBadge**
 
-**Files:**
-- Create: `apps/web/src/features/status/StatusBadge.tsx`
-- Modify: `apps/web/src/features/papers/OverviewPage.tsx:365-380`
-- Modify: `apps/web/src/features/chat/Thread.tsx:145-170`
-- Test: `apps/web/tests/status-badges.test.tsx`
+`apps/web/src/api/types.ts` `MessageBlock`：
 
-- [ ] **Step 1: 写失败测试**
-
-Create `apps/web/tests/status-badges.test.tsx`:
-
-```tsx
-import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
-import { StatusBadge } from "../src/features/status/StatusBadge";
-
-describe("状态标签", () => {
-  it("needs_review 显示待核验并给出原因", () => {
-    render(<StatusBadge kind="needs_review" detail="引用原文中未找到可对应的数值 999" />);
-    expect(screen.getByText("待核验")).toBeInTheDocument();
-    expect(screen.getByTitle(/999/)).toBeInTheDocument();
-  });
-
-  it("clean not_reported 显示否定检索标签", () => {
-    render(<StatusBadge kind="not_reported" />);
-    expect(screen.getByText("未报告（已做否定检索）")).toBeInTheDocument();
-  });
-
-  it("自动检查通过不写成人工已验证", () => {
-    render(<StatusBadge kind="checks_passed" />);
-    expect(screen.getByText("自动检查通过（非人工）")).toBeInTheDocument();
-    expect(screen.queryByText("已验证")).toBeNull();
-  });
-});
+```ts
+  verification_note?: string;
+  verification?: {
+    model_note?: string | null;
+    checks?: Array<{ kind: "numeric" | "direction"; detail: string }>;
+    needs_review?: boolean;
+  };
+  uncited?: boolean;
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+`ChatMessage.content`：
 
-Run: `corepack pnpm --dir apps/web exec vitest run tests/status-badges.test.tsx`
+```ts
+    verification_notes?: string[];
+    verification_summary?: {
+      needs_review_count: number;
+      model_notes: string[];
+      deterministic_checks: Array<{ kind: "numeric" | "direction"; detail: string }>;
+    };
+```
 
-Expected: FAIL，模块不存在。
-
-- [ ] **Step 3: 写状态组件**
-
-Create `apps/web/src/features/status/StatusBadge.tsx`:
+`StatusBadge.tsx`：
 
 ```tsx
 const LABELS = {
   needs_review: { text: "待核验", tone: "danger", title: "确定性检查失败或证据冲突" },
   not_reported: { text: "未报告（已做否定检索）", tone: "warn", title: "论文明确未报告该维度" },
   not_reported_conflict: { text: "待核验（否定检索命中）", tone: "danger", title: "模型称未报告，但正文检索到证据" },
-  checks_passed: { text: "自动检查通过（非人工）", tone: "ok", title: "数字与方向检查通过，不代表人工确认" },
+  none: { text: "", tone: "ok", title: "" },
 } as const;
 
 export type StatusKind = keyof typeof LABELS;
 
 export function StatusBadge({ kind, detail }: { kind: StatusKind; detail?: string | null }) {
   const spec = LABELS[kind];
-  const title = detail ? `${spec.title}：${detail}` : spec.title;
+  if (!spec.text) return null;
   return (
-    <span className={`badge badge-${spec.tone}`} title={title} data-status={kind}>
+    <span className={`badge badge-${spec.tone}`} title={detail ? `${spec.title}：${detail}` : spec.title} data-status={kind}>
       {spec.text}
     </span>
   );
 }
 ```
 
-- [ ] **Step 4: 接入总览与聊天**
+- [ ] **Step 5: Thread 消息级聚合**
+
+在 `Thread.tsx` 中增加：
+
+```tsx
+function VerificationSummary({ content }: { content: NonNullable<ChatMessage["content"]> }) {
+  const summary = content.verification_summary;
+  const fallbackNotes = content.verification_notes ?? [];
+  const notes = summary?.model_notes?.length ? summary.model_notes : fallbackNotes;
+  const checks = summary?.deterministic_checks ?? [];
+  const count = summary?.needs_review_count ?? notes.length + checks.length;
+  if (!count && !notes.length && !checks.length) return null;
+  return (
+    <details className="verification-summary">
+      <summary>{count} 条引用需复核</summary>
+      <ul>
+        {notes.map((note) => <li key={`note-${note}`}>模型自述：{note}</li>)}
+        {checks.map((check) => <li key={`${check.kind}-${check.detail}`}>{check.kind === "numeric" ? "数字未对上" : "方向冲突"}：{check.detail}</li>)}
+      </ul>
+    </details>
+  );
+}
+```
+
+citation 块改为：
+
+```tsx
+          if (block.type === "citation") {
+            return (
+              <div key={index} className="citation-block">
+                <span>{block.text}</span>
+                {(block.verification?.checks ?? []).map((check) => (
+                  <span key={`${check.kind}-${check.detail}`} className="badge badge-warn" title={check.detail}>
+                    {check.kind === "numeric" ? "数字未对上" : "方向冲突"}
+                  </span>
+                ))}
+                <div className="citation-row">
+                  {(block.evidence_ids ?? []).map((evidenceId) => <EvidenceChip key={evidenceId} evidenceId={evidenceId} />)}
+                </div>
+              </div>
+            );
+          }
+```
+
+无证据 text block：
+
+```tsx
+          if (block.type === "text" && block.uncited) {
+            return (
+              <span key={index} className="citation-block">
+                {block.text}
+                <span className="badge">无引用证据</span>
+              </span>
+            );
+          }
+```
+
+在 `blocks.map` 之后、`AssistantTrace` 之前加 `<VerificationSummary content={content} />`。
+
+- [ ] **Step 6: Overview 去重**
 
 在两个文件顶部加入：
 
@@ -2247,59 +2596,48 @@ export function StatusBadge({ kind, detail }: { kind: StatusKind; detail?: strin
 import { StatusBadge } from "../status/StatusBadge";
 ```
 
-`OverviewPage.tsx` 的摘要行把两个内联 `badge` 替换为：
+在 `OverviewPage.tsx` 顶部 `useMemo`：
 
 ```tsx
-                      {sentence.status === "needs_review" ? (
-                        <StatusBadge kind="needs_review" detail={detail.data.card?.summary_sentences[index]?.verification_note} />
-                      ) : sentence.statement_type === "not_reported" ? (
-                        <StatusBadge kind="not_reported" />
-                      ) : null}
+  const verificationNotes = useMemo(
+    () => [...new Set((detail.data?.card?.summary_sentences ?? []).map((item) => item.verification_note).filter(Boolean))],
+    [detail.data?.card?.summary_sentences],
+  );
 ```
 
-`Thread.tsx` 的 citation 块把“待核验”badge 替换为：
+摘要行只保留：
 
 ```tsx
-                  {block.citation_state === "unverified" ? (
-                    <StatusBadge kind="needs_review" detail={block.verification_note} />
-                  ) : null}
+                      {sentence.status === "needs_review" ? <StatusBadge kind="needs_review" /> : null}
+                      {sentence.statement_type === "not_reported" ? <StatusBadge kind="not_reported" /> : null}
+                      {sentence.statement_type === "not_reported_conflict" ? <StatusBadge kind="not_reported_conflict" /> : null}
 ```
 
-并在 citation 块下方按 `block.verification` 渲染检查标签（数字/方向），不再把 note 塞进正文：
+删除行内 `verification_note` 文本；在摘要卡底部加：
 
 ```tsx
-                {block.verification?.model_note ? (
-                  <span className="tiny muted">模型自述：{block.verification.model_note}</span>
-                ) : null}
-                {(block.verification?.checks ?? []).map((check) => (
-                  <span key={check.kind} className="badge badge-warn" title={check.detail}>
-                    {check.kind === "numeric" ? "数字未对上" : "方向冲突"}
-                  </span>
-                ))}
+              {verificationNotes.length ? (
+                <details className="verification-summary">
+                  <summary>核验说明（{verificationNotes.length}）</summary>
+                  <ul>{verificationNotes.map((note) => <li key={note}>{note}</li>)}</ul>
+                </details>
+              ) : null}
 ```
 
-- [ ] **Step 5: 运行测试确认通过**
+- [ ] **Step 7: 运行测试**
 
-Run: `corepack pnpm --dir apps/web exec vitest run tests/status-badges.test.tsx tests/stream08-thread.test.tsx`
+Run: `cd server && .venv/bin/python -m pytest tests/test_chat_verification_split.py tests/test_model01_chat_output.py -q`；`corepack pnpm --dir apps/web exec vitest run tests/status-badges.test.tsx tests/verification-summary.test.tsx tests/stream08-thread.test.tsx`
 
-Expected: PASS；如类型缺 `verification`，在 `apps/web/src/api/types.ts` 的 citation block 类型补：
+Expected: PASS。
 
-```ts
-    verification?: { model_note?: string | null; checks?: Array<{ kind: "numeric" | "direction"; detail: string }> };
-```
-
-- [ ] **Step 6: 提交**
+- [ ] **Step 8: 提交**
 
 ```bash
-git add apps/web/src/features/status/StatusBadge.tsx apps/web/src/features/papers/OverviewPage.tsx apps/web/src/features/chat/Thread.tsx apps/web/src/api/types.ts apps/web/tests/status-badges.test.tsx
-git commit -m "feat(fidelity37): unify evidence status labels"
+git add server/app/services/chat.py apps/web/src/api/types.ts apps/web/src/features/chat/Thread.tsx apps/web/src/features/papers/OverviewPage.tsx apps/web/src/features/status/StatusBadge.tsx server/tests/test_chat_verification_split.py apps/web/tests/status-badges.test.tsx apps/web/tests/verification-summary.test.tsx
+git commit -m "fix(fidelity37): aggregate citation review notes"
 ```
 
----
-
-## Phase 2：原文优先阅读器
-
-### Task 13：页面证据 payload 增加 block_id
+### Task 8：页面 evidence 暴露 block_id
 
 **Files:**
 - Modify: `server/app/services/documents_query.py:304-306`
@@ -2308,7 +2646,7 @@ git commit -m "feat(fidelity37): unify evidence status labels"
 
 - [ ] **Step 1: 写失败测试**
 
-Create `server/tests/test_page_payload_block_id.py`:
+Create `server/tests/test_page_payload_block_id.py`（使用 Task 4 的 `_seed` 模式，创建 Project/Document/ParseRun/Page/Block/Evidence，调用 `page_payload`）：
 
 ```python
 from __future__ import annotations
@@ -2328,67 +2666,15 @@ def test_page_payload_exposes_evidence_block_id(tmp_path: pathlib.Path) -> None:
     with db.session() as session:
         session.add(Project(id="prj_payload", name="页面", research_direction="反馈"))
         session.flush()
-        session.add(
-            Document(
-                id="doc_payload",
-                project_id="prj_payload",
-                paper_no="P1",
-                title="页面",
-                file_sha256="hash",
-                stored_path="synthetic.pdf",
-                page_count=1,
-                status="ready",
-            )
-        )
+        session.add(Document(id="doc_payload", project_id="prj_payload", paper_no="P1", title="页面", file_sha256="hash", stored_path="synthetic.pdf", page_count=1, status="ready"))
         session.flush()
         session.add(ParseRun(id="pr_payload", document_id="doc_payload", status="succeeded"))
         session.flush()
-        session.add(
-            Page(
-                id="pg_payload",
-                document_id="doc_payload",
-                parse_run_id="pr_payload",
-                pdf_page_index=0,
-                width=600,
-                height=800,
-                text="Participants were 96 children.",
-            )
-        )
+        session.add(Page(id="pg_payload", document_id="doc_payload", parse_run_id="pr_payload", pdf_page_index=0, width=600, height=800, text="Participants were 96 children."))
         session.flush()
-        session.add(
-            Block(
-                id="blk_payload",
-                document_id="doc_payload",
-                page_id="pg_payload",
-                page_index=0,
-                block_no=0,
-                reading_order=0,
-                kind="text",
-                section="methods",
-                indexed=True,
-                text="Participants were 96 children.",
-            )
-        )
+        session.add(Block(id="blk_payload", document_id="doc_payload", page_id="pg_payload", page_index=0, block_no=0, reading_order=0, kind="text", section="methods", indexed=True, text="Participants were 96 children."))
         session.flush()
-        session.add(
-            Evidence(
-                id="ev_payload",
-                project_id="prj_payload",
-                document_id="doc_payload",
-                block_id="blk_payload",
-                page_id="pg_payload",
-                page_index=0,
-                quote_raw="Participants were 96 children.",
-                quote_norm="participants were 96 children.",
-                quote_hash="hash-ev",
-                bbox_json=[0.1, 0.1, 0.9, 0.2],
-                char_start=0,
-                char_end=32,
-                parser_version="4.2.3-adapter-6",
-                state="active",
-                confidence="high",
-            )
-        )
+        session.add(Evidence(id="ev_payload", project_id="prj_payload", document_id="doc_payload", block_id="blk_payload", page_id="pg_payload", page_index=0, quote_raw="Participants were 96 children.", quote_norm="participants were 96 children.", quote_hash="hash-ev", bbox_json=[0.1, 0.1, 0.9, 0.2], char_start=0, char_end=32, parser_version="4.2.3-adapter-6", state="active", confidence="high"))
         session.commit()
         payload = page_payload(session, "doc_payload", 0)
         assert payload["evidence"][0]["block_id"] == "blk_payload"
@@ -2398,32 +2684,26 @@ def test_page_payload_exposes_evidence_block_id(tmp_path: pathlib.Path) -> None:
 
 Run: `cd server && .venv/bin/python -m pytest tests/test_page_payload_block_id.py -q`
 
-Expected: FAIL，`KeyError: 'block_id'`。
+Expected: FAIL，KeyError。
 
-- [ ] **Step 3: 增加字段**
+- [ ] **Step 3: 增加字段与类型**
 
-`documents_query.py` 的 evidence 列表：
+`documents_query.py` evidence 列表：
 
 ```python
         "evidence": [
-            {
-                "id": e.id,
-                "block_id": e.block_id,
-                "bbox": e.bbox_json,
-                "quote": e.quote_raw,
-                "state": e.state,
-            }
+            {"id": e.id, "block_id": e.block_id, "bbox": e.bbox_json, "quote": e.quote_raw, "state": e.state}
             for e in evidence
         ],
 ```
 
-`apps/web/src/api/types.ts` 的 `PagePayload.evidence`：
+`types.ts`：
 
 ```ts
   evidence: Array<{ id: string; block_id?: string | null; bbox: number[]; quote: string; state: string }>;
 ```
 
-- [ ] **Step 4: 运行测试确认通过**
+- [ ] **Step 4: 运行测试**
 
 Run: `cd server && .venv/bin/python -m pytest tests/test_page_payload_block_id.py tests/test_parse_migration.py -q`
 
@@ -2433,10 +2713,14 @@ Expected: PASS。
 
 ```bash
 git add server/app/services/documents_query.py apps/web/src/api/types.ts server/tests/test_page_payload_block_id.py
-git commit -m "feat(fidelity37): expose evidence block ids to the reader"
+git commit -m "feat(fidelity37): expose evidence block ids"
 ```
 
-### Task 14：PDF 文档加载与原生文本层
+---
+
+## Phase 2：原文阅读器
+
+### Task 9：PDF 文档加载与可取消文本层
 
 **Files:**
 - Create: `apps/web/src/features/pdf/usePdfDocument.ts`
@@ -2452,29 +2736,28 @@ import { describe, expect, it, vi } from "vitest";
 import { renderTextLayer } from "../src/features/pdf/pdfTextLayer";
 
 describe("pdfTextLayer", () => {
-  it("sets the CSS scale factor and renders the native text layer", async () => {
+  it("sets --scale-factor and cancels the native layer", async () => {
     const container = document.createElement("div");
     const layer = { render: vi.fn().mockResolvedValue(undefined), cancel: vi.fn() };
     const TextLayer = vi.fn(() => layer);
     const page = { getTextContent: vi.fn().mockResolvedValue({ items: [] }) };
     const viewport = { scale: 2, width: 1224, height: 1584 };
 
-    const handle = await renderTextLayer(
-      { TextLayer } as never,
-      page as never,
-      container,
-      viewport as never,
-    );
+    const handle = await renderTextLayer({ TextLayer } as never, page as never, container, viewport as never);
 
     expect(container.style.getPropertyValue("--scale-factor")).toBe("2");
-    expect(TextLayer).toHaveBeenCalledWith({
-      textContentSource: { items: [] },
-      container,
-      viewport,
-    });
-    expect(layer.render).toHaveBeenCalledTimes(1);
+    expect(TextLayer).toHaveBeenCalledWith({ textContentSource: { items: [] }, container, viewport });
     handle.cancel();
     expect(layer.cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("propagates a layer render failure instead of swallowing it", async () => {
+    const layer = { render: vi.fn().mockRejectedValue(new Error("cmap missing")), cancel: vi.fn() };
+    const TextLayer = vi.fn(() => layer);
+    const page = { getTextContent: vi.fn().mockResolvedValue({ items: [] }) };
+    await expect(
+      renderTextLayer({ TextLayer } as never, page as never, document.createElement("div"), { scale: 1, width: 600, height: 800 } as never),
+    ).rejects.toThrow("cmap missing");
   });
 });
 ```
@@ -2505,11 +2788,7 @@ export async function renderTextLayer(
   container.style.width = `${viewport.width}px`;
   container.style.height = `${viewport.height}px`;
   const textContent = await page.getTextContent();
-  const layer = new pdfjs.TextLayer({
-    textContentSource: textContent,
-    container,
-    viewport,
-  });
+  const layer = new pdfjs.TextLayer({ textContentSource: textContent, container, viewport });
   await layer.render();
   return { cancel: () => layer.cancel() };
 }
@@ -2545,10 +2824,7 @@ export function usePdfDocument(paperId: string): PdfDocumentState {
         const pdfjs = await import("pdfjs-dist");
         const workerUrl = (await import("pdfjs-dist/build/pdf.worker.min.mjs?url")).default;
         pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
-        const options = buildPdfDocumentOptions(
-          apiUrl(`/api/v1/documents/${paperId}/file`),
-          authHeaders(),
-        );
+        const options = buildPdfDocumentOptions(apiUrl(`/api/v1/documents/${paperId}/file`), authHeaders());
         loaded = await pdfjs.getDocument(options).promise;
         if (cancelled) {
           await loaded.destroy();
@@ -2573,16 +2849,16 @@ export function usePdfDocument(paperId: string): PdfDocumentState {
 
 Run: `corepack pnpm --dir apps/web exec vitest run tests/pdf-text-layer.test.ts && corepack pnpm --dir apps/web typecheck`
 
-Expected: PASS；`TextLayer` 由 pdfjs-dist 4.10.38 类型导出，无新依赖。
+Expected: PASS；无新依赖。
 
 - [ ] **Step 6: 提交**
 
 ```bash
 git add apps/web/src/features/pdf/usePdfDocument.ts apps/web/src/features/pdf/pdfTextLayer.ts apps/web/tests/pdf-text-layer.test.ts
-git commit -m "feat(fidelity37): render the native pdf.js text layer"
+git commit -m "feat(fidelity37): load pdf documents and native text layers with cancellation"
 ```
 
-### Task 15：证据绑定：block_id 优先，quote/bbox 兜底
+### Task 10：证据绑定（block_id 优先，quote/bbox 兜底）
 
 **Files:**
 - Create: `apps/web/src/features/pdf/evidenceBinding.ts`
@@ -2603,36 +2879,28 @@ const blocks = [
 ];
 
 describe("evidenceBinding", () => {
-  it("prefers the persisted block_id over a duplicate quote", () => {
-    const evidence = { id: "ev_b", block_id: "blk_b", bbox: [0.1, 0.2, 0.9, 0.23], quote: "Shared running header" };
-    expect(evidenceBlockId(evidence, blocks)).toBe("blk_b");
+  it("prefers block_id over a duplicate quote", () => {
+    expect(evidenceBlockId({ id: "ev_b", block_id: "blk_b", bbox: [0.1, 0.2, 0.9, 0.23], quote: "Shared running header" }, blocks)).toBe("blk_b");
   });
 
-  it("falls back to a unique normalized quote, then bbox", () => {
-    const quoteOnly = { id: "ev_q", bbox: [0.1, 0.2, 0.9, 0.23], quote: "shared   running header" };
-    expect(evidenceBlockId(quoteOnly, [blocks[1]])).toBe("blk_b");
-    const bboxOnly = { id: "ev_x", bbox: [0.1, 0.201, 0.89, 0.229], quote: "different text" };
-    expect(evidenceBlockId(bboxOnly, blocks)).toBe("blk_b");
+  it("falls back to a unique normalized quote and then bbox", () => {
+    expect(evidenceBlockId({ id: "ev_q", bbox: [0.1, 0.2, 0.9, 0.23], quote: "shared   running header" }, [blocks[1]])).toBe("blk_b");
+    expect(evidenceBlockId({ id: "ev_x", bbox: [0.1, 0.201, 0.89, 0.229], quote: "different" }, blocks)).toBe("blk_b");
   });
 
-  it("returns every evidence whose bbox intersects the selection", () => {
+  it("returns every intersecting evidence for a selection", () => {
     const page = {
-      width: 600,
-      height: 800,
       evidence: [
         { id: "ev_top", block_id: "blk_a", bbox: [0.1, 0.05, 0.9, 0.08], quote: "top" },
         { id: "ev_bottom", block_id: "blk_b", bbox: [0.1, 0.2, 0.9, 0.23], quote: "bottom" },
       ],
     } as PagePayload;
-    const pageRect = { left: 0, top: 0, width: 600, height: 800 };
-    const hits = evidenceHitsForRects(pageRect, [{ left: 50, top: 30, right: 550, bottom: 200 }], page.evidence);
+    const hits = evidenceHitsForRects({ left: 0, top: 0, width: 600, height: 800 }, [{ left: 50, top: 30, right: 550, bottom: 200 }], page.evidence);
     expect(hits.map((hit) => hit.evidenceId)).toEqual(["ev_top", "ev_bottom"]);
   });
 
-  it("builds a single evidence id map for the reflow view", () => {
-    const page = {
-      evidence: [{ id: "ev_b", block_id: "blk_b", bbox: [0.1, 0.2, 0.9, 0.23], quote: "x" }],
-    } as PagePayload;
+  it("builds a single map for the reflow view", () => {
+    const page = { evidence: [{ id: "ev_b", block_id: "blk_b", bbox: [0.1, 0.2, 0.9, 0.23], quote: "x" }] } as PagePayload;
     expect(evidenceMapForBlocks(page, blocks).get("blk_b")).toBe("ev_b");
   });
 });
@@ -2670,9 +2938,12 @@ function normaliseQuote(text: string): string {
 }
 
 function rectOf(rect: RectLike) {
-  const right = rect.right ?? rect.left + (rect.width ?? 0);
-  const bottom = rect.bottom ?? rect.top + (rect.height ?? 0);
-  return { left: rect.left, top: rect.top, right, bottom };
+  return {
+    left: rect.left,
+    top: rect.top,
+    right: rect.right ?? rect.left + (rect.width ?? 0),
+    bottom: rect.bottom ?? rect.top + (rect.height ?? 0),
+  };
 }
 
 function overlapArea(a: ReturnType<typeof rectOf>, b: ReturnType<typeof rectOf>): number {
@@ -2694,10 +2965,7 @@ export function evidenceBlockId(
   const centerY = (y0 + y1) / 2;
   const containing = blocks.filter(
     (block) =>
-      centerX >= block.bbox[0] &&
-      centerX <= block.bbox[2] &&
-      centerY >= block.bbox[1] &&
-      centerY <= block.bbox[3],
+      centerX >= block.bbox[0] && centerX <= block.bbox[2] && centerY >= block.bbox[1] && centerY <= block.bbox[3],
   );
   return containing.length === 1 ? containing[0].id : null;
 }
@@ -2714,28 +2982,19 @@ export function evidenceHitsForRects(
   return evidence
     .map((item) => {
       const [x0, y0, x1, y1] = item.bbox;
-      const box = rectOf({
-        left: page.left + x0 * width,
-        top: page.top + y0 * height,
-        right: page.left + x1 * width,
-        bottom: page.top + y1 * height,
-      });
-      const overlap = rects.reduce((sum, rect) => sum + overlapArea(rectOf(rect), box), 0);
+      const box = rectOf({ left: page.left + x0 * width, top: page.top + y0 * height, right: page.left + x1 * width, bottom: page.top + y1 * height });
       return {
         evidenceId: item.id,
         blockId: item.block_id ?? null,
         bbox: item.bbox,
-        overlap,
+        overlap: rects.reduce((sum, rect) => sum + overlapArea(rectOf(rect), box), 0),
       };
     })
     .filter((hit) => hit.overlap > 0)
     .sort((left, right) => right.overlap - left.overlap);
 }
 
-export function evidenceMapForBlocks(
-  page: PagePayload,
-  blocks: Array<{ id: string; text: string; bbox: number[] }>,
-): Map<string, string> {
+export function evidenceMapForBlocks(page: PagePayload, blocks: Array<{ id: string; text: string; bbox: number[] }>): Map<string, string> {
   const map = new Map<string, string>();
   for (const evidence of page.evidence) {
     const blockId = evidenceBlockId(evidence, blocks);
@@ -2745,20 +3004,20 @@ export function evidenceMapForBlocks(
 }
 ```
 
-- [ ] **Step 4: 运行测试确认通过**
+- [ ] **Step 4: 运行测试**
 
 Run: `corepack pnpm --dir apps/web exec vitest run tests/original-evidence.test.ts`
 
-Expected: PASS（4 passed）。
+Expected: PASS。
 
 - [ ] **Step 5: 提交**
 
 ```bash
 git add apps/web/src/features/pdf/evidenceBinding.ts apps/web/tests/original-evidence.test.ts
-git commit -m "feat(fidelity37): bind evidence by block id, quote and bbox"
+git commit -m "feat(fidelity37): bind evidence by id, quote and bbox"
 ```
 
-### Task 16：原文连续页视图
+### Task 11：原文视图：fit-width、旋转占位、取消与重试
 
 **Files:**
 - Create: `apps/web/src/features/pdf/OriginalPdfViewer.tsx`
@@ -2774,95 +3033,45 @@ import { describe, expect, it, vi } from "vitest";
 import type { PagePayload } from "../src/api/types";
 import { OriginalPdfViewer } from "../src/features/pdf/OriginalPdfViewer";
 
+Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, value: 900 });
+
 const renderTask = { promise: Promise.resolve(), cancel: vi.fn() };
 const textLayer = { render: vi.fn().mockResolvedValue(undefined), cancel: vi.fn() };
 const page = {
-  getViewport: vi.fn(({ scale }: { scale: number }) => ({
-    scale,
-    width: 600 * scale,
-    height: 800 * scale,
-    rotation: 0,
-  })),
+  getViewport: ({ scale }: { scale: number }) => ({ scale, width: 600 * scale, height: 800 * scale, rotation: 90 }),
   render: vi.fn(() => renderTask),
   getTextContent: vi.fn().mockResolvedValue({ items: [] }),
 };
 const doc = { getPage: vi.fn().mockResolvedValue(page) };
 
-vi.mock("pdfjs-dist", () => ({
-  TextLayer: vi.fn(() => textLayer),
-}));
-
-vi.mock("../src/features/pdf/pdfTextLayer", () => ({
-  renderTextLayer: vi.fn().mockResolvedValue({ cancel: vi.fn() }),
-}));
+vi.mock("pdfjs-dist", () => ({ TextLayer: vi.fn(() => textLayer) }));
+vi.mock("../src/features/pdf/pdfTextLayer", () => ({ renderTextLayer: vi.fn().mockResolvedValue({ cancel: vi.fn() }) }));
 
 const PAGES = new Map<number, PagePayload>([
-  [
-    0,
-    {
-      page_index: 0,
-      width: 600,
-      height: 800,
-      rotation: 0,
-      text: "Participants were 96 children.",
-      text_source: "mineru_native",
-      blocks: [],
-      evidence: [{ id: "ev_0", block_id: "blk_0", bbox: [0.1, 0.1, 0.9, 0.2], quote: "Participants", state: "active" }],
-    },
-  ],
+  [0, { page_index: 0, width: 600, height: 800, rotation: 90, text: "Participants", text_source: "mineru_native", blocks: [], evidence: [{ id: "ev_0", block_id: "blk_0", bbox: [0.1, 0.1, 0.9, 0.2], quote: "Participants", state: "active" }] }],
 ]);
 
 describe("OriginalPdfViewer", () => {
-  it("renders an original page canvas and evidence layer", async () => {
-    render(
-      <OriginalPdfViewer
-        doc={doc as never}
-        pageCount={1}
-        pageIndex={0}
-        zoom={1}
-        pages={PAGES}
-        focusEvidence="ev_0"
-        scrollTo={{ index: 0, token: 0 }}
-        onPageChange={vi.fn()}
-        onSelection={vi.fn()}
-      />,
-    );
-    await waitFor(() => expect(doc.getPage).toHaveBeenCalledWith(1));
-    expect(document.querySelector('[data-page-index="0"] canvas')).not.toBeNull();
-    expect(await screen.findByTestId("evidence-highlight")).toBeInTheDocument();
+  it("computes fit-width and reports it once", async () => {
+    const onFitWidth = vi.fn();
+    render(<OriginalPdfViewer doc={doc as never} pageCount={1} pageIndex={0} zoom={1} pages={PAGES} focusEvidence={null} scrollTo={{ index: 0, token: 0 }} onFitWidth={onFitWidth} onPageChange={vi.fn()} onSelection={vi.fn()} />);
+    await waitFor(() => expect(onFitWidth).toHaveBeenCalled());
+    expect(onFitWidth.mock.calls[0][0]).toBeGreaterThan(1);
   });
 
-  it("re-renders at a larger CSS width when zoom changes", async () => {
-    const { rerender } = render(
-      <OriginalPdfViewer
-        doc={doc as never}
-        pageCount={1}
-        pageIndex={0}
-        zoom={1}
-        pages={PAGES}
-        focusEvidence={null}
-        scrollTo={{ index: 0, token: 0 }}
-        onPageChange={vi.fn()}
-        onSelection={vi.fn()}
-      />,
-    );
-    await waitFor(() => expect(document.querySelector("canvas")).not.toBeNull());
-    const first = document.querySelector<HTMLCanvasElement>("canvas")!;
-    expect(first.style.width).toBe("600px");
-    rerender(
-      <OriginalPdfViewer
-        doc={doc as never}
-        pageCount={1}
-        pageIndex={0}
-        zoom={2}
-        pages={PAGES}
-        focusEvidence={null}
-        scrollTo={{ index: 0, token: 0 }}
-        onPageChange={vi.fn()}
-        onSelection={vi.fn()}
-      />,
-    );
-    await waitFor(() => expect(document.querySelector<HTMLCanvasElement>("canvas")!.style.width).toBe("1200px"));
+  it("uses rotated page metrics for placeholders and shows evidence", async () => {
+    render(<OriginalPdfViewer doc={doc as never} pageCount={2} pageIndex={0} zoom={1} pages={PAGES} focusEvidence="ev_0" scrollTo={{ index: 0, token: 0 }} onFitWidth={vi.fn()} onPageChange={vi.fn()} onSelection={vi.fn()} />);
+    await waitFor(() => expect(document.querySelector('[data-page-index="0"] canvas')).not.toBeNull());
+    expect(await screen.findByTestId("evidence-highlight")).toBeInTheDocument();
+    const placeholder = document.querySelector('[data-page-index="1"]') as HTMLElement;
+    expect(placeholder.style.height).not.toBe("800px");
+  });
+
+  it("shows a render error and retries instead of swallowing it", async () => {
+    page.render.mockReturnValueOnce({ promise: Promise.reject(new Error("render failed")), cancel: vi.fn() });
+    render(<OriginalPdfViewer doc={doc as never} pageCount={1} pageIndex={0} zoom={1} pages={PAGES} focusEvidence={null} scrollTo={{ index: 0, token: 0 }} onFitWidth={vi.fn()} onPageChange={vi.fn()} onSelection={vi.fn()} />);
+    expect(await screen.findByText(/PDF 页面渲染失败/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "重试本页" })).toBeInTheDocument();
   });
 });
 ```
@@ -2876,19 +3085,29 @@ Expected: FAIL，模块不存在。
 - [ ] **Step 3: 写 `OriginalPdfViewer.tsx`**
 
 ```tsx
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { PDFDocumentProxy, RenderTask } from "pdfjs-dist";
 import type { PagePayload } from "../../api/types";
 import { evidenceHitsForRects } from "./evidenceBinding";
 import { renderTextLayer, type TextLayerHandle } from "./pdfTextLayer";
 
 const RENDER_RADIUS = 2;
+const MIN_ZOOM = 0.5;
+const MAX_ZOOM = 3;
+const HORIZONTAL_PADDING = 32;
 
 export interface ReaderSelection {
   text: string;
   pageIndex: number;
   evidenceIds: string[];
   blockId: string | null;
+  pointer: { x: number; y: number };
+}
+
+interface PageMetrics {
+  width: number;
+  height: number;
+  rotation: number;
 }
 
 interface PageLayerProps {
@@ -2897,17 +3116,22 @@ interface PageLayerProps {
   zoom: number;
   payload: PagePayload | undefined;
   focusEvidence: string | null;
+  metrics: PageMetrics | undefined;
+  retryToken: number;
   active: boolean;
 }
 
-function PageLayer({ doc, pageNumber, zoom, payload, focusEvidence, active }: PageLayerProps) {
+function PageLayer({ doc, pageNumber, zoom, payload, focusEvidence, metrics, retryToken, active }: PageLayerProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const textRef = useRef<HTMLDivElement>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [localRetry, setLocalRetry] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
     let renderTask: RenderTask | null = null;
     let textLayer: TextLayerHandle | null = null;
+    setError(null);
     (async () => {
       const page = await doc.getPage(pageNumber);
       if (cancelled) return;
@@ -2920,47 +3144,55 @@ function PageLayer({ doc, pageNumber, zoom, payload, focusEvidence, active }: Pa
       canvas.height = Math.floor(viewport.height * ratio);
       canvas.style.width = `${viewport.width}px`;
       canvas.style.height = `${viewport.height}px`;
-      renderTask = page.render({
-        canvasContext: context,
-        viewport,
-        transform: ratio === 1 ? undefined : [ratio, 0, 0, ratio, 0, 0],
-      });
+      renderTask = page.render({ canvasContext: context, viewport, transform: ratio === 1 ? undefined : [ratio, 0, 0, ratio, 0, 0] });
       await renderTask.promise;
       if (cancelled || !textRef.current) return;
       const pdfjs = await import("pdfjs-dist");
       textLayer = await renderTextLayer(pdfjs, page, textRef.current, viewport);
-    })().catch(() => undefined);
+    })().catch((cause) => {
+      if (!cancelled) setError(cause instanceof Error ? `PDF 页面渲染失败：${cause.message}` : "PDF 页面渲染失败");
+    });
     return () => {
       cancelled = true;
       renderTask?.cancel();
       textLayer?.cancel();
     };
-  }, [doc, pageNumber, zoom]);
+  }, [doc, pageNumber, zoom, retryToken, localRetry]);
+
+  useEffect(() => {
+    if (!focusEvidence || !payload) return;
+    const target = document.querySelector(`[data-evidence-id="${focusEvidence}"]`);
+    target?.scrollIntoView({ block: "center" });
+  }, [focusEvidence, payload]);
 
   const evidence = payload?.evidence ?? [];
+  const dimensions = metrics ? { width: metrics.width * zoom, height: metrics.height * zoom } : undefined;
   return (
     <div
       className="pdf-page"
       data-page-index={pageNumber - 1}
       data-active={active ? "true" : undefined}
+      style={dimensions ? { width: dimensions.width, minHeight: dimensions.height } : { aspectRatio: "3 / 4" }}
     >
       <canvas ref={canvasRef} aria-label={`PDF 第 ${pageNumber} 页`} />
       <div className="pdf-evidence-layer" aria-hidden="true">
         {evidence.map((item) => (
           <div
             key={item.id}
+            data-evidence-id={item.id}
             className={`pdf-evidence${item.id === focusEvidence ? " is-active" : ""}`}
             data-testid={item.id === focusEvidence ? "evidence-highlight" : undefined}
-            style={{
-              left: `${item.bbox[0] * 100}%`,
-              top: `${item.bbox[1] * 100}%`,
-              width: `${(item.bbox[2] - item.bbox[0]) * 100}%`,
-              height: `${(item.bbox[3] - item.bbox[1]) * 100}%`,
-            }}
+            style={{ left: `${item.bbox[0] * 100}%`, top: `${item.bbox[1] * 100}%`, width: `${(item.bbox[2] - item.bbox[0]) * 100}%`, height: `${(item.bbox[3] - item.bbox[1]) * 100}%` }}
           />
         ))}
       </div>
       <div ref={textRef} className="pdf-text-layer" />
+      {error ? (
+        <div className="error-block" role="alert">
+          <span>{error}</span>
+          <button className="btn btn-sm" type="button" onClick={() => setLocalRetry((value) => value + 1)}>重试本页</button>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -2973,40 +3205,63 @@ export interface OriginalPdfViewerProps {
   pages: Map<number, PagePayload>;
   focusEvidence: string | null;
   scrollTo: { index: number; token: number };
+  onFitWidth: (zoom: number) => void;
   onPageChange: (index: number) => void;
   onSelection: (selection: ReaderSelection) => void;
 }
 
-export function OriginalPdfViewer({
-  doc,
-  pageCount,
-  pageIndex,
-  zoom,
-  pages,
-  focusEvidence,
-  scrollTo,
-  onPageChange,
-  onSelection,
-}: OriginalPdfViewerProps) {
+export function OriginalPdfViewer({ doc, pageCount, pageIndex, zoom, pages, focusEvidence, scrollTo, onFitWidth, onPageChange, onSelection }: OriginalPdfViewerProps) {
   const viewerRef = useRef<HTMLDivElement>(null);
+  const [metrics, setMetrics] = useState<Map<number, PageMetrics>>(new Map());
+  const [viewportWidth, setViewportWidth] = useState(0);
+  const fitted = useRef(false);
   const lastScrollToken = useRef(0);
+  const previousZoom = useRef(zoom);
   const onPageChangeRef = useRef(onPageChange);
   onPageChangeRef.current = onPageChange;
 
   useEffect(() => {
+    fitted.current = false;
+    let cancelled = false;
+    (async () => {
+      const next = new Map<number, PageMetrics>();
+      for (let index = 0; index < pageCount; index += 1) {
+        const page = await doc.getPage(index + 1);
+        const viewport = page.getViewport({ scale: 1 });
+        next.set(index, { width: viewport.width, height: viewport.height, rotation: viewport.rotation });
+      }
+      if (!cancelled) setMetrics(next);
+    })().catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [doc, pageCount]);
+
+  useEffect(() => {
+    const root = viewerRef.current;
+    if (!root) return;
+    const update = () => setViewportWidth(root.clientWidth);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (fitted.current || !metrics.size || !viewportWidth) return;
+    const first = metrics.get(0);
+    if (!first) return;
+    fitted.current = true;
+    onFitWidth(Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, (viewportWidth - HORIZONTAL_PADDING) / first.width)));
+  }, [metrics, viewportWidth, onFitWidth]);
+
+  useEffect(() => {
     const root = viewerRef.current;
     if (!root || pageCount === 0) return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        const visible = entries
-          .filter((entry) => entry.isIntersecting)
-          .sort((left, right) => left.boundingClientRect.top - right.boundingClientRect.top)[0];
-        if (!visible) return;
-        const next = Number((visible.target as HTMLElement).dataset.pageIndex);
-        if (Number.isInteger(next)) onPageChangeRef.current(next);
-      },
-      { root, rootMargin: "-20% 0px -60% 0px", threshold: 0 },
-    );
+    const observer = new IntersectionObserver((entries) => {
+      const visible = entries.filter((entry) => entry.isIntersecting).sort((left, right) => left.boundingClientRect.top - right.boundingClientRect.top)[0];
+      if (!visible) return;
+      const next = Number((visible.target as HTMLElement).dataset.pageIndex);
+      if (Number.isInteger(next)) onPageChangeRef.current(next);
+    }, { root, rootMargin: "-20% 0px -60% 0px", threshold: 0 });
     root.querySelectorAll("[data-page-index]").forEach((element) => observer.observe(element));
     return () => observer.disconnect();
   }, [pageCount]);
@@ -3018,7 +3273,20 @@ export function OriginalPdfViewer({
     target?.scrollIntoView({ block: "start" });
   }, [scrollTo]);
 
-  const onMouseUp = () => {
+  useEffect(() => {
+    if (previousZoom.current === zoom) return;
+    previousZoom.current = zoom;
+    const root = viewerRef.current;
+    const target = root?.querySelector<HTMLElement>(`[data-page-index="${pageIndex}"]`);
+    if (!root || !target) return;
+    const rootRect = root.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    if (targetRect.top < rootRect.top || targetRect.bottom > rootRect.bottom) {
+      target.scrollIntoView({ block: "start" });
+    }
+  }, [zoom, pageIndex]);
+
+  const onMouseUp = (event: React.MouseEvent) => {
     const selection = window.getSelection();
     if (!selection || selection.isCollapsed) return;
     const text = selection.toString().trim();
@@ -3030,15 +3298,8 @@ export function OriginalPdfViewer({
     if (!pageElement) return;
     const index = Number(pageElement.dataset.pageIndex);
     const payload = pages.get(index);
-    const hits = payload
-      ? evidenceHitsForRects(pageElement.getBoundingClientRect(), Array.from(range.getClientRects()), payload.evidence)
-      : [];
-    onSelection({
-      text,
-      pageIndex: index,
-      evidenceIds: hits.map((hit) => hit.evidenceId),
-      blockId: hits[0]?.blockId ?? null,
-    });
+    const hits = payload ? evidenceHitsForRects(pageElement.getBoundingClientRect(), Array.from(range.getClientRects()), payload.evidence) : [];
+    onSelection({ text, pageIndex: index, evidenceIds: hits.map((hit) => hit.evidenceId), blockId: hits[0]?.blockId ?? null, pointer: { x: event.clientX, y: event.clientY } });
   };
 
   return (
@@ -3046,22 +3307,11 @@ export function OriginalPdfViewer({
       {Array.from({ length: pageCount }, (_, index) => {
         const near = Math.abs(index - pageIndex) <= RENDER_RADIUS;
         return near ? (
-          <PageLayer
-            key={index}
-            doc={doc}
-            pageNumber={index + 1}
-            zoom={zoom}
-            payload={pages.get(index)}
-            focusEvidence={focusEvidence}
-            active={index === pageIndex}
-          />
+          <div key={index} className="pdf-page-slot">
+            <PageLayer doc={doc} pageNumber={index + 1} zoom={zoom} payload={pages.get(index)} focusEvidence={focusEvidence} metrics={metrics.get(index)} retryToken={0} active={index === pageIndex} />
+          </div>
         ) : (
-          <div
-            key={index}
-            className="pdf-page pdf-page-placeholder"
-            data-page-index={index}
-            style={{ minHeight: `${800 * zoom}px` }}
-          />
+          <div key={index} className="pdf-page pdf-page-placeholder" data-page-index={index} aria-busy="true" style={{ width: metrics.get(index) ? metrics.get(index)!.width * zoom : undefined, minHeight: metrics.get(index) ? metrics.get(index)!.height * zoom : 600 }} />
         );
       })}
     </div>
@@ -3069,38 +3319,41 @@ export function OriginalPdfViewer({
 }
 ```
 
-- [ ] **Step 4: 运行测试确认通过**
+注意 `PageLayer` 的 `data-page-index` 在页容器上；外层 `pdf-page-slot` 没有 `data-page-index`，观察器仍能看到内部页。占位页有 `data-page-index`。测试查找 `[data-page-index="0"] canvas` 仍成立。
+
+- [ ] **Step 4: 运行测试**
 
 Run: `corepack pnpm --dir apps/web exec vitest run tests/original-viewer.test.tsx`
 
-Expected: PASS。先在 `apps/web/tests/setup.ts` 末尾加入 jsdom 缺少的 `IntersectionObserver`：
+Expected: PASS；若 jsdom 缺 `ResizeObserver`，在 `apps/web/tests/setup.ts` 加：
 
 ```ts
-class MockIntersectionObserver {
+class MockResizeObserver {
   observe() {}
   unobserve() {}
   disconnect() {}
 }
-globalThis.IntersectionObserver = MockIntersectionObserver as never;
+globalThis.ResizeObserver = MockResizeObserver as never;
 ```
 
 - [ ] **Step 5: 提交**
 
 ```bash
 git add apps/web/src/features/pdf/OriginalPdfViewer.tsx apps/web/tests/original-viewer.test.tsx apps/web/tests/setup.ts
-git commit -m "feat(fidelity37): add continuous original PDF viewer"
+git commit -m "feat(fidelity37): render original pages with fit-width and cancellation"
 ```
 
-### Task 17：PdfPage 改为原文主视图，重排移到辅助抽屉
+### Task 12：PdfPage 增量改造，保留 reprocess/进度/批注/深链接/重排
 
 **Files:**
-- Replace: `apps/web/src/features/pdf/PdfPage.tsx`
+- Modify: `apps/web/src/features/pdf/PdfPage.tsx`（保留现有查询、mutation、深链接；替换主区与侧栏）
 - Modify: `apps/web/src/features/pdf/reader.css`
-- Replace: `apps/web/tests/reader-continuous.test.tsx`（旧的“无翻页/画布侧栏”断言删除）
-- Modify: `apps/web/tests/reader-block-types.test.tsx:396-460`（重排改为打开抽屉后再断言）
+- Modify: `apps/web/src/api/types.ts`（`Annotation.locator`）
+- Modify: `apps/web/tests/reader-continuous.test.tsx`（更新旧行为断言，不删除未涉及场景）
+- Modify: `apps/web/tests/reader-block-types.test.tsx:396-460`（重排改为打开抽屉后断言）
 - Test: `apps/web/tests/original-reader.test.tsx`
 
-- [ ] **Step 1: 写失败测试（原文默认）**
+- [ ] **Step 1: 写新行为测试**
 
 Create `apps/web/tests/original-reader.test.tsx`:
 
@@ -3113,12 +3366,7 @@ import type { DocumentDetail, PagePayload } from "../src/api/types";
 import { PdfPage } from "../src/features/pdf/PdfPage";
 
 const apiMock = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), put: vi.fn() }));
-const pdfMock = vi.hoisted(() => ({
-  getDocument: vi.fn(),
-  destroy: vi.fn(),
-  workerOptions: { workerSrc: "" },
-  TextLayer: vi.fn(),
-}));
+const pdfMock = vi.hoisted(() => ({ getDocument: vi.fn(), destroy: vi.fn(), workerOptions: { workerSrc: "" }, TextLayer: vi.fn() }));
 const uiMock = vi.hoisted(() => ({ setDrawerOpen: vi.fn(), pushToast: vi.fn() }));
 
 vi.mock("../src/api/client", () => {
@@ -3132,152 +3380,70 @@ vi.mock("../src/api/client", () => {
   }
   return { api: apiMock, ApiError: MockApiError };
 });
-
-vi.mock("pdfjs-dist", () => ({
-  GlobalWorkerOptions: pdfMock.workerOptions,
-  getDocument: pdfMock.getDocument,
-  TextLayer: pdfMock.TextLayer,
-}));
-
+vi.mock("pdfjs-dist", () => ({ GlobalWorkerOptions: pdfMock.workerOptions, getDocument: pdfMock.getDocument, TextLayer: pdfMock.TextLayer }));
 vi.mock("pdfjs-dist/build/pdf.worker.min.mjs?url", () => ({ default: "worker" }));
-
-vi.mock("../src/features/workspace/WorkspaceLayout", () => ({
-  useWorkspace: () => ({
-    project: {
-      id: "prj_test",
-      name: "测试项目",
-      authors: [],
-      documents: [
-        {
-          id: "doc_1",
-          paper_no: "P1",
-          title: "原文论文",
-          authors: [],
-          year: 2025,
-          doi: null,
-          status: "ready",
-          quality: "high",
-          page_count: 2,
-          has_card: false,
-          last_page_index: 0,
-          reading_status: "unread",
-        },
-      ],
-    },
-  }),
-}));
-
+vi.mock("../src/features/workspace/WorkspaceLayout", () => ({ useWorkspace: () => ({ project: { id: "prj", name: "项目", authors: [], documents: [{ id: "doc_1", paper_no: "P1", title: "原文论文", authors: [], year: 2025, doi: null, status: "ready", quality: "high", page_count: 2, has_card: false, last_page_index: 0, reading_status: "unread" }] } }) }));
 vi.mock("../src/features/chat/ChatContext", () => ({ useChat: () => ({ ask: vi.fn() }) }));
-vi.mock("../src/stores/ui", () => ({
-  useUiStore: (selector: (state: { setDrawerOpen: () => void; pushToast: () => void }) => unknown) => selector(uiMock),
-}));
+vi.mock("../src/stores/ui", () => ({ useUiStore: (selector: (state: { setDrawerOpen: () => void; pushToast: () => void }) => unknown) => selector(uiMock) }));
 
-const DOCUMENT: DocumentDetail = {
-  id: "doc_1",
-  project_id: "prj_test",
-  paper_no: "P1",
-  title: "原文论文",
-  authors: ["作者"],
-  year: 2025,
-  doi: null,
-  status: "ready",
-  quality: "high",
-  page_count: 2,
-  card: null,
-  card_meta: null,
-  summary: [],
-};
-
-function page(index: number): PagePayload {
-  return {
-    page_index: index,
-    width: 600,
-    height: 800,
-    rotation: 0,
-    text: "Participants were 96 children.",
-    text_source: "mineru_native",
-    blocks: [
-      {
-        id: `blk_${index}`,
-        block_no: 0,
-        kind: "text",
-        block_type: "body",
-        bbox: [0.1, 0.1, 0.9, 0.2],
-        text: "Participants were 96 children.",
-        section: "methods",
-        indexed: true,
-      },
-    ],
-    evidence: [
-      { id: `ev_${index}`, block_id: `blk_${index}`, bbox: [0.1, 0.1, 0.9, 0.2], quote: "Participants were 96 children.", state: "active" },
-    ],
-  };
-}
+const DOCUMENT: DocumentDetail = { id: "doc_1", project_id: "prj", paper_no: "P1", title: "原文论文", authors: ["作者"], year: 2025, doi: null, status: "ready", quality: "high", page_count: 2, card: null, card_meta: null, summary: [] };
+const PAGES: PagePayload[] = [0, 1].map((index) => ({ page_index: index, width: 600, height: 800, rotation: 0, text: "Participants were 96 children.", text_source: "mineru_native", blocks: [{ id: `blk_${index}`, block_no: 0, kind: "text", block_type: "body", bbox: [0.1, 0.1, 0.9, 0.2], text: "Participants were 96 children.", section: "methods", indexed: true }], evidence: [{ id: `ev_${index}`, block_id: `blk_${index}`, bbox: [0.1, 0.1, 0.9, 0.2], quote: "Participants were 96 children.", state: "active" }] }));
 
 function renderReader() {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
-    <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={["/p/prj_test/pdf/doc_1?page=0"]}>
-        <Routes>
-          <Route path="/p/:projectId/pdf/:paperId" element={<PdfPage />} />
-        </Routes>
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MemoryRouter initialEntries={["/p/prj/pdf/doc_1?page=0"]}>
+        <Routes><Route path="/p/:projectId/pdf/:paperId" element={<PdfPage />} /></Routes>
       </MemoryRouter>
     </QueryClientProvider>,
   );
 }
 
 beforeEach(() => {
-  apiMock.get.mockReset();
-  apiMock.post.mockReset();
-  apiMock.put.mockReset();
-  pdfMock.getDocument.mockReset();
-  pdfMock.destroy.mockReset();
-  pdfMock.TextLayer.mockReset();
+  apiMock.get.mockReset(); apiMock.post.mockReset(); apiMock.put.mockReset();
   apiMock.get.mockImplementation((path: string) => {
     if (path === "/api/v1/documents/doc_1") return Promise.resolve(DOCUMENT);
-    if (path.endsWith("/pages/0")) return Promise.resolve(page(0));
-    if (path.endsWith("/pages/1")) return Promise.resolve(page(1));
+    if (path.endsWith("/pages/0")) return Promise.resolve(PAGES[0]);
+    if (path.endsWith("/pages/1")) return Promise.resolve(PAGES[1]);
+    if (path.endsWith("/progress")) return Promise.resolve({ last_page_index: 0 });
     if (path.includes("/annotations")) return Promise.resolve({ items: [] });
     return Promise.reject(new Error(path));
   });
-  const renderTask = { promise: Promise.resolve(), cancel: vi.fn() };
-  const pdfPage = {
-    getViewport: ({ scale }: { scale: number }) => ({ scale, width: 600 * scale, height: 800 * scale, rotation: 0 }),
-    render: vi.fn(() => renderTask),
-    getTextContent: vi.fn().mockResolvedValue({ items: [] }),
-  };
-  const layer = { render: vi.fn().mockResolvedValue(undefined), cancel: vi.fn() };
-  pdfMock.TextLayer.mockImplementation(() => layer);
-  pdfMock.getDocument.mockReturnValue({
-    promise: Promise.resolve({ numPages: 2, getPage: vi.fn().mockResolvedValue(pdfPage), destroy: pdfMock.destroy }),
-  });
+  const page = { getViewport: ({ scale }: { scale: number }) => ({ scale, width: 600 * scale, height: 800 * scale, rotation: 0 }), render: vi.fn(() => ({ promise: Promise.resolve(), cancel: vi.fn() })), getTextContent: vi.fn().mockResolvedValue({ items: [] }) };
+  pdfMock.TextLayer.mockImplementation(() => ({ render: vi.fn().mockResolvedValue(undefined), cancel: vi.fn() }));
+  pdfMock.getDocument.mockReturnValue({ promise: Promise.resolve({ numPages: 2, getPage: vi.fn().mockResolvedValue(page), destroy: pdfMock.destroy }) });
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => ({}) as never);
 });
 
 describe("原文优先阅读器", () => {
-  it("默认显示 PDF 原文而不是重排文章", async () => {
+  it("默认原文页，保留解析入口，重排在辅助抽屉", async () => {
     renderReader();
     await waitFor(() => expect(document.querySelector('[data-view="original"]')).not.toBeNull());
     expect(screen.queryByText("RESEARCH ARTICLE")).toBeNull();
-    expect(screen.getByLabelText("PDF 第 1 页")).toBeInTheDocument();
-    expect(document.querySelector(".pdf-text-layer")).not.toBeNull();
+    await screen.findByLabelText("PDF 第 1 页");
+    fireEvent.click(screen.getByRole("button", { name: /重排（辅助）/ }));
+    expect(await screen.findByRole("dialog", { name: /重排（辅助，非原文）/ })).toBeInTheDocument();
   });
 
-  it("上一页/下一页按钮更新当前页", async () => {
+  it("上一页/下一页与 fit-width 缩放可用", async () => {
     renderReader();
     await screen.findByLabelText("PDF 第 1 页");
     fireEvent.click(screen.getByRole("button", { name: "下一页" }));
     await screen.findByText("第 2 / 2 页");
+    const slider = screen.getByLabelText("页面缩放") as HTMLInputElement;
+    await waitFor(() => expect(Number(slider.value)).toBeGreaterThan(1));
   });
 
-  it("重排只在辅助抽屉中打开", async () => {
+  it("未解析时仍显示 PDF 和解析入口", async () => {
+    apiMock.get.mockImplementation((path: string) => {
+      if (path === "/api/v1/documents/doc_1") return Promise.resolve(DOCUMENT);
+      if (path.endsWith("/progress")) return Promise.resolve({ last_page_index: 0 });
+      if (path.includes("/annotations")) return Promise.resolve({ items: [] });
+      return Promise.reject(Object.assign(new Error("尚未解析"), { code: "NOT_PARSED" }));
+    });
     renderReader();
-    await screen.findByLabelText("PDF 第 1 页");
-    fireEvent.click(screen.getByRole("button", { name: /重排（辅助）/ }));
-    const dialog = await screen.findByRole("dialog", { name: /重排（辅助，非原文）/ });
-    expect(dialog).toBeInTheDocument();
-    expect(screen.getByText(/原文以主区 PDF 为准/)).toBeInTheDocument();
+    expect(await screen.findByText("尚未解析")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "解析该文献" })).toBeInTheDocument();
   });
 });
 ```
@@ -3286,100 +3452,51 @@ describe("原文优先阅读器", () => {
 
 Run: `corepack pnpm --dir apps/web exec vitest run tests/original-reader.test.tsx`
 
-Expected: FAIL：默认仍是重排文章，找不到 `[data-view="original"]`。
+Expected: FAIL，默认仍是重排、无原文视图。
 
-- [ ] **Step 3: 重写 `PdfPage.tsx`**
+- [ ] **Step 3: 增量修改 `PdfPage.tsx`**
 
-用下面内容整体替换 `apps/web/src/features/pdf/PdfPage.tsx`：
+保留现有 imports、`documentInfo`、`pageQueries`、`annotation` 查询、`startParse`、`saveProgress`、深链接参数和返回链接。新增/替换：
 
 ```tsx
-import { useEffect, useMemo, useState } from "react";
-import { useMutation, useQueries, useQuery } from "@tanstack/react-query";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { api, ApiError } from "../../api/client";
-import type { Annotation, DocumentDetail, PagePayload } from "../../api/types";
-import { Icon } from "../../components/Icon";
-import { useChat } from "../chat/ChatContext";
-import { useUiStore } from "../../stores/ui";
-import { evidenceMapForBlocks } from "./evidenceBinding";
-import { MarginNotes } from "./MarginNotes";
+import { useQueryClient } from "@tanstack/react-query";
 import { OriginalPdfViewer, type ReaderSelection } from "./OriginalPdfViewer";
-import { arrangeReadingPages, type ReaderBlock } from "./readingOrder";
 import { usePdfDocument } from "./usePdfDocument";
-import { useWorkspace } from "../workspace/WorkspaceLayout";
-import "./reader.css";
+import { evidenceMapForBlocks } from "./evidenceBinding";
 
 const PAGE_WINDOW_RADIUS = 2;
-const PAGE_STALE_TIME = 5 * 60_000;
+const [zoom, setZoom] = useState(1);
+const [scrollTo, setScrollTo] = useState({ index: 0, token: 0 });
+const [selection, setSelection] = useState<(ReaderSelection & { text: string }) | null>(null);
+const [reflowOpen, setReflowOpen] = useState(false);
+const [noteOpen, setNoteOpen] = useState(false);
+const [draft, setDraft] = useState("");
+const pdf = usePdfDocument(paperId);
+const queryClient = useQueryClient();
+```
 
-interface Selection extends ReaderSelection {
-  x: number;
-  y: number;
-}
+页数与进度：
 
-interface ReaderAnnotation extends Annotation {
-  locator?: { page_index?: number; block_id?: string; evidence_ids?: string[] };
-}
-
-function toReaderBlock(block: PagePayload["blocks"][number]): ReaderBlock {
-  return { id: block.id, text: block.text, section: block.section, blockType: block.block_type ?? null };
-}
-
-export function PdfPage() {
-  const { projectId = "", paperId = "" } = useParams();
-  const { project } = useWorkspace();
-  const navigate = useNavigate();
-  const [params, setParams] = useSearchParams();
-  const requested = Number(params.get("page") ?? 0);
-  const requestedPage = Number.isInteger(requested) && requested >= 0 ? requested : 0;
-  const focusEvidence = params.get("evidence");
-  const [zoom, setZoom] = useState(1);
-  const [scrollTo, setScrollTo] = useState({ index: 0, token: 0 });
-  const [readerMode, setReaderMode] = useState<"ai" | "notes">("ai");
-  const [reflowOpen, setReflowOpen] = useState(false);
-  const [selection, setSelection] = useState<Selection | null>(null);
-  const [noteOpen, setNoteOpen] = useState(false);
-  const [draft, setDraft] = useState("");
-  const chat = useChat();
-  const setDrawerOpen = useUiStore((state) => state.setDrawerOpen);
-  const pushToast = useUiStore((state) => state.pushToast);
-
-  const documentInfo = useQuery({
-    queryKey: ["document", paperId],
-    queryFn: () => api.get<DocumentDetail>(`/api/v1/documents/${paperId}`),
+```tsx
+  const pageCount = documentInfo.data?.page_count ?? pdf.doc?.numPages ?? 0;
+  const progress = useQuery({
+    queryKey: ["progress", paperId],
+    queryFn: () => api.get<{ last_page_index: number }>(`/api/v1/documents/${paperId}/progress`),
+    retry: false,
   });
-  const pageCount = documentInfo.data?.page_count ?? 0;
-  const pageIndex = pageCount > 0 ? Math.min(requestedPage, pageCount - 1) : 0;
-  const pdf = usePdfDocument(paperId);
+  const requestedPageRaw = params.get("page");
+  const requestedPage = requestedPageRaw !== null ? Number(requestedPageRaw) : progress.data?.last_page_index ?? 0;
+  const pageIndex = pageCount > 0 ? Math.min(Math.max(0, Number.isInteger(requestedPage) ? requestedPage : 0), pageCount - 1) : 0;
+```
 
-  const pageQueries = useQueries({
-    queries: Array.from({ length: pageCount }, (_, index) => ({
-      queryKey: ["page", paperId, index],
-      queryFn: () => api.get<PagePayload>(`/api/v1/documents/${paperId}/pages/${index}`),
-      retry: false,
-      staleTime: PAGE_STALE_TIME,
-      enabled: Math.abs(index - pageIndex) <= PAGE_WINDOW_RADIUS,
-    })),
-  });
+新增 `pages`、批注 mutation、当前页批注和证据集合：
 
+```tsx
   const pages = useMemo(() => {
     const map = new Map<number, PagePayload>();
-    pageQueries.forEach((query, index) => {
-      if (query.data) map.set(index, query.data);
-    });
+    pageQueries.forEach((query, index) => { if (query.data) map.set(index, query.data); });
     return map;
   }, [pageQueries]);
-
-  const annotations = useQuery({
-    queryKey: ["annotations", projectId, paperId],
-    queryFn: () => api.get<{ items: ReaderAnnotation[] }>(`/api/v1/projects/${projectId}/annotations?document_id=${paperId}`),
-  });
-
-  const saveProgress = useMutation({
-    mutationFn: (index: number) => api.put(`/api/v1/documents/${paperId}/progress`, { page_index: index }),
-    scope: { id: `reader-progress-${paperId}` },
-    onError: (error) => pushToast(error instanceof Error ? `阅读进度保存失败：${error.message}` : "阅读进度保存失败", "error"),
-  });
 
   const createNote = useMutation({
     mutationFn: (body: Record<string, unknown>) => api.post(`/api/v1/documents/${paperId}/annotations`, body),
@@ -3392,166 +3509,81 @@ export function PdfPage() {
     onError: (error) => pushToast(error instanceof Error ? error.message : "保存批注失败", "error"),
   });
 
-  useEffect(() => {
-    if (!documentInfo.isSuccess || pageCount === 0) return;
-    const timer = window.setTimeout(() => saveProgress.mutate(pageIndex), 300);
-    return () => window.clearTimeout(timer);
-  }, [documentInfo.isSuccess, pageCount, paperId, pageIndex, saveProgress]);
-
-  useEffect(() => {
-    if (!documentInfo.isSuccess || pageCount === 0) return;
-    if (params.get("page") === String(pageIndex)) return;
-    const next = new URLSearchParams(params);
-    next.set("page", String(pageIndex));
-    setParams(next, { replace: true });
-  }, [documentInfo.isSuccess, pageCount, pageIndex, params, setParams]);
-
-  const goToPage = (index: number, explicit = true) => {
-    const next = Math.max(0, Math.min(pageCount - 1, index));
-    setParams((current) => {
-      const updated = new URLSearchParams(current);
-      updated.set("page", String(next));
-      return updated;
-    }, { replace: true });
-    if (explicit) {
-      setScrollTo((current) => ({ index: next, token: current.token + 1 }));
-    }
-  };
-
-  useEffect(() => {
-    if (!pdf.doc || scrollTo.token > 0) return;
-    setScrollTo({ index: pageIndex, token: 1 });
-  }, [pdf.doc, pageIndex, scrollTo.token]);
-
-  const ask = async (mode: "explain" | "followup" | "compare") => {
-    if (!selection) return;
-    const question =
-      mode === "explain"
-        ? `请解释这段原文：${selection.text}`
-        : mode === "compare"
-          ? `这段原文与其他论文的观点是否一致？请比较：${selection.text}`
-          : `基于这段原文，请回答：${selection.text}`;
-    setDrawerOpen(true);
-    await chat.ask(question, {
-      projectId,
-      scope: { evidence_ids: selection.evidenceIds, query: selection.text.slice(0, 40) },
-    });
-  };
-
-  const submitNote = () => {
-    if (!selection || !draft.trim()) return;
-    createNote.mutate({
-      evidence_id: selection.evidenceIds[0] ?? null,
-      kind: "support",
-      comment: draft.trim(),
-      quote: selection.text,
-      locator: {
-        page_index: selection.pageIndex,
-        block_id: selection.blockId,
-        evidence_ids: selection.evidenceIds,
-      },
-    });
-  };
-
-  const reading = useMemo(
-    () =>
-      arrangeReadingPages(
-        [...pages.entries()]
-          .sort(([left], [right]) => left - right)
-          .map(([index, payload]) => ({
-            pageIndex: index,
-            blocks: payload.blocks.map(toReaderBlock),
-            textSource: payload.text_source,
-          })),
-      ),
-    [pages],
+  const pageNotes = (annotations.data?.items ?? []).filter(
+    (note) => (note.locator?.page_index ?? 0) === pageIndex,
   );
-  const evidenceMaps = useMemo(() => {
-    const map = new Map<number, Map<string, string>>();
-    pages.forEach((payload, index) => {
-      map.set(index, evidenceMapForBlocks(payload, payload.blocks));
-    });
-    return map;
-  }, [pages]);
-
-  const currentPage = pages.get(pageIndex);
-  const pageError = pageQueries[pageIndex]?.error instanceof ApiError ? pageQueries[pageIndex].error : null;
   const currentEvidenceIds = new Set(
     [...pages.values()].flatMap((payload) => payload.evidence.map((evidence) => evidence.id)),
   );
+  const currentPage = pages.get(pageIndex);
+  const focusMissing = Boolean(focusEvidence && currentPage && !currentPage.evidence.some((item) => item.id === focusEvidence));
+  const evidenceMaps = useMemo(() => {
+    const map = new Map<number, Map<string, string>>();
+    pages.forEach((payload, index) => map.set(index, evidenceMapForBlocks(payload, payload.blocks)));
+    return map;
+  }, [pages]);
+```
 
-  return (
-    <div className="reader-layout">
-      <section className="reader-document" aria-label="PDF 原文">
-        <header className="reader-toolbar">
-          <div className="reader-paper-control">
-            <label htmlFor="reader-paper-select">当前文章</label>
-            <select
-              id="reader-paper-select"
-              className="select select-sm"
-              aria-label="切换当前阅读文章"
-              value={paperId}
-              onChange={(event) => navigate(`/p/${projectId}/pdf/${event.target.value}`)}
-            >
-              {project.documents.map((item, index) => (
-                <option key={item.id} value={item.id}>
-                  {item.paper_no ?? `P${index + 1}`} · {item.title}
-                </option>
-              ))}
-            </select>
-            <Link className="btn btn-ghost btn-sm" to={sessionStorage.getItem("coscience.pdf.return") ?? `/p/${projectId}/overview`}>
-              <Icon name="arrow-left" size={14} />
-              <span>返回</span>
-            </Link>
-          </div>
-          <div className="reader-page-controls">
-            <button type="button" className="btn btn-ghost btn-icon" aria-label="上一页" disabled={pageIndex <= 0} onClick={() => goToPage(pageIndex - 1)}>
-              <Icon name="chevron-left" size={16} />
-            </button>
-            <span className="paper-no">第 {pageIndex + 1} / {pageCount || "…"} 页</span>
-            <button type="button" className="btn btn-ghost btn-icon" aria-label="下一页" disabled={pageCount === 0 || pageIndex >= pageCount - 1} onClick={() => goToPage(pageIndex + 1)}>
-              <Icon name="chevron-right" size={16} />
-            </button>
-            <label className="small row" style={{ gap: 6 }}>
-              <span className="sr-only">页面缩放</span>
-              <input
-                type="range"
-                min={0.5}
-                max={3}
-                step={0.1}
-                value={zoom}
-                onChange={(event) => setZoom(Number(event.target.value))}
-                aria-label="页面缩放"
-              />
-              <span className="tiny mono">{Math.round(zoom * 100)}%</span>
-            </label>
-            <button type="button" className="btn btn-sm" onClick={() => setReflowOpen(true)}>
-              重排（辅助）
-            </button>
-          </div>
-        </header>
+`reading` 改为基于 `pages` 的 entries：
 
-        <div className="reader-alerts">
-          {pageError?.code === "NOT_PARSED" ? (
-            <div className="card-quiet stack" role="status">
-              <strong>尚未解析</strong>
-              <p className="small" style={{ margin: 0 }}>PDF 原文可读；页内证据、批注与选中文字问 AI 需要先解析该文献。</p>
-              <Link className="btn btn-sm" to={`/p/${projectId}/tasks`}>查看任务</Link>
-            </div>
-          ) : null}
-          {pdf.error ? (
-            <div className="error-block" role="alert">
-              <span>{pdf.error}</span>
-              <button type="button" className="btn btn-sm" onClick={pdf.retry}>重试渲染</button>
-            </div>
-          ) : null}
-        </div>
+```tsx
+  const reading = useMemo(
+    () => arrangeReadingPages(
+      [...pages.entries()]
+        .sort(([left], [right]) => left - right)
+        .map(([index, payload]) => ({
+          pageIndex: index,
+          blocks: payload.blocks.map((block) => ({ id: block.id, text: block.text, section: block.section, blockType: block.block_type ?? null })),
+          textSource: payload.text_source,
+        })),
+    ),
+    [pages],
+  );
+```
 
+派生值放在 `pages` 的 `useMemo` 之后，避免在声明前使用。`startParse` 保留并在 onSuccess 失效查询：
+
+```tsx
+  const startParse = useMutation({
+    mutationFn: () => api.post(`/api/v1/documents/${paperId}/reprocess`, { stage: "parse" }),
+    onSuccess: () => {
+      pushToast("已启动解析，完成后本页文本与证据会可用", "info");
+      void queryClient.invalidateQueries({ queryKey: ["document", paperId] });
+      void queryClient.invalidateQueries({ queryKey: ["page", paperId] });
+      void queryClient.invalidateQueries({ queryKey: ["annotations", projectId, paperId] });
+    },
+    onError: (error) => pushToast(error instanceof Error ? error.message : "启动解析失败", "error"),
+  });
+```
+
+分页与 fit-width：
+
+```tsx
+  const goToPage = (index: number, explicit = true) => {
+    const next = Math.max(0, Math.min(pageCount - 1, index));
+    setParams((current) => { const updated = new URLSearchParams(current); updated.set("page", String(next)); return updated; }, { replace: true });
+    if (explicit) setScrollTo((current) => ({ index: next, token: current.token + 1 }));
+  };
+
+  useEffect(() => {
+    if (requestedPageRaw === null && progress.data) {
+      setScrollTo((current) => ({ index: progress.data.last_page_index, token: current.token + 1 }));
+    }
+  }, [progress.data, requestedPageRaw]);
+  useEffect(() => {
+    if (pdf.doc && scrollTo.token === 0) {
+      setScrollTo({ index: pageIndex, token: 1 });
+    }
+  }, [pdf.doc, pageIndex, scrollTo.token]);
+```
+
+主区：
+
+```tsx
         <header className="reader-document-meta">
           <h1>{documentInfo.data?.title ?? "文献原文"}</h1>
           <span className="small muted">{(documentInfo.data?.authors ?? []).join(" · ") || "本地文献"}</span>
         </header>
-
         {pdf.doc ? (
           <OriginalPdfViewer
             doc={pdf.doc}
@@ -3561,303 +3593,144 @@ export function PdfPage() {
             pages={pages}
             focusEvidence={focusEvidence}
             scrollTo={scrollTo}
+            onFitWidth={(fit) => setZoom(fit)}
             onPageChange={(index) => goToPage(index, false)}
-            onSelection={(next) => {
-              setSelection({ ...next, x: 24, y: 84 });
-              setNoteOpen(false);
-            }}
+            onSelection={(next) => { setSelection({ ...next, text: next.text }); setNoteOpen(false); }}
           />
-        ) : (
-          <p className="small muted" style={{ padding: "0 22px" }}>正在加载 PDF 原文…</p>
-        )}
-      </section>
+        ) : <p className="small muted">正在加载 PDF 原文…</p>}
+        {focusMissing ? <div className="notice">该引用在本页没有可定位坐标，可能已失效。</div> : null}
+```
 
-      <aside className="reader-side" aria-label="阅读辅助">
-        <div className="reader-tabs" role="tablist" aria-label="阅读辅助模式">
-          <button className="reader-tab" type="button" role="tab" aria-selected={readerMode === "ai"} onClick={() => setReaderMode("ai")}>AI</button>
-          <button className="reader-tab" type="button" role="tab" aria-selected={readerMode === "notes"} onClick={() => setReaderMode("notes")}>批注</button>
-        </div>
-        {readerMode === "ai" ? (
+工具栏加：
+
+```tsx
+            <button type="button" aria-label="上一页" disabled={pageIndex <= 0} onClick={() => goToPage(pageIndex - 1)}>上一页</button>
+            <span className="paper-no">第 {pageIndex + 1} / {pageCount || "…"} 页</span>
+            <button type="button" aria-label="下一页" disabled={pageCount === 0 || pageIndex >= pageCount - 1} onClick={() => goToPage(pageIndex + 1)}>下一页</button>
+            <input aria-label="页面缩放" type="range" min={0.5} max={3} step={0.1} value={zoom} onChange={(event) => setZoom(Number(event.target.value))} />
+            <button type="button" onClick={() => setReflowOpen(true)}>重排（辅助）</button>
+```
+
+侧栏：
+
+```tsx
+        {readerMode === "notes" ? (
+          <section className="reader-notes" aria-label="当前文档批注">
+            {pageNotes.map((note) => (
+              <article className="margin-note" key={note.id}>
+                <p>{note.comment}</p>
+                {note.evidence_id && !currentEvidenceIds.has(note.evidence_id) ? <span className="tiny muted">基于旧解析</span> : null}
+                <button className="btn btn-ghost btn-sm" type="button" onClick={() => goToPage(note.locator?.page_index ?? 0)}>第 {(note.locator?.page_index ?? 0) + 1} 页</button>
+              </article>
+            ))}
+          </section>
+        ) : (
           <section className="reader-chat-view" aria-label="选中文字问答">
             <div className="reader-quote">
               <strong>当前引用的正文</strong>
               <blockquote>{selection?.text ?? "尚未选择正文。请先在主区 PDF 上选中一句话。"}</blockquote>
             </div>
             <div className="reader-chat-actions">
-              <button className="btn btn-primary btn-sm" disabled={!selection} onClick={() => void ask("explain")}>解释</button>
-              <button className="btn btn-sm" disabled={!selection} onClick={() => void ask("followup")}>追问</button>
-              <button className="btn btn-sm" disabled={!selection} onClick={() => void ask("compare")}>比较</button>
+              <button className="btn btn-primary btn-sm" type="button" disabled={!selection} onClick={() => void ask("explain")}>解释</button>
+              <button className="btn btn-sm" type="button" disabled={!selection} onClick={() => void ask("followup")}>追问</button>
+              <button className="btn btn-sm" type="button" disabled={!selection} onClick={() => void ask("compare")}>比较</button>
             </div>
-          </section>
-        ) : (
-          <section className="reader-notes" aria-label="当前文档批注">
-            {(annotations.data?.items ?? []).map((note) => (
-              <article className="margin-note" key={note.id}>
-                <p>{note.comment}</p>
-                {note.evidence_id && !currentEvidenceIds.has(note.evidence_id) ? (
-                  <span className="tiny muted">基于旧解析</span>
-                ) : null}
-                <button className="btn btn-ghost btn-sm" type="button" onClick={() => goToPage(note.locator?.page_index ?? 0)}>
-                  第 {(note.locator?.page_index ?? 0) + 1} 页
-                </button>
-              </article>
-            ))}
           </section>
         )}
-      </aside>
+```
 
+选区菜单使用真实坐标：
+
+```tsx
       {selection ? (
-        <div className="reader-selection-menu" role="menu" aria-label="选区操作" style={{ left: selection.x, top: selection.y }}>
-          <button role="menuitem" className="btn btn-sm" type="button" onClick={() => void ask("explain")}>问 AI</button>
-          <button role="menuitem" className="btn btn-sm" type="button" disabled={!selection.blockId && selection.evidenceIds.length === 0} onClick={() => setNoteOpen(true)}>加批注</button>
-          <button role="menuitem" className="btn btn-ghost btn-sm" type="button" onClick={() => { setSelection(null); setNoteOpen(false); }}>取消</button>
-          {noteOpen ? (
-            <div className="reader-selection-note">
-              <textarea value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="写下批注…" aria-label="批注内容" />
-              <button className="btn btn-primary btn-sm" type="button" disabled={!draft.trim() || createNote.isPending} onClick={submitNote}>保存</button>
-            </div>
-          ) : null}
+        <div className="reader-selection-menu" role="menu" style={{ left: Math.min(Math.max(selection.pointer.x, 12), window.innerWidth - 220), top: Math.min(Math.max(selection.pointer.y, 12), window.innerHeight - 220) }}>
+          <button role="menuitem" type="button" onClick={() => void ask("explain")}>问 AI</button>
+          <button role="menuitem" type="button" disabled={!selection.blockId && selection.evidenceIds.length === 0} onClick={() => setNoteOpen(true)}>加批注</button>
+          {noteOpen ? <textarea aria-label="批注内容" value={draft} onChange={(event) => setDraft(event.target.value)} /> : null}
+          {noteOpen ? <button type="button" disabled={!draft.trim() || createNote.isPending} onClick={() => createNote.mutate({ evidence_id: selection.evidenceIds[0] ?? null, kind: "support", comment: draft.trim(), quote: selection.text, locator: { page_index: selection.pageIndex, block_id: selection.blockId, evidence_ids: selection.evidenceIds } })}>保存</button> : null}
+          <button type="button" onClick={() => { setSelection(null); setNoteOpen(false); }}>取消</button>
         </div>
       ) : null}
-
-      {reflowOpen ? (
-        <div className="reader-reflow-backdrop" role="presentation" onClick={() => setReflowOpen(false)}>
-          <section className="reader-reflow" role="dialog" aria-modal="true" aria-label="重排（辅助，非原文）" onClick={(event) => event.stopPropagation()}>
-            <header className="row-between">
-              <h2>重排（辅助，非原文）</h2>
-              <button className="btn btn-sm" type="button" onClick={() => setReflowOpen(false)}>关闭</button>
-            </header>
-            <p className="small muted">这是解析后的重排文本，便于检索与批注；原文以主区 PDF 为准。</p>
-            {reading.bodyPages.map((page) => (
-              <MarginNotes
-                key={page.pageIndex}
-                heading={`第 ${page.pageIndex + 1} 页`}
-                projectId={projectId}
-                paperId={paperId}
-                pageIndex={page.pageIndex}
-                blocks={page.blocks}
-                annotations={annotations.data?.items ?? []}
-                evidenceByBlock={evidenceMaps.get(page.pageIndex) ?? new Map()}
-                onCreated={() => void annotations.refetch()}
-              />
-            ))}
-            {reading.references.length ? (
-              <details className="reader-references">
-                <summary>参考文献与附录（{reading.references.length}）</summary>
-                {reading.references.map(({ pageIndex: referencePage, block }) => (
-                  <MarginNotes
-                    key={`${referencePage}:${block.id}`}
-                    heading={`来源：第 ${referencePage + 1} 页`}
-                    projectId={projectId}
-                    paperId={paperId}
-                    pageIndex={referencePage}
-                    blocks={[block]}
-                    annotations={annotations.data?.items ?? []}
-                    evidenceByBlock={evidenceMaps.get(referencePage) ?? new Map()}
-                    onCreated={() => void annotations.refetch()}
-                  />
-                ))}
-              </details>
-            ) : null}
-          </section>
-        </div>
-      ) : null}
-    </div>
-  );
-}
 ```
 
-- [ ] **Step 4: 修改 `reader.css`**
+`Annotation` 类型补：
 
-在 `.reader-layout` 之后加入原文视图样式（覆盖旧 `.reader-document` 的滚动，滚动交给 `.reader-viewer`）：
-
-```css
-.reader-document {
-  display: flex;
-  min-height: 0;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.reader-viewer {
-  min-height: 0;
-  padding: 18px 0 48px;
-  overflow: auto;
-  background: var(--bg-reader-stage);
-}
-
-.reader-document-meta {
-  width: min(calc(100% - 44px), 900px);
-  margin: 14px auto 6px;
-}
-
-.reader-document-meta h1 {
-  margin: 0 0 4px;
-  font-size: 15px;
-  font-weight: 600;
-}
-
-.pdf-page {
-  position: relative;
-  width: fit-content;
-  margin: 0 auto 18px;
-  background: #ffffff;
-  box-shadow: var(--shadow-card);
-}
-
-.pdf-page canvas {
-  display: block;
-  max-width: none;
-}
-
-.pdf-page[data-active="true"] {
-  outline: 2px solid var(--accent-border);
-  outline-offset: 2px;
-}
-
-.pdf-page-placeholder {
-  width: min(calc(100% - 44px), 720px);
-  background: #ffffff;
-  opacity: 0.35;
-}
-
-.pdf-evidence-layer {
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-  pointer-events: none;
-}
-
-.pdf-evidence {
-  position: absolute;
-  background: rgba(37, 99, 235, 0.06);
-}
-
-.pdf-evidence.is-active {
-  background: rgba(37, 99, 235, 0.22);
-  outline: 1.5px solid rgba(37, 99, 235, 0.72);
-}
-
-.pdf-text-layer {
-  position: absolute;
-  inset: 0;
-  z-index: 2;
-  overflow: hidden;
-  line-height: 1;
-  text-align: initial;
-}
-
-.pdf-text-layer span {
-  position: absolute;
-  color: transparent;
-  white-space: pre;
-  cursor: text;
-  transform-origin: 0 0;
-}
-
-.pdf-text-layer ::selection {
-  background: rgba(37, 99, 235, 0.25);
-}
-
-.reader-selection-menu {
-  position: fixed;
-  z-index: 60;
-  display: grid;
-  gap: 6px;
-  min-width: 160px;
-  padding: 8px;
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-sm);
-  background: var(--bg-elevated);
-  box-shadow: var(--shadow-card);
-}
-
-.reader-selection-note {
-  display: grid;
-  gap: 6px;
-}
-
-.reader-selection-note textarea {
-  min-height: 70px;
-  resize: vertical;
-}
-
-.reader-reflow-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 50;
-  display: flex;
-  justify-content: flex-end;
-  background: rgba(15, 23, 42, 0.35);
-}
-
-.reader-reflow {
-  width: min(720px, 92vw);
-  height: 100%;
-  padding: 24px 32px 48px;
-  overflow: auto;
-  background: var(--bg-reader-sheet);
-}
-
-.reader-reflow h2 {
-  margin: 0;
-  font-size: 16px;
-}
-
-.reader-notes {
-  display: grid;
-  gap: 10px;
-  padding: 12px;
-  overflow: auto;
-}
+```ts
+  locator?: { page_index?: number; block_id?: string; evidence_ids?: string[] };
 ```
 
-删除或保留旧的 `.pdf-stage`/`.pdf-canvas-wrap`/`.selectable-block` 样式均可，但不能再被原文视图引用；`max-width: 100%` 的钳制必须只留在旧类上，不能命中 `.pdf-page canvas`。
+重排抽屉使用现有 `arrangeReadingPages`/`MarginNotes`，标题“重排（辅助，非原文）”，不默认渲染。
 
-- [ ] **Step 5: 更新旧测试**
+- [ ] **Step 4: 更新旧测试（不删除）**
 
-- 删除 `apps/web/tests/reader-continuous.test.tsx` 中所有断言“没有上一页/下一页”“画布在右侧”“切到 AI 再切回 PDF 重绘 canvas”的测试（这些行为已由 `original-reader.test.tsx` 和 e2e 覆盖），保留深链接、页窗口懒加载、进度保存的测试，并把 pdf mock 改成同时提供 `getTextContent` 与 `TextLayer`。
-- `apps/web/tests/reader-block-types.test.tsx:396-460` 两个整页测试改为先点击“重排（辅助）”，再在 `role="dialog"` 内断言 furniture 隐藏、参考文献折叠；`MarginNotes`/`arrangeReadingPages` 的纯函数测试不变。
+在 `reader-continuous.test.tsx`：
 
-- [ ] **Step 6: 运行测试与类型检查**
+- “三页正文连续显示，无上一页/下一页按钮”改名为“三页原文页连续显示，有上一页/下一页”；断言 `[data-view="original"]`、3 个 `[data-page-index]`、按钮存在；正文文本改在重排抽屉打开后断言。
+- `pdfMock` 增加 `TextLayer`，`getDocument` mock 的 page 增加 `getViewport`/`getTextContent`；原 `pdfRenders` 记录每个 `PageLayer` 的 render。
+- 深链接 evidence、观察器同步、进度、lazy window、NOT_PARSED、元数据失败、进度失败串行、切换文章、重试、证据 map 缓存测试保留；选择器从单个 `canvas` 改为 `[data-page-index="N"] canvas`。
+- 重排行政信息/参考文献测试先点击“重排（辅助）”，在 `role="dialog"` 内断言。
+- `reader-block-types.test.tsx:396-460` 整页测试同样先打开抽屉；`MarginNotes`/`arrangeReadingPages` 纯函数测试不动。
+
+新增断言：fit-width `zoom > 1`；旋转页 placeholder 高度不等于固定 800；`onMouseUp` 菜单 left/top 等于事件坐标（用 fireEvent.mouseUp(clientX,clientY)）。
+
+- [ ] **Step 5: 运行测试**
 
 Run: `corepack pnpm --dir apps/web exec vitest run tests/original-reader.test.tsx tests/reader-continuous.test.tsx tests/reader-block-types.test.tsx && corepack pnpm --dir apps/web typecheck`
 
-Expected: PASS。若 `Icon` 不存在 `chevron-left/chevron-right`，沿用现有图标名，不要新增图标库。
+Expected: PASS。若旧测试断言“无按钮/单个 canvas”，更新断言而不是删除整个测试。
 
-- [ ] **Step 7: 提交**
+- [ ] **Step 6: 提交**
 
 ```bash
-git add apps/web/src/features/pdf/PdfPage.tsx apps/web/src/features/pdf/reader.css apps/web/tests/original-reader.test.tsx apps/web/tests/reader-continuous.test.tsx apps/web/tests/reader-block-types.test.tsx
-git commit -m "feat(fidelity37): make the original PDF the default reader"
+git add apps/web/src/features/pdf/PdfPage.tsx apps/web/src/features/pdf/reader.css apps/web/src/api/types.ts apps/web/tests/original-reader.test.tsx apps/web/tests/reader-continuous.test.tsx apps/web/tests/reader-block-types.test.tsx
+git commit -m "feat(fidelity37): make original PDF the default without losing reader actions"
 ```
 
-### Task 18：真实浏览器验收：渲染、翻页、缩放、复制、高亮
+### Task 13：真实浏览器验收（auth、复制、截图）
 
 **Files:**
+- Create: `apps/web/e2e/support.ts`
 - Modify: `apps/web/e2e/continuous-reader.spec.ts`
-- Test: `apps/web/e2e/continuous-reader.spec.ts`
+- Modify: `apps/web/e2e/pdf-parse-refresh.spec.ts`
+- Modify: `apps/web/e2e/pdf-unparsed.spec.ts`（如选择器受多 canvas 影响）
+- Modify: `apps/web/e2e/flow.spec.ts:153-175`（选区改原生 textLayer）
 
-- [ ] **Step 1: 写失败 e2e**
+- [ ] **Step 1: 写 auth helper**
 
-把 `apps/web/e2e/continuous-reader.spec.ts` 的 `test(...)` 替换为：
+Create `apps/web/e2e/support.ts`:
+
+```ts
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { request as playwrightRequest, type APIRequestContext } from "@playwright/test";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const handshakePath = process.env.COSCIENCE_HANDSHAKE ?? path.resolve(here, "../../../.coscience-e2e/runtime/handshake.json");
+
+export async function authedRequest(): Promise<APIRequestContext> {
+  const handshake = JSON.parse(fs.readFileSync(handshakePath, "utf-8")) as { port: number; token: string };
+  return playwrightRequest.newContext({
+    baseURL: `http://127.0.0.1:${handshake.port}`,
+    extraHTTPHeaders: { "X-CoScience-Token": handshake.token },
+  });
+}
+```
+
+- [ ] **Step 2: 改连续阅读 e2e**
+
+`tests/use` 增加剪贴板权限；beforeAll 用 `authedRequest()` 替代无认证 request（项目/导入/任务查询）。测试主体：
 
 ```ts
 test.use({ permissions: ["clipboard-read", "clipboard-write"] });
 
-test("原文页、翻页、缩放、划词复制、证据高亮与重排辅助", async ({ page, request }) => {
+test("原文页、fit-width、翻页、缩放、复制、证据高亮与重排辅助", async ({ page }) => {
   await page.goto(`/p/${projectId}/pdf/${documentId}?page=0`);
   await expect(page.locator('[data-view="original"]')).toBeVisible({ timeout: 60_000 });
-
   const first = page.locator('[data-page-index="0"]');
   await expect(first.locator("canvas")).toBeVisible({ timeout: 60_000 });
   await expect(first.locator(".pdf-text-layer span").first()).toBeVisible({ timeout: 60_000 });
   expect(await first.locator(".pdf-text-layer span").count()).toBeGreaterThan(20);
-
-  await page.getByRole("button", { name: "下一页" }).click();
-  await expect(page).toHaveURL(/page=1/);
-  await page.getByRole("button", { name: "上一页" }).click();
-  await expect(page).toHaveURL(/page=0/);
 
   const widthBefore = await first.locator("canvas").evaluate((element) => parseFloat(getComputedStyle(element).width));
   await page.getByLabel("页面缩放").evaluate((element) => {
@@ -3867,6 +3740,11 @@ test("原文页、翻页、缩放、划词复制、证据高亮与重排辅助",
   });
   await expect.poll(() => first.locator("canvas").evaluate((element) => parseFloat(getComputedStyle(element).width))).toBeGreaterThan(widthBefore);
 
+  await page.getByRole("button", { name: "下一页" }).click();
+  await expect(page).toHaveURL(/page=1/);
+  await page.getByRole("button", { name: "上一页" }).click();
+  await expect(page).toHaveURL(/page=0/);
+
   const spans = first.locator(".pdf-text-layer span");
   const start = await spans.nth(0).boundingBox();
   const end = await spans.nth(Math.min(8, (await spans.count()) - 1)).boundingBox();
@@ -3875,154 +3753,239 @@ test("原文页、翻页、缩放、划词复制、证据高亮与重排辅助",
   await page.mouse.down();
   await page.mouse.move(end!.x + Math.max(2, end!.width - 2), end!.y + end!.height / 2);
   await page.mouse.up();
-  const selected = await page.evaluate(() => window.getSelection()?.toString() ?? "");
-  expect(selected.trim().length).toBeGreaterThan(10);
+  expect((await page.evaluate(() => window.getSelection()?.toString() ?? "")).trim().length).toBeGreaterThan(10);
   await page.keyboard.press(process.platform === "darwin" ? "Meta+C" : "Control+C");
-  const copied = await page.evaluate(async () => navigator.clipboard.readText());
-  expect(copied.length).toBeGreaterThan(10);
+  expect((await page.evaluate(async () => navigator.clipboard.readText())).length).toBeGreaterThan(10);
 
-  const pagePayload = await (await request.get(`http://localhost:5173/api/v1/documents/${documentId}/pages/0`)).json();
-  const evidenceId = pagePayload.evidence?.[0]?.id;
+  const api = await authedRequest();
+  const payload = await (await api.get(`/api/v1/documents/${documentId}/pages/0`)).json();
+  await api.dispose();
+  const evidenceId = payload.evidence?.[0]?.id;
   expect(evidenceId).toBeTruthy();
   await page.goto(`/p/${projectId}/pdf/${documentId}?page=0&evidence=${evidenceId}`);
   await expect(page.getByTestId("evidence-highlight")).toBeVisible({ timeout: 60_000 });
 
   await page.getByRole("button", { name: /重排（辅助）/ }).click();
-  const dialog = page.getByRole("dialog", { name: /重排（辅助，非原文）/ });
-  await expect(dialog).toBeVisible();
-  await expect(dialog).toContainText("原文以主区 PDF 为准");
+  await expect(page.getByRole("dialog", { name: /重排（辅助，非原文）/ })).toBeVisible();
 });
 ```
 
-- [ ] **Step 2: 运行 e2e 确认失败**
+截图：
 
-Run: `corepack pnpm --dir apps/web exec playwright test e2e/continuous-reader.spec.ts`
-
-Expected: FAIL（旧 UI 无 `[data-view="original"]` 或 textLayer）。该命令会启动 mock sidecar 和 Vite，首次解析 P2 可能需要 150 秒。
-
-- [ ] **Step 3: 修复不通过项**
-
-按失败点修：
-- 无 textLayer span：检查 `pdfTextLayer.ts` 的 `--scale-factor` 和 PDF 页是否真的渲染；不要退回透明 block 覆盖层。
-- 复制为空：确认 `permissions` 生效、选区在 `.pdf-text-layer` 上、macOS 发送 `Meta+C`（其他平台 `Control+C`）；不要用 `document.execCommand`。
-- 缩放宽度不变：检查 `.pdf-page canvas { max-width: none; }`，以及 `PageLayer` 是否把 `viewport.width` 写进 `canvas.style.width`。
-- 高亮不显示：确认 page payload evidence 有 `block_id`，且 `OriginalPdfViewer` 的 evidence 层在 canvas 之上。
-
-- [ ] **Step 4: 运行 e2e 确认通过**
-
-Run: `corepack pnpm --dir apps/web exec playwright test e2e/continuous-reader.spec.ts`
-
-Expected: 1 passed。
-
-- [ ] **Step 5: 截图留档**
-
-在测试通过后把截图写到 `artifacts/reader-qa/`（已 gitignore）：
-
-```bash
-mkdir -p artifacts/reader-qa
-corepack pnpm --dir apps/web exec playwright test e2e/continuous-reader.spec.ts --update-snapshots
+```ts
+const shots = path.resolve(here, "../../../artifacts/reader-qa");
+fs.mkdirSync(shots, { recursive: true });
+await page.screenshot({ path: path.join(shots, "original.png") });
 ```
 
-在 spec 里用 `await page.screenshot({ path: "artifacts/reader-qa/original.png", fullPage: false })` 保存原文页、缩放后、选区、高亮、重排五张；路径相对仓库根，`apps/web` 的 Playwright 工作目录可能不同，使用 `path.resolve` 到仓库根。
+在主区、缩放后、选区、高亮、重排五处各保存一张；主控用 ReadMediaFile 检查图片非空白。
 
-- [ ] **Step 6: 提交**
+- [ ] **Step 3: 更新其它 e2e 选择器**
+
+- `pdf-parse-refresh.spec.ts`：`.reader-article h1` → `.reader-document-meta h1`；解析按钮流程保留。
+- `pdf-unparsed.spec.ts`：`document.querySelector("canvas")` 改为 `document.querySelector('[data-page-index="0"] canvas')`。
+- `flow.spec.ts` 选区：删除 `.selectable-block`/`.pdf-stage` 操作，改为取 `.pdf-text-layer span` 的 boundingBox，用鼠标划选，`mouseup` 后菜单“加批注”；后续 `getByLabel("添加批注")` 改为新菜单的 `getByLabel("批注内容")`，保存后断言证据页仍可见。保留 flow 的其余步骤。
+
+- [ ] **Step 4: 运行 e2e**
+
+Run: `corepack pnpm --dir apps/web exec playwright test e2e/continuous-reader.spec.ts e2e/pdf-parse-refresh.spec.ts e2e/pdf-unparsed.spec.ts e2e/flow.spec.ts`
+
+Expected: PASS。首次运行会启动 mock sidecar 并解析 P2，可能 150 秒。
+
+- [ ] **Step 5: 提交**
 
 ```bash
-git add apps/web/e2e/continuous-reader.spec.ts
-git commit -m "test(fidelity37): verify original rendering, zoom, copy and evidence highlight"
+git add apps/web/e2e/support.ts apps/web/e2e/continuous-reader.spec.ts apps/web/e2e/pdf-parse-refresh.spec.ts apps/web/e2e/pdf-unparsed.spec.ts apps/web/e2e/flow.spec.ts
+git commit -m "test(fidelity37): verify original reader with authenticated e2e"
 ```
 
 ---
 
-## Phase 3：真实端到端、构建与安装
+## Phase 3：真实验收、构建与安装
 
-### Task 19：全量回归、真实库验证与安装 `/Applications/CoScience.app`
+### Task 14：从真实结果生成验收、备份、全量回归与安装
 
 **Files:**
-- No source changes（只跑验收；构建产物和私有数据不提交）
+- Create: `scripts/fidelity_acceptance.py`
+- No source changes beyond the script; build/test artifacts stay untracked
 - Artifact: `artifacts/original-fidelity-acceptance.json`（gitignored）
-- Artifact: `artifacts/reader-qa/*.png`（gitignored）
 
-- [ ] **Step 1: 后端全量测试**
+- [ ] **Step 1: 写验收聚合脚本**
 
-```bash
-cd server && .venv/bin/python -m pytest -q
+Create `scripts/fidelity_acceptance.py`:
+
+```python
+#!/usr/bin/env python3
+"""Aggregate real FIDELITY37 results; never hard-code a pass.
+
+Inputs are produced by real commands:
+- original_fidelity.py --check
+- original_fidelity.py --documents <private paths from the live DB>
+- Playwright JSON report
+- verify_bundle.py report
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import sqlite3
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SERVER = ROOT / "server"
+if str(SERVER) not in sys.path:
+    sys.path.insert(0, str(SERVER))
+
+from app.config import Settings  # noqa: E402
+from app.parsing.mineru_adapter import parse_pdf_file  # noqa: E402
+
+
+def _private_paths(db_path: pathlib.Path, document_ids: list[str], projects_root: pathlib.Path) -> list[pathlib.Path]:
+    connection = sqlite3.connect(db_path)
+    try:
+        paths = []
+        for document_id in document_ids:
+            row = connection.execute(
+                "select stored_path, project_id from documents where id=? and deleted_at is null",
+                (document_id,),
+            ).fetchone()
+            if row is None:
+                raise SystemExit(f"document not found: {document_id}")
+            stored, project_id = row
+            path = pathlib.Path(stored)
+            if not path.is_file():
+                raise SystemExit(f"stored PDF missing: {path}")
+            if not path.resolve().is_relative_to((projects_root / project_id).resolve()):
+                raise SystemExit(f"stored PDF outside projects dir: {path}")
+            paths.append(path)
+        return paths
+    finally:
+        connection.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--public-check", default="artifacts/original-fidelity-check.json")
+    parser.add_argument("--data-dir", default=None)
+    parser.add_argument("--private-document-id", action="append", default=[])
+    parser.add_argument("--private-output", default="artifacts/original-fidelity-private.json")
+    parser.add_argument("--e2e", default="apps/web/test-results/e2e-report.json")
+    parser.add_argument("--bundle", default="artifacts/bundle-verification.json")
+    parser.add_argument("--output", default="artifacts/original-fidelity-acceptance.json")
+    args = parser.parse_args()
+
+    public = json.loads(pathlib.Path(args.public_check).read_text(encoding="utf-8"))
+    settings = Settings(data_dir=args.data_dir) if args.data_dir else Settings()
+    private_paths = _private_paths(settings.db_path, args.private_document_id, settings.projects_dir)
+    private_documents = {}
+    for path in private_paths:
+        parsed = parse_pdf_file(str(path))
+        private_documents[path.name] = {
+            "parser_version": parsed.get("parser_version"),
+            "fidelity": parsed["routing"].get("fidelity") or {},
+        }
+    private = {"private": True, "documents": private_documents}
+    pathlib.Path(args.private_output).write_text(json.dumps(private, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    e2e = json.loads(pathlib.Path(args.e2e).read_text(encoding="utf-8"))
+    unexpected = (e2e.get("stats") or {}).get("unexpected", 0)
+    expected = (e2e.get("stats") or {}).get("expected", 0)
+    bundle = json.loads(pathlib.Path(args.bundle).read_text(encoding="utf-8"))
+
+    public_ok = bool(public.get("ok"))
+    private_ok = len(private_documents) >= 2 and all(
+        (item.get("fidelity") or {}).get("status") == "passed"
+        for item in private_documents.values()
+    )
+    e2e_ok = expected > 0 and unexpected == 0
+    bundle_ok = bundle.get("status") == "passed"
+    report = {
+        "status": "passed" if public_ok and private_ok and e2e_ok and bundle_ok else "failed",
+        "public": {"ok": public_ok, "documents": len(public.get("documents") or [])},
+        "private": {"ok": private_ok, "documents": private_documents},
+        "e2e": {"expected": expected, "unexpected": unexpected},
+        "bundle": {"status": bundle.get("status")},
+        "thresholds": {"word_boundary": 0.98, "text_recall": 0.97, "table_recall": 0.98},
+    }
+    pathlib.Path(args.output).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"status": report["status"], "public": public_ok, "private": private_ok, "e2e": e2e_ok, "bundle": bundle_ok}, ensure_ascii=False))
+    return 0 if report["status"] == "passed" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 ```
 
-Expected: 全绿。若只有与本次无关的旧失败，记录测试名和原因，不要修改无关测试。
-
-- [ ] **Step 2: 静态检查**
+- [ ] **Step 2: 跑公开 golden 检查（只读）**
 
 ```bash
-cd /Users/xiongweini/workspace/CoScience/.tower/worktrees/wt-37
-server/.venv/bin/python -m ruff check server/app server/tests
-corepack pnpm --dir apps/web typecheck
-```
-
-Expected: 无错误。
-
-- [ ] **Step 3: 前端单测与构建**
-
-```bash
-corepack pnpm --dir apps/web test
-corepack pnpm --dir apps/web build
-```
-
-Expected: 全部通过；`dist/` 生成但不提交。
-
-- [ ] **Step 4: Playwright 全量 e2e**
-
-```bash
-corepack pnpm --dir apps/web exec playwright test
-```
-
-Expected: 全部通过。至少包含 `continuous-reader.spec.ts` 的原文/翻页/缩放/复制/高亮/重排六项。
-
-- [ ] **Step 5: 公开语料保真验收**
-
-```bash
-python3 scripts/original_fidelity.py
+python3 scripts/original_fidelity.py --check
 cd server && .venv/bin/python -m pytest tests/test_original_fidelity.py tests/test_tiered_parsing_real.py -q
 ```
 
-Expected: `P1..P6` 全部 `fidelity.status == "passed"`；P1 第 6 页有表格正文；P6 表格保留行列。
+Expected: `--check` 输出 `ok: true`，且不修改 `fixtures/expected/original_fidelity_golden.json`；Task 19 不执行 `--write-golden`。
 
-- [ ] **Step 6: 私有样本本机验收（不提交）**
+- [ ] **Step 3: 私有样本从真实库解析**
 
 ```bash
+export COSCIENCE_DATA_DIR="$HOME/Library/Application Support/com.coscience.local"
+DB="$COSCIENCE_DATA_DIR/coscience.sqlite3"
+sqlite3 "$DB" "select id,paper_no,substr(title,1,40),stored_path from documents where deleted_at is null order by created_at desc limit 10;"
+# 从上表人工选出两篇真实样本的 id，填入下面两个变量
+export RS_ID="<从数据库查到的 RS-WorldModel document id>"
+export CN_ID="<从数据库查到的中文期刊 document id>"
+python3 - <<'PY'
+import os, pathlib, sqlite3, subprocess
+ids = [os.environ["RS_ID"], os.environ["CN_ID"]]
+db = pathlib.Path(os.environ["COSCIENCE_DATA_DIR"]) / "coscience.sqlite3"
+with sqlite3.connect(db) as connection:
+    paths = [connection.execute("select stored_path from documents where id=?", (item,)).fetchone()[0] for item in ids]
+subprocess.run(["python3", "scripts/original_fidelity.py", "--documents", *paths, "--output", "artifacts/original-fidelity-private.json"], check=True)
+PY
+```
+
+Expected: 私有 PDF 路径来自 `documents.stored_path`；脚本只读解析，输出实际 fidelity 到 `artifacts/`，不覆盖公开 golden。若路径缺失，停止并记录，不要猜路径；无测试数据的文档不要冒充样本。
+
+- [ ] **Step 4: 一致备份（先停 app）**
+
+```bash
+osascript -e 'quit app "CoScience"' || true
+sleep 2
 mkdir -p artifacts
-# 把这两个变量指向本机真实文件；路径只留在当前 shell，不写入仓库
-RS_PDF="$HOME/Documents/RS-WorldModel.pdf"
-CN_PDF="$HOME/Documents/chinese-journal.pdf"
-python3 scripts/original_fidelity.py \
-  --documents "$RS_PDF" "$CN_PDF" \
-  --output artifacts/original-fidelity-public-rerun.json \
-  --private-output artifacts/original-fidelity-private.json
+python3 - <<'PY'
+import os, pathlib, sqlite3
+data = pathlib.Path(os.environ["COSCIENCE_DATA_DIR"])
+source = data / "coscience.sqlite3"
+target = pathlib.Path("artifacts/coscience-before-fidelity37.sqlite3")
+with sqlite3.connect(source) as src, sqlite3.connect(target) as dst:
+    src.backup(dst)
+print(target, target.stat().st_size)
+PY
 ```
 
-Expected: `artifacts/original-fidelity-private.json` 中两篇 `fidelity.status == "passed"`；若失败，记录 `failed_pages` 和原因，不使用私有 PDF 作为 git fixture。
+Expected: 备份包含 WAL 中已提交数据；不使用 `cp` 复制运行中的 sqlite。验收只在副本上读取，用户库不改。
 
-- [ ] **Step 7: 真实运行库备份与复解析**
+- [ ] **Step 5: 全量回归（含 AI runtime/Rust/E2E）**
 
 ```bash
-DB="$HOME/Library/Application Support/com.coscience.local/coscience.sqlite3"
-cp "$DB" artifacts/coscience-before-fidelity37.sqlite3
-DOC_ID=$(sqlite3 "$DB" "select document_id from parse_runs where status='succeeded' and parser_version not like '%adapter-6' order by started_at limit 1;")
+cd server && .venv/bin/python -m pytest -q
+cd .. && server/.venv/bin/python -m ruff check server/app server/tests
+corepack pnpm --dir apps/web test
+corepack pnpm --dir apps/web typecheck
+corepack pnpm --dir apps/web build
+corepack pnpm --dir apps/ai-runtime typecheck
+corepack pnpm --dir apps/ai-runtime test
+cd apps/desktop/src-tauri && cargo test --lib
+cd ../../.. && corepack pnpm --dir apps/web exec playwright test
 ```
 
-在已安装应用的“任务”页对一篇 legacy 文档执行“重新解析”，完成后验证：
+Expected: 全部通过；E2E JSON 写入 `apps/web/test-results/e2e-report.json`。若只有与本次无关的既有失败，记录测试名和基线，不修改无关测试。
+
+- [ ] **Step 6: 构建、校验、安装**
 
 ```bash
-sqlite3 "$DB" "select parser_version, status from parse_runs where document_id='$DOC_ID' order by started_at desc;"
-sqlite3 "$DB" "select count(*) from blocks b join parse_runs r on r.id=(select id from parse_runs where document_id='$DOC_ID' and status='succeeded' order by started_at desc limit 1) where b.document_id='$DOC_ID';"
-```
-
-Expected: 新 run 为 `4.2.3-adapter-6`/`succeeded`；旧 run 仍在；批注仍可读；PDF 文件未变。
-
-- [ ] **Step 8: 构建、校验与安装**
-
-```bash
-cd /Users/xiongweini/workspace/CoScience/.tower/worktrees/wt-37
 python3 scripts/build_release.py
 python3 scripts/verify_bundle.py
 osascript -e 'quit app "CoScience"' || true
@@ -4031,79 +3994,53 @@ open /Applications/CoScience.app
 defaults read /Applications/CoScience.app/Contents/Info.plist CFBundleShortVersionString
 ```
 
-Expected: `verify_bundle` 通过；`/Applications/CoScience.app` 启动；真实库旧文档可打开，PDF 原文页可渲染、可划词复制。
+Expected: `verify_bundle` 的 provenance/双 sidecar/包内 P2 工作流通过；安装后旧库可读，PDF 原文可复制，reprocess 可用。
 
-- [ ] **Step 9: 写验收记录**
+- [ ] **Step 7: 生成验收 JSON**
 
-在 `artifacts/original-fidelity-acceptance.json` 记录：
-
-```json
-{
-  "parser_version": "4.2.3-adapter-6",
-  "public_documents": {"passed": 6, "failed": 0},
-  "private_documents": {"passed": 2, "failed": 0},
-  "reader_e2e": {"original": true, "paging": true, "zoom": true, "copy": true, "highlight": true, "reflow_aux": true},
-  "cards": {"needs_review_before": 17, "needs_review_after": 2},
-  "build": {"verify_bundle": true, "installed_path": "/Applications/CoScience.app"}
-}
+```bash
+python3 scripts/fidelity_acceptance.py \
+  --data-dir "$COSCIENCE_DATA_DIR" \
+  --private-document-id "$RS_ID" \
+  --private-document-id "$CN_ID"
+cat artifacts/original-fidelity-acceptance.json
 ```
 
-实际数字以本机结果为准；若未达到，写 `"status": "failed"` 和 `failed_pages`，不要伪造成通过。
+Expected: `status` 由真实 public/private/E2E/bundle 结果计算；不手写 `passed`、不写死 `needs_review_after`。若 private 或 e2e 失败，记录实际失败页/原因，保留旧解析。
 
-- [ ] **Step 10: 提交验收相关代码（不提交 artifacts）**
+- [ ] **Step 8: 检查未提交产物并提交验收脚本**
 
 ```bash
 git status --short
-git add server apps/web scripts fixtures/expected/original_fidelity_golden.json
-git commit -m "test(fidelity37): complete original fidelity and reader acceptance"
+git add scripts/fidelity_acceptance.py
+git commit -m "test(fidelity37): aggregate real acceptance results"
 ```
 
-确认 `git status` 不含 `artifacts/`、私有 PDF、`dist/`、`.app`。
+确认 `git status` 不含 `artifacts/`、私有 PDF、`dist/`、`.app`、`test-results/`。
 
 ---
 
 ## 计划自检
 
-### 1. Spec 覆盖
+- 评审 1：非表格图形不设 body 召回；表格只测 caption/table_body；shape 只认 `kind=="table"` 和 HTML 列；公式按块排除；同页公式+正文丢失测试见 Task 1。
+- 评审 2：golden 默认 `--check`，只有 `--write-golden` 更新；Task 14 只 check；公开 7 个 fixture 全查；私有只写 artifacts；片段/cell 人工维护。
+- 评审 3：删除短文本启发式；`kind/block_type/section` 优先；legacy figure_caption 排除；跨页同边缘家具；短英文/页首正文/封面测试；过滤后 quota；commit 含 `retrieval_candidates.py`；负向语义不变（Task 5）。
+- 评审 4：小整数不整体降级；只跳过模型版本；evidence 侧去粘连；DOI/UUID/哈希保护；999 vs96、7分量表（Task 6）。
+- 评审 5：消息级“N 条引用需复核”；确定性检查就地；无证据提示；不显示通过徽标；types/流式测试；Overview 去重；不写死 <=2（Task 7、设计 6.2）。
+- 评审 6：保留 reprocess/进度/return URL/批注/深链接/重排/取消/重试/错误；fit-width；旋转占位；真实 pointer；E2E auth；截图主控检查；更新旧测试而非删除（Task 9-13）。
+- 评审 7：fidelity 失败不改 `document.status`、不写 succeeded run、旧解析/证据/批注/reprocess 可用；证据 ID 冲突拒绝覆盖（Task 4）。
+- 评审 8：私有 PDF 从 `documents.stored_path`；SQLite backup API；验收 JSON 脚本生成；verify_bundle/包内工作流；安装前关闭旧实例；AI runtime/Rust/全量 E2E（Task 14）。
+- 评审 9：单篇 A 内部回退 vs 8 篇全局 B 建议；标准仍失败保留旧解析、原文可读；不把 failed 说成通过（设计 6）。
+- 评审 10：删除伪精确样本；片段/cell 来自公开原文；只用现有 Icon/Annotation 字段（Task 3、Task 12）。
 
-| 设计章节 | 对应任务 |
-| --- | --- |
-| 4.1.1 适配器保留图片表格正文 | Task 3 |
-| 4.1.2 图注表格门控 | Task 2 |
-| 4.1.3 表格增益仲裁 | Task 2 |
-| 4.1.4 表格正文契约 | Task 3 |
-| 4.2 运行时保真门禁与 B 回退 | Task 1、Task 4、Task 5 |
-| 4.3 正文 golden | Task 6、Task 19 |
-| 4.4.1 页面/块过滤 | Task 7、Task 8 |
-| 4.4.2 数字 | Task 9 |
-| 4.4.3 状态与核验说明 | Task 10、Task 11 |
-| 4.5 原文优先阅读器 | Task 13–18 |
-| 4.6 标签 UI | Task 12 |
-| 6 契约/兼容/迁移 | Task 5、Task 13、Task 19 |
-| 7 可判失败条件 | Task 19 验收记录；Task 4/5 门禁 |
-
-### 2. 占位符扫描
-
-在提交前运行：
+占位符扫描：
 
 ```bash
-grep -nE "TBD|TODO|implement later|fill in details|类似上述|待补充" docs/superpowers/plans/2026-12-13-original-first-fidelity.md
+grep -nE "TBD|TODO|implement later|fill in details|类似上述|待补充" docs/superpowers/specs/2026-12-13-original-first-fidelity-design.md docs/superpowers/plans/2026-12-13-original-first-fidelity.md
 ```
 
-Expected: 只匹配本节命令行自身；文档正文不应出现这些占位词。若正文出现，替换为实际代码或删除该句。
+Expected: 只匹配本节命令行自身。
 
-### 3. 类型/签名一致性
+类型一致性：`evaluate_fidelity` 参数顺序 Task 1→Task 4 一致；`PageFidelity` 无 `image_body_recall`；`PagePosition` Task 5 定义并在 candidates/search 共用；`ReaderSelection.pointer` Task 11 定义、Task 12 使用；`PagePayload.evidence.block_id` Task 8 定义、Task 10-12 使用；`verification_summary` Task 7 前后端同名。
 
-- `evaluate_fidelity(pages, probes, raw_by_page, routes)` 在 Task 1 定义，Task 4 按同一顺序调用。
-- `DocumentFidelity.as_dict()` 输出 `status/score/source_pages/failed_pages/reason_counts/pages`，Task 5 的 routing 白名单读取同名字段。
-- `fidelity_rank(payload)` / `choose_fidelity_candidate(fast, standard)` 在 Task 4 定义，`parse_pdf_file` 按同一签名调用。
-- 前端 `ReaderSelection` 在 Task 16 定义，`PdfPage.tsx`（Task 17）按 `text/pageIndex/evidenceIds/blockId` 使用。
-- `PagePayload.evidence[].block_id` 在 Task 13 加入，`evidenceBinding`（Task 15）和 `OriginalPdfViewer`（Task 16）按该字段读取。
-- `_citation_block` 的 `verification` 对象在 Task 11 定义，`Thread.tsx`（Task 12）按 `model_note/checks` 读取。
-
-### 4. 已知后续（不在本计划内）
-
-- HANDOFF、README、实施与验收报告等文档同步。
-- 人工核验流程与 `support_level` 的后续设计。
-- 图片资产持久化、公式排版、跨 block 批注 API。
-- 若方案 A 在 8 篇验收语料中 ≥2 篇失败，按设计第 7.2 节切到方案 B（整篇 standard），另开变更单经用户确认。
+后续：人工核验/`support_level`、图片资产、公式排版、跨 block 批注另行设计；若实测触发方案 B，经用户确认后切全局 standard。
