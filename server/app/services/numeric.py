@@ -145,12 +145,15 @@ def _deglue_measurements(text: str) -> str:
 def _cn_adverbial_shifen(text: str, match: re.Match[str]) -> bool:
     if match.group(1) != "十" or match.group(2) != "分":
         return False
-    if _SCORE_CONTEXT.search(text[: match.start()]):
-        return False
     rest = text[match.end() :].lstrip()
-    if not rest or rest[0] in "钟之制":
+    first = rest[0] if rest else ""
+    if _SCORE_CONTEXT.search(text[: match.start()]) and not (
+        first and "\u4e00" <= first <= "\u9fff"
+    ):
         return False
-    return "\u4e00" <= rest[0] <= "\u9fff"
+    if not rest or first in "钟之制":
+        return False
+    return "\u4e00" <= first <= "\u9fff"
 
 
 def _cn_values(text: str) -> list[tuple[float, str]]:

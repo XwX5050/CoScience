@@ -96,3 +96,10 @@ def test_real_shifen_quantities_are_still_checked() -> None:
     assert not verify_numbers("满分十分。", ["满分九分。"]).ok
     assert verify_numbers("评分十分。", ["评分十分。"]).ok
     assert verify_numbers("满分十分。", ["满分十分。"]).ok
+
+
+def test_score_prefix_with_adverb_shifen_is_clean() -> None:
+    assert verify_numbers("评分十分重要。", []).ok
+    assert verify_numbers("评分十分有效。", []).ok
+    assert verify_numbers("得分十分关键。", []).ok
+    assert verify_numbers("总分十分明确。", []).ok
