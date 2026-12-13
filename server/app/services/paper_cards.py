@@ -43,11 +43,11 @@ from ..models import (
     Project,
 )
 from ..parsing.pdf import PARSER_VERSION
-from .analysis_shared import current_card, evidence_with_kinds, project_profile_hash, source_kind_for
+from .analysis_shared import current_card, project_profile_hash, source_kind_for
 from .evidence import AliasMap, clean_and_validate
 from .keywords import keywords_for
 from .numeric import rationale, verify_numbers
-from .retrieval import candidates_for_document, negative_check, negative_check_result
+from .retrieval import candidates_for_document, filtered_evidence_with_kinds, negative_check, negative_check_result
 from .templates import EXTRACTION_SEMANTICS_VERSION, content_hash, field_hash, resolve_template, template_fields
 from .validity import card_validity_key, request_model_id
 
@@ -87,6 +87,13 @@ class _EvidenceInfo:
     page_index: int
     char_start: int
     quote_raw: str
+
+
+def evidence_with_kinds(
+    session: Session, project_id: str, document_id: str
+) -> list[tuple[Evidence, str]]:
+    """Filtered evidence snapshot for card source whitelists (captions allowed)."""
+    return filtered_evidence_with_kinds(session, project_id, document_id, allow_caption=True)
 
 
 class _CardEvidenceIndex:

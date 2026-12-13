@@ -29,6 +29,7 @@ NON_EVIDENCE_BLOCK_TYPES = frozenset(
     }
 )
 LEGACY_NON_EVIDENCE_KINDS = frozenset({"figure_caption"})
+CAPTION_BLOCK_TYPES = frozenset({"table_caption", "figure_caption"})
 EXCLUDED_SECTIONS = frozenset({"references", "acknowledgements", "appendix", "supplementary"})
 
 _SECTION_HEADING_WORDS = frozenset(
@@ -146,8 +147,14 @@ def usable_evidence(
     block_type: str | None,
     section: str | None,
     text: str,
+    *,
+    allow_caption: bool = False,
 ) -> bool:
-    if block_type in NON_EVIDENCE_BLOCK_TYPES or block_kind in LEGACY_NON_EVIDENCE_KINDS:
+    if block_type in NON_EVIDENCE_BLOCK_TYPES and not (
+        allow_caption and block_type in CAPTION_BLOCK_TYPES
+    ):
+        return False
+    if block_kind in LEGACY_NON_EVIDENCE_KINDS and not allow_caption:
         return False
     if section in EXCLUDED_SECTIONS:
         return False
@@ -192,8 +199,9 @@ def evidence_allowed(
     position: PagePosition | None,
     positions: list[PagePosition],
     document_id: str | None = None,
+    allow_caption: bool = False,
 ) -> bool:
-    if not usable_evidence(block_kind, block_type, section, text):
+    if not usable_evidence(block_kind, block_type, section, text, allow_caption=allow_caption):
         return False
     if position is not None and position.page_index == 0 and cover_page(position.page_text):
         return False

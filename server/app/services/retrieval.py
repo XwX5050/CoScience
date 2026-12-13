@@ -80,6 +80,7 @@ def _evidence_filter_reason(
     positions: list[PagePosition],
     page_index: int,
     document_id: str,
+    allow_caption: bool = False,
 ) -> str | None:
     if position is not None and page_index == 0 and cover_page(position.page_text):
         return "cover_page"
@@ -91,6 +92,7 @@ def _evidence_filter_reason(
         position=position,
         positions=positions,
         document_id=document_id,
+        allow_caption=allow_caption,
     ):
         return "furniture_or_heading"
     return None
@@ -205,7 +207,7 @@ def search(
                 weight = SECTION_WEIGHT.get(merged.sections.get(evidence.block_id) or "", 1.0)
                 # bm25 is negative-is-better; normalise into a positive rank score.
                 scored.append((weight - score, evidence))
-        if len(scored) >= limit:
+        if len(apply_per_document_quota(scored, per_document=per_document, limit=limit)) >= limit:
             break
 
     if not scored:
@@ -251,14 +253,11 @@ def search(
     return {"strategy": strategy, "results": results, "trace_id": trace.id}
 
 
-def candidates_for_document(
+def _document_evidence_rows(
     session: Session,
     project_id: str,
     document_id: str,
-    limit: int = 12,
-    run_id: str | None = None,
-    record_trace: bool = True,
-) -> list[Evidence]:
+) -> tuple[list[tuple[Evidence, Block]], dict[str, PagePosition], list[PagePosition]]:
     rows = session.execute(
         select(Evidence, Block)
         .join(Block, Evidence.block_id == Block.id)
@@ -274,18 +273,7 @@ def candidates_for_document(
         .order_by(Evidence.page_index, Evidence.char_start)
     ).all()
     if not rows:
-        if record_trace:
-            _write_trace(
-                session,
-                project_id=project_id,
-                run_id=run_id,
-                query="",
-                document_ids=[document_id],
-                candidates=[],
-                strategy="document_candidates",
-                excluded_by_reason={},
-            )
-        return []
+        return [], {}, []
     pages = {
         page.id: page
         for page in session.execute(
@@ -303,7 +291,31 @@ def candidates_for_document(
             (page.text or "") if page is not None else "",
             evidence.document_id,
         )
-    all_positions = list(positions.values())
+    return list(rows), positions, list(positions.values())
+
+
+def candidates_for_document(
+    session: Session,
+    project_id: str,
+    document_id: str,
+    limit: int = 12,
+    run_id: str | None = None,
+    record_trace: bool = True,
+) -> list[Evidence]:
+    rows, positions, all_positions = _document_evidence_rows(session, project_id, document_id)
+    if not rows:
+        if record_trace:
+            _write_trace(
+                session,
+                project_id=project_id,
+                run_id=run_id,
+                query="",
+                document_ids=[document_id],
+                candidates=[],
+                strategy="document_candidates",
+                excluded_by_reason={},
+            )
+        return []
     buckets: dict[str, list[Evidence]] = {}
     excluded: dict[str, int] = {}
     for evidence, block in rows:
@@ -352,6 +364,29 @@ def candidates_for_document(
             excluded_by_reason=excluded,
         )
     return selected
+
+
+def filtered_evidence_with_kinds(
+    session: Session,
+    project_id: str,
+    document_id: str,
+    *,
+    allow_caption: bool = False,
+) -> list[tuple[Evidence, str]]:
+    rows, positions, all_positions = _document_evidence_rows(session, project_id, document_id)
+    filtered: list[tuple[Evidence, str]] = []
+    for evidence, block in rows:
+        reason = _evidence_filter_reason(
+            block=block,
+            position=positions[evidence.id],
+            positions=all_positions,
+            page_index=evidence.page_index,
+            document_id=evidence.document_id,
+            allow_caption=allow_caption,
+        )
+        if reason is None:
+            filtered.append((evidence, block.kind or "text"))
+    return filtered
 
 
 @dataclass(frozen=True)

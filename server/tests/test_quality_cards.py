@@ -1065,3 +1065,160 @@ async def test_forged_summary_marker_never_leaks_to_card_detail_or_export(runtim
         exported = create_export(runtime.settings, session, seeded["project_id"], "json", {})
     payload = json.loads(pathlib.Path(exported["content_path"]).read_text(encoding="utf-8"))
     assert not _contains_marker(payload)
+
+
+async def test_card_source_whitelist_excludes_cover_and_keeps_visual_captions(runtime) -> None:
+    project_id = new_id("prj")
+    document_id = new_id("doc")
+    parse_run_id = new_id("run")
+    cover_quote = "引用本文 DOI 在线阅读 您可能感兴趣"
+    body_quote = "Body evidence about feedback."
+    table_quote = "Table 1. Results by condition."
+    figure_quote = "Figure 1. Learning curve."
+    with runtime.session() as session:
+        session.add(Project(id=project_id, name="卡片来源项目"))
+        session.flush()
+        session.add(
+            Document(
+                id=document_id,
+                project_id=project_id,
+                paper_no="P1",
+                title="Card source paper",
+                file_sha256="a" * 64,
+                stored_path="/tmp/card-source.pdf",
+                page_count=2,
+                status="analyzed",
+            )
+        )
+        session.flush()
+        session.add(ParseRun(id=parse_run_id, document_id=document_id, status="complete"))
+        session.flush()
+        page_ids = {}
+        for page_index, page_text in (
+            (0, cover_quote),
+            (1, f"{body_quote} {table_quote} {figure_quote}"),
+        ):
+            page_id = new_id("pg")
+            session.add(
+                Page(
+                    id=page_id,
+                    document_id=document_id,
+                    parse_run_id=parse_run_id,
+                    pdf_page_index=page_index,
+                    width=100.0,
+                    height=100.0,
+                    text=page_text,
+                )
+            )
+            page_ids[page_index] = page_id
+        session.flush()
+
+        def add_evidence(text: str, page_index: int, kind: str, block_type: str | None, ordinal: int) -> None:
+            block_id = new_id("blk")
+            evidence_id = f"EV-{new_id('ev')}"
+            session.add(
+                Block(
+                    id=block_id,
+                    document_id=document_id,
+                    page_id=page_ids[page_index],
+                    page_index=page_index,
+                    block_no=ordinal,
+                    reading_order=ordinal,
+                    kind=kind,
+                    block_type=block_type,
+                    text=text,
+                    section="results" if page_index == 1 else None,
+                    indexed=True,
+                )
+            )
+            session.flush()
+            session.add(
+                Evidence(
+                    id=evidence_id,
+                    project_id=project_id,
+                    document_id=document_id,
+                    block_id=block_id,
+                    page_id=page_ids[page_index],
+                    page_index=page_index,
+                    quote_raw=text,
+                    quote_norm=text.lower(),
+                    quote_hash=new_id("hash"),
+                    bbox_json=[0.1, 0.2, 0.9, 0.3],
+                    char_start=0,
+                    char_end=len(text),
+                    state="active",
+                )
+            )
+
+        add_evidence(cover_quote, 0, "text", None, 1)
+        add_evidence(body_quote, 1, "text", "body", 2)
+        add_evidence(table_quote, 1, "table", "table_caption", 3)
+        add_evidence(figure_quote, 1, "figure_caption", None, 4)
+
+    template_id = _template(
+        runtime,
+        project_id,
+        [
+            {"key": "body_claim", "label": "正文", "source": "body", "depends_on": []},
+            {"key": "table_claim", "label": "表格", "source": "table", "depends_on": []},
+            {"key": "figure_claim", "label": "图示", "source": "figure_caption", "depends_on": []},
+        ],
+    )
+
+    def respond(_index: int, payload: dict[str, Any], _alias_map: dict[str, str]) -> dict[str, Any]:
+        if not _template_group(payload):
+            return _card_raw(payload)
+        entries = []
+        for field in payload["template"]["fields"]:
+            allowed = field["allowed_evidence_aliases"]
+            entries.append(
+                {
+                    "key": field["key"],
+                    "text": f"{field['key']} 的提取。",
+                    "evidence_ids": allowed[:1],
+                    "statement_type": "direct" if allowed else "not_reported",
+                }
+            )
+        return _card_raw(payload, template_entries=entries)
+
+    gateway = _Gateway(respond)
+    await generate_paper_card(
+        runtime,
+        gateway,
+        project_id=project_id,
+        document_id=document_id,
+        template_id=template_id,
+    )
+
+    template_payloads = [
+        call["payload"]
+        for call in gateway.calls
+        if (call["payload"].get("group") or {}).get("kind") in ("template", "deps")
+    ]
+    evidence_texts = [item["text"] for payload in template_payloads for item in payload["evidence"]]
+    assert cover_quote not in evidence_texts
+    assert body_quote in evidence_texts
+    assert table_quote in evidence_texts
+    assert figure_quote in evidence_texts
+
+    fields = {
+        field["key"]: field
+        for payload in template_payloads
+        for field in payload["template"]["fields"]
+    }
+    text_by_alias = {
+        item["alias"]: item["text"]
+        for payload in template_payloads
+        for item in payload["evidence"]
+    }
+    def allowed_texts(key: str) -> list[str]:
+        return [
+            text_by_alias[alias]
+            for alias in fields[key]["allowed_evidence_aliases"]
+            if alias in text_by_alias
+        ]
+
+    assert cover_quote not in allowed_texts("body_claim")
+    assert body_quote in allowed_texts("body_claim")
+    assert table_quote in allowed_texts("table_claim")
+    assert figure_quote in allowed_texts("figure_claim")

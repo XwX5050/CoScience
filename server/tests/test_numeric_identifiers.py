@@ -81,3 +81,18 @@ def test_shifen_duration_and_fraction_are_checked() -> None:
     assert not verify_numbers("干预持续十分钟。", ["干预持续九分钟。"]).ok
     assert not verify_numbers("该比例为十分之一。", ["该比例为五分之一。"]).ok
     assert verify_numbers("干预持续十分钟。", ["干预持续十分钟。"]).ok
+
+
+def test_common_adverbial_shifen_is_not_a_measurement() -> None:
+    assert verify_numbers("这一方法十分有效。", []).ok
+    assert verify_numbers("这一方法十分明确。", []).ok
+    assert verify_numbers("这一方法十分重要。", []).ok
+
+
+def test_real_shifen_quantities_are_still_checked() -> None:
+    assert not verify_numbers("干预持续十分钟。", ["干预持续九分钟。"]).ok
+    assert not verify_numbers("该比例为十分之一。", ["该比例为五分之一。"]).ok
+    assert not verify_numbers("评分十分。", ["评分九分。"]).ok
+    assert not verify_numbers("满分十分。", ["满分九分。"]).ok
+    assert verify_numbers("评分十分。", ["评分十分。"]).ok
+    assert verify_numbers("满分十分。", ["满分十分。"]).ok

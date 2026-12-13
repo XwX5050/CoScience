@@ -716,3 +716,35 @@ def test_matrix_payload_without_run_id_records_a_null_run_trace(session: Session
     trace = session.execute(select(RetrievalTrace)).scalars().one()
     assert trace.run_id is None
     assert trace.strategy == "document_candidates"
+
+
+def test_search_backfills_until_post_quota_limit(session: Session) -> None:
+    _document(session, "d1", paper_no="P1")
+    for ordinal in range(48):
+        _evidence(
+            session,
+            "d1",
+            ordinal,
+            "样本 body",
+            page_index=1,
+            page_text="样本 body",
+            block_type="body",
+            section="results",
+        )
+    for number in range(2, 13):
+        document_id = f"d{number}"
+        _document(session, document_id, paper_no=f"P{number}")
+        _evidence(
+            session,
+            document_id,
+            0,
+            "样本 other body",
+            page_index=1,
+            page_text="样本 other body",
+            block_type="body",
+            section="results",
+        )
+
+    payload = search(session, project_id="p1", query="样本", limit=12, per_document=1)
+
+    assert len({item["document_id"] for item in payload["results"]}) == 12

@@ -274,3 +274,35 @@ def test_search_rrf_refilters_first_batch_furniture_after_backfill(session: Sess
     assert [(item["evidence_id"], item["section"]) for item in payload["results"]] == [
         (body.id, "methods")
     ]
+
+
+def test_search_rrf_backfills_after_internal_quota(session: Session) -> None:
+    _document(session, "d1", "P1")
+    for ordinal in range(320):
+        _evidence(
+            session,
+            "d1",
+            ordinal,
+            "反馈 body",
+            page_index=1,
+            page_text="反馈 body",
+            block_type="body",
+            section="results",
+        )
+    for number in range(2, 13):
+        document_id = f"d{number}"
+        _document(session, document_id, f"P{number}")
+        _evidence(
+            session,
+            document_id,
+            0,
+            "反馈 other body",
+            page_index=1,
+            page_text="反馈 other body",
+            block_type="body",
+            section="results",
+        )
+
+    payload = search_rrf(session, project_id="p1", question="反馈", keywords=[], limit=12, per_document=1)
+
+    assert len({item["document_id"] for item in payload["results"]}) == 12

@@ -83,6 +83,7 @@ _GLUED_UNIT = (
 )
 _CN_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 CN_NUMBER = re.compile(r"([一二两三四五六七八九十])\s*(组|名|人|项|条|种|类|分|个)")
+_SCORE_CONTEXT = re.compile(r"(?:评分|得分|满分|打分|给分|总分|扣分|分数)\s*$")
 _MODEL_NAME = re.compile(
     r"(catboost|xgboost|xgb|lgbm|lightgbm|resnet|bert|gpt|vit|roberta|deberta|llama|qwen|"
     r"mobilenet|efficientnet|yolo|t5|clip|sam|convnext|whisper|version|v)\s*[-–]?\s*$",
@@ -144,7 +145,12 @@ def _deglue_measurements(text: str) -> str:
 def _cn_adverbial_shifen(text: str, match: re.Match[str]) -> bool:
     if match.group(1) != "十" or match.group(2) != "分":
         return False
-    return text[match.end() :].lstrip().startswith("重要")
+    if _SCORE_CONTEXT.search(text[: match.start()]):
+        return False
+    rest = text[match.end() :].lstrip()
+    if not rest or rest[0] in "钟之制":
+        return False
+    return "\u4e00" <= rest[0] <= "\u9fff"
 
 
 def _cn_values(text: str) -> list[tuple[float, str]]:
