@@ -309,3 +309,66 @@ def test_standard_fallback_runs_a_real_standard_tier(monkeypatch) -> None:
     assert parsed["routing"]["fidelity"]["status"] == "passed"
     assert parsed["routing"]["page_routes"] == ["standard"] * parsed["page_count"]
     assert all(page["text_source"] == "mineru_standard" for page in parsed["pages"])
+
+
+def test_unavailable_standard_never_replaces_failed_fast(monkeypatch) -> None:
+    import app.parsing.mineru_adapter as adapter
+    from app.services.documents_persist import _fidelity_failure
+
+    calls: list[bool] = []
+
+    def fake_parse_tiered(probes, probe_failed, page_count, page_sizes, executor, *, force_standard: bool = False):
+        calls.append(force_standard)
+        pages = [
+            {
+                "page_index": index,
+                "width": 612.0,
+                "height": 792.0,
+                "rotation": 0,
+                "text": "",
+                "text_source": "unavailable",
+                "blocks": [],
+            }
+            for index in range(page_count)
+        ]
+        routes = ["unavailable"] * page_count
+        if force_standard:
+            fidelity = {
+                "status": "not_applicable",
+                "score": 1.0,
+                "source_pages": 0,
+                "failed_pages": [],
+                "reason_counts": {},
+                "metrics": [],
+            }
+        else:
+            fidelity = {
+                "status": "failed",
+                "score": 0.0,
+                "source_pages": 1,
+                "failed_pages": [0],
+                "reason_counts": {"text_loss": 1},
+                "metrics": [
+                    {
+                        "page_index": 0,
+                        "word_boundary": None,
+                        "text_recall": 0.0,
+                        "table_recall": None,
+                        "table_rows": [0, 0],
+                        "table_columns": [0, 0],
+                        "reasons": ["text_loss"],
+                    }
+                ],
+            }
+        routing = {"version": "tiered-1", "adapter_version": "4.2.3-adapter-6", "fidelity": fidelity}
+        return pages, routes, routing, {"quality": "no_text_layer", "text_layer_ratio": 0.0}
+
+    monkeypatch.setattr(adapter, "_parse_tiered", fake_parse_tiered)
+    entry = next(item for item in SOURCES if item["paper_no"] == "P1")
+    parsed = parse_pdf_file(str(OPEN_PAPERS / entry["file"]))
+
+    assert calls == [False, True]
+    assert parsed["routing"]["fidelity"]["status"] == "failed"
+    assert "fallback" not in parsed["routing"]["fidelity"]
+    failure = _fidelity_failure(parsed, "doc_test")
+    assert failure is not None and failure.code == "PARSE_FIDELITY_FAILED"

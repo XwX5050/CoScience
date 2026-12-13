@@ -86,14 +86,11 @@ def test_full_sentence_loss_over_noise_budget_fails() -> None:
 
 
 def test_non_table_image_body_is_not_a_body_recall_gate() -> None:
-    image = "label one label two label three label four label five"
-    source = "Figure 1 shows the maze. Participants completed the task."
-    report = evaluate_fidelity(
-        [_page(source, _body(source))],
-        [_probe(source)],
-        {0: _raw_image(image, "Figure 1. Maze.")},
-        ["native"],
-    )
+    inside = "figure label alpha beta"
+    outside = "participants completed the task"
+    probe = _probe_lines([(inside, 0.15), (outside, 0.6)])
+    raw = _raw_figure([0.0, 0.1, 1.0, 0.2], body=inside, caption="Figure 1. Maze.")
+    report = evaluate_fidelity([_page(outside, _body(outside))], [probe], {0: raw}, ["native"])
     assert report.status in {"passed", "not_applicable"}
     assert all("table_loss" not in page.reasons for page in report.pages)
 
@@ -402,3 +399,60 @@ def test_inline_formula_spans_are_masked_without_dropping_the_prose_line() -> No
 
     prose = "where \\lambda balances description faithfulness against spatial consistency with the current image"
     assert "balances description faithfulness" in _mask_formula_lines(prose)
+
+
+def test_single_invalid_image_bbox_is_unverified_without_regions() -> None:
+    body = (
+        "participants completed the main experiment and the results were compared "
+        "across all conditions for every participant within the research study"
+    )
+    raw = {
+        "blocks": [
+            {
+                "type": "image",
+                "bbox": [0.2, 0.2, 0.2, 0.3],
+                "content": [{"type": "image_body", "bbox": [0.2, 0.2, 0.2, 0.3], "content": "label"}],
+            }
+        ]
+    }
+    report = evaluate_fidelity([_page(body, _body(body))], [_probe(body)], {0: raw}, ["native"])
+    assert report.status == "unverified"
+    assert "geometry_unverified" in report.pages[0].reasons
+
+
+def test_single_equation_without_a_bbox_is_unverified() -> None:
+    body = (
+        "participants completed the main experiment and the results were compared "
+        "across all conditions for every participant within the research study"
+    )
+    raw = {"blocks": [{"type": "equation", "content": ""}]}
+    report = evaluate_fidelity([_page(body, _body(body))], [_probe(body)], {0: raw}, ["native"])
+    assert report.status == "unverified"
+    assert "geometry_unverified" in report.pages[0].reasons
+
+
+@pytest.mark.parametrize(("expected_rows", "found_rows"), [(2, 1), (3, 2), (4, 3)])
+def test_table_row_threshold_is_not_floored(expected_rows: int, found_rows: int) -> None:
+    html = "".join(f"<tr><td>r{index}</td><td>{index}</td></tr>" for index in range(expected_rows))
+    raw = {"blocks": [{"type": "table", "content": [{"type": "table_body", "content": f"<table>{html}</table>"}]}]}
+    found_text = "\n".join(f"r{index}\t{index}" for index in range(found_rows))
+    page = _page(found_text, [{"block_type": "table", "kind": "table", "text": found_text}])
+    report = evaluate_fidelity([page], [_probe("r 0 r 1 r 2 r 3")], {0: raw}, ["native"])
+    assert "table_structure" in report.pages[0].reasons
+
+
+def test_two_row_table_with_one_row_fails_even_when_token_recall_is_none() -> None:
+    raw = {
+        "blocks": [
+            {
+                "type": "table",
+                "content": [
+                    {"type": "table_body", "content": "<table><tr><td>A</td><td>1</td></tr><tr><td>B</td><td>2</td></tr></table>"}
+                ],
+            }
+        ]
+    }
+    page = _page("A\t1", [{"block_type": "table", "kind": "table", "text": "A\t1"}])
+    report = evaluate_fidelity([page], [_probe("A 1 B 2")], {0: raw}, ["native"])
+    assert report.pages[0].table_recall is None
+    assert "table_structure" in report.pages[0].reasons

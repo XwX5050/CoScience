@@ -197,3 +197,77 @@ def test_unverified_fidelity_is_not_persisted_as_success(tmp_path: pathlib.Path)
         runs = session.execute(select(ParseRun).where(ParseRun.document_id == "doc_fid")).scalars().all()
         assert [row.status for row in runs] == ["succeeded"]
         assert session.get(Annotation, "ann_old") is not None
+
+
+def test_invalid_geometry_is_unverified_and_rejected_before_writing(tmp_path: pathlib.Path) -> None:
+    from app.parsing.fidelity import evaluate_fidelity
+    from app.parsing.pdf_probe import PageProbe
+
+    settings, db = _seed(tmp_path)
+    body = (
+        "participants completed the main experiment and the results were compared "
+        "across all conditions for every participant within the research study"
+    )
+    probe = PageProbe(
+        page_index=0,
+        width=600.0,
+        height=800.0,
+        rotation=0,
+        char_count=sum(1 for char in body if char.isalnum()),
+        max_image_area=0.0,
+        image_count=0,
+        text=body,
+    )
+    raw = {
+        "blocks": [
+            {
+                "type": "image",
+                "bbox": [0.2, 0.2, 0.2, 0.3],
+                "content": [{"type": "image_body", "bbox": [0.2, 0.2, 0.2, 0.3], "content": "label"}],
+            }
+        ]
+    }
+    page = {"page_index": 0, "text": body, "blocks": [{"block_type": "body", "kind": "text", "text": body}]}
+    report = evaluate_fidelity([page], [probe], {0: raw}, ["native"])
+    assert report.status == "unverified"
+
+    parsed = {
+        "page_count": 1,
+        "quality": "partial",
+        "parser_version": "4.2.3-adapter-6",
+        "routing": {"fidelity": report.as_dict()},
+        "pages": [
+            {
+                "page_index": 0,
+                "width": 600,
+                "height": 800,
+                "rotation": 0,
+                "text": body,
+                "text_source": "mineru_native",
+                "blocks": [
+                    {
+                        "block_no": 0,
+                        "reading_order": 0,
+                        "kind": "text",
+                        "block_type": "body",
+                        "bbox": [0.1, 0.1, 0.9, 0.2],
+                        "text": body,
+                        "section": "body",
+                        "indexed": True,
+                        "char_start": 0,
+                        "char_end": len(body),
+                    }
+                ],
+            }
+        ],
+    }
+    with db.session() as session:
+        with pytest.raises(CoScienceError) as caught:
+            documents_persist.persist_parse(session, settings, "doc_fid", parsed)
+        assert caught.value.code == "PARSE_FIDELITY_FAILED"
+        assert caught.value.detail["status"] == "unverified"
+        session.rollback()
+    with db.session() as session:
+        runs = session.execute(select(ParseRun).where(ParseRun.document_id == "doc_fid")).scalars().all()
+        assert [row.status for row in runs] == ["succeeded"]
+        assert session.get(Annotation, "ann_old") is not None

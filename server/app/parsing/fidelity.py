@@ -462,12 +462,11 @@ def evaluate_fidelity(
         raw = raw_by_page.get(probe.page_index) or {}
         regions, mask_reliable = _source_masks(raw)
         source_text, masked_ok = _masked_source(probe, regions)
-        geometry_ok = mask_reliable and masked_ok
         table_text, table_has_html_columns = _expected_table(raw)
         expected_rows, expected_columns = _shape(table_text)
         found_rows, found_columns = _page_table_shape(blocks)
         reasons: list[str] = []
-        geometry_unverified = bool(regions) and not geometry_ok
+        geometry_unverified = (not mask_reliable) or (bool(regions) and not masked_ok)
         if geometry_unverified:
             reasons.append("geometry_unverified")
 
@@ -491,7 +490,7 @@ def evaluate_fidelity(
                 table_recall = sum(1 for token in table_tokens if token in body_tokens) / len(table_tokens)
                 if table_recall < MIN_TABLE_RECALL:
                     reasons.append("table_loss")
-        if expected_rows >= 2 and found_rows < max(1, int(expected_rows * MIN_TABLE_SHAPE)):
+        if expected_rows >= 2 and found_rows < expected_rows * MIN_TABLE_SHAPE:
             reasons.append("table_structure")
         elif table_has_html_columns and expected_columns >= 2 and found_columns < 2:
             reasons.append("table_structure")
@@ -528,7 +527,9 @@ def evaluate_fidelity(
 
 def fidelity_rank(payload: Mapping[str, Any]) -> tuple[int, int, float]:
     status = payload.get("status")
-    status_rank = {"passed": 0, "not_applicable": 1, "unverified": 2, "failed": 3}.get(str(status), 4)
+    # A standard parse with zero applicable pages must never outrank a failed
+    # fast parse: not_applicable is less informative than failed, not a pass.
+    status_rank = {"passed": 0, "unverified": 2, "failed": 3, "not_applicable": 4}.get(str(status), 5)
     failed = len(payload.get("failed_pages") or [])
     score = float(payload.get("score") or 0.0)
     return (status_rank, failed, -score)

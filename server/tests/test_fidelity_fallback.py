@@ -24,3 +24,9 @@ def test_unverified_is_ranked_between_not_applicable_and_failed() -> None:
 
 def test_missing_status_never_wins_over_a_failed_candidate() -> None:
     assert choose_fidelity_candidate(_report("failed", [5], 0.9), {}) == "fast"
+
+
+def test_zero_page_not_applicable_never_beats_failed_fast() -> None:
+    fast = {"status": "failed", "failed_pages": [0], "score": 0.0, "source_pages": 1}
+    standard = {"status": "not_applicable", "failed_pages": [], "score": 1.0, "source_pages": 0}
+    assert choose_fidelity_candidate(fast, standard) == "fast"
