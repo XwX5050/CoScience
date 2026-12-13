@@ -132,8 +132,7 @@ async def generate_report(
             document_id,
             limit=10,
             run_id=run_id,
-            record_trace=run_id is not None,
-        )
+            )
         if not rows:
             raise CoScienceError("VALIDATION_FAILED", message="该论文尚未解析出可引用文本，无法生成报告。")
         alias_map = AliasMap()

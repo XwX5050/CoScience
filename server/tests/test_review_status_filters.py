@@ -90,3 +90,64 @@ def test_store_template_field_claims_keeps_clean_not_reported_status(session: Se
     claim = session.execute(select(Claim).where(Claim.kind == "template_field")).scalars().one()
     assert claim.statement_type == "not_reported"
     assert claim.status == "not_reported"
+
+
+def test_blank_text_with_evidence_needs_review_even_not_reported() -> None:
+    assert _item_needs_review(
+        {"text": "   ", "statement_type": "not_reported"},
+        ["EV-1"],
+    )
+
+
+def test_store_field_claims_keeps_direct_without_evidence_review(session: Session) -> None:
+    card = {field: [] for field in CARD_FIELDS}
+    card["sample_and_data"] = [
+        {"text": "样本为 96 人。", "evidence_ids": [], "statement_type": "direct"}
+    ]
+
+    _store_field_claims(session, "p1", "d1", card, "art_1", "run_1", None)
+
+    claim = session.execute(select(Claim).where(Claim.kind == "field")).scalars().one()
+    assert claim.statement_type == "not_reported"
+    assert claim.status == "needs_review"
+
+
+def test_store_field_claims_blank_not_reported_with_evidence_needs_review(session: Session) -> None:
+    card = {field: [] for field in CARD_FIELDS}
+    card["sample_and_data"] = [
+        {"text": "   ", "evidence_ids": ["EV-1"], "statement_type": "not_reported"}
+    ]
+
+    _store_field_claims(session, "p1", "d1", card, "art_1", "run_1", None)
+
+    claim = session.execute(select(Claim).where(Claim.kind == "field")).scalars().one()
+    assert claim.status == "needs_review"
+
+
+def test_store_template_field_claims_keeps_direct_without_evidence_review(session: Session) -> None:
+    card = {
+        "template_fields": {
+            "sample": [{"text": "样本为 96 人。", "evidence_ids": [], "statement_type": "direct"}]
+        }
+    }
+
+    _store_template_field_claims(session, "p1", "d1", card, "art_1", "run_1", None)
+
+    claim = session.execute(select(Claim).where(Claim.kind == "template_field")).scalars().one()
+    assert claim.statement_type == "not_reported"
+    assert claim.status == "needs_review"
+
+
+def test_store_template_field_claims_blank_not_reported_with_evidence_needs_review(
+    session: Session,
+) -> None:
+    card = {
+        "template_fields": {
+            "sample": [{"text": "   ", "evidence_ids": ["EV-1"], "statement_type": "not_reported"}]
+        }
+    }
+
+    _store_template_field_claims(session, "p1", "d1", card, "art_1", "run_1", None)
+
+    claim = session.execute(select(Claim).where(Claim.kind == "template_field")).scalars().one()
+    assert claim.status == "needs_review"

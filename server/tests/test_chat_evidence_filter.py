@@ -58,6 +58,7 @@ def _evidence(
     page_text: str,
     block_type: str | None = None,
     section: str | None = "results",
+    bbox: tuple[float, float, float, float] = (0.1, 0.2, 0.9, 0.3),
 ) -> Evidence:
     page_id = f"pg_{document_id}_{page_index}"
     page = session.get(Page, page_id)
@@ -87,7 +88,7 @@ def _evidence(
             section=section,
             indexed=True,
             text=quote,
-            bbox_json=[0.1, 0.2, 0.9, 0.3],
+            bbox_json=list(bbox),
         )
     )
     session.flush()
@@ -101,7 +102,7 @@ def _evidence(
         quote_raw=quote,
         quote_norm=quote.lower(),
         quote_hash=f"hash-{document_id}-{ordinal}",
-        bbox_json=[0.1, 0.2, 0.9, 0.3],
+        bbox_json=list(bbox),
         char_start=ordinal,
         char_end=ordinal + len(quote),
         state="active",
@@ -220,3 +221,56 @@ def test_search_rrf_keeps_body_behind_filtered_titles(session: Session) -> None:
     payload = search_rrf(session, project_id="p1", question="feedback", keywords=[], limit=1, per_document=1)
 
     assert [item["evidence_id"] for item in payload["results"]] == [body.id]
+
+
+def test_search_rrf_refilters_first_batch_furniture_after_backfill(session: Session) -> None:
+    _document(session, "d1", "P1")
+    _evidence(
+        session,
+        "d1",
+        0,
+        "反馈页眉。",
+        page_index=1,
+        page_text="反馈页眉。\nBody.",
+        block_type="body",
+        section="abstract",
+        bbox=(0.1, 0.02, 0.9, 0.04),
+    )
+    for ordinal in range(1, 320):
+        _evidence(
+            session,
+            "d1",
+            ordinal,
+            "反馈 heading",
+            page_index=1,
+            page_text="反馈 heading",
+            block_type="heading",
+            section=None,
+        )
+    _evidence(
+        session,
+        "d1",
+        320,
+        "反馈页眉。",
+        page_index=2,
+        page_text="反馈页眉。\nBody.",
+        block_type="body",
+        section="abstract",
+        bbox=(0.1, 0.02, 0.9, 0.04),
+    )
+    body = _evidence(
+        session,
+        "d1",
+        321,
+        "反馈 methods body",
+        page_index=2,
+        page_text="反馈 methods body",
+        block_type="body",
+        section="methods",
+    )
+
+    payload = search_rrf(session, project_id="p1", question="反馈", keywords=[], limit=2, per_document=2)
+
+    assert [(item["evidence_id"], item["section"]) for item in payload["results"]] == [
+        (body.id, "methods")
+    ]

@@ -248,8 +248,7 @@ async def extract_materials(
                 document.id,
                 limit=4,
                 run_id=run_id,
-                record_trace=run_id is not None,
-            )
+                    )
             if not rows:
                 continue
             docs_by_id[document.id] = {

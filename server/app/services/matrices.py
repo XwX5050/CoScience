@@ -418,8 +418,7 @@ def _matrix_payload(
             document.id,
             limit=6,
             run_id=run_id,
-            record_trace=run_id is not None,
-        )
+            )
         card_json = cards.get(document.id, {})
         wanted_kinds = {source_kind_for(source) for source in source_by_key.values() if source in ("table", "figure_caption")}
         # source-matched evidence for the affected columns, beyond the generic set

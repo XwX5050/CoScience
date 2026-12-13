@@ -149,6 +149,8 @@ def search(
     merged_page_texts: dict[str, str] = {}
     merged_positions: dict[str, PagePosition] = {}
     merged_sections: dict[str, str | None] = {}
+    batches: list[tuple[list[tuple[str, float]], EvidenceContext]] = []
+    active_document_ids: set[str] = set()
     for offset in (0, candidate_limit):
         candidates = collect_candidates(
             session,
@@ -169,35 +171,40 @@ def search(
             project_id=project_id,
             evidence_ids=[evidence_id for evidence_id, _ in rows],
         )
+        active_document_ids = context.active_document_ids
         merged_blocks.update(context.blocks)
         merged_documents.update(context.documents)
         merged_page_texts.update(context.page_texts)
         merged_positions.update(context.positions)
         merged_sections.update(context.sections)
+        batches.append((rows, context))
         merged = EvidenceContext(
-            evidence=context.evidence,
+            evidence={},
             documents=merged_documents,
             sections=merged_sections,
-            active_document_ids=context.active_document_ids,
+            active_document_ids=active_document_ids,
             blocks=merged_blocks,
             page_texts=merged_page_texts,
             positions=merged_positions,
         )
-        for evidence_id, score in rows:
-            evidence = context.evidence.get(evidence_id)
-            if evidence is None or evidence.state != "active":
-                continue
-            if document_ids and evidence.document_id not in document_ids:
-                continue
-            if evidence.document_id not in context.active_document_ids:
-                continue
-            reason = _filter_reason(merged, evidence)
-            if reason is not None:
-                filtered[reason] = filtered.get(reason, 0) + 1
-                continue
-            weight = SECTION_WEIGHT.get(merged.sections.get(evidence.block_id) or "", 1.0)
-            # bm25 is negative-is-better; normalise into a positive rank score.
-            scored.append((weight - score, evidence))
+        scored = []
+        filtered = {}
+        for batch_rows, batch_context in batches:
+            for evidence_id, score in batch_rows:
+                evidence = batch_context.evidence.get(evidence_id)
+                if evidence is None or evidence.state != "active":
+                    continue
+                if document_ids and evidence.document_id not in document_ids:
+                    continue
+                if evidence.document_id not in active_document_ids:
+                    continue
+                reason = _filter_reason(merged, evidence)
+                if reason is not None:
+                    filtered[reason] = filtered.get(reason, 0) + 1
+                    continue
+                weight = SECTION_WEIGHT.get(merged.sections.get(evidence.block_id) or "", 1.0)
+                # bm25 is negative-is-better; normalise into a positive rank score.
+                scored.append((weight - score, evidence))
         if len(scored) >= limit:
             break
 

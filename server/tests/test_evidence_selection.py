@@ -615,7 +615,7 @@ def test_matrix_payload_records_candidate_exclusions_with_real_run_id(session: S
     assert trace.filters_json["excluded_by_reason"] == {"cover_page": 1}
 
 
-def test_card_payload_without_run_id_skips_the_trace(session: Session) -> None:
+def test_card_payload_without_run_id_records_a_null_run_trace(session: Session) -> None:
     from app.services.evidence import AliasMap
     from app.services.paper_cards import _card_payload
 
@@ -635,4 +635,84 @@ def test_card_payload_without_run_id_skips_the_trace(session: Session) -> None:
 
     _card_payload(session, project, document, AliasMap())
 
-    assert session.execute(select(RetrievalTrace)).scalars().all() == []
+    trace = session.execute(select(RetrievalTrace)).scalars().one()
+    assert trace.run_id is None
+    assert trace.strategy == "document_candidates"
+
+
+def test_search_refilters_first_batch_after_cross_batch_furniture(session: Session) -> None:
+    _document(session)
+    _evidence(
+        session,
+        "d1",
+        0,
+        "反馈页眉。",
+        page_index=1,
+        page_text="反馈页眉。\nBody.",
+        bbox=(0.1, 0.02, 0.9, 0.04),
+        block_type="body",
+        section="abstract",
+    )
+    for ordinal in range(1, 48):
+        _evidence(
+            session,
+            "d1",
+            ordinal,
+            "反馈 heading",
+            page_index=1,
+            page_text="反馈 heading",
+            block_type="heading",
+            section=None,
+        )
+    _evidence(
+        session,
+        "d1",
+        48,
+        "反馈页眉。",
+        page_index=2,
+        page_text="反馈页眉。\nBody.",
+        bbox=(0.1, 0.02, 0.9, 0.04),
+        block_type="body",
+        section="abstract",
+    )
+    body = _evidence(
+        session,
+        "d1",
+        49,
+        "反馈 methods body",
+        page_index=2,
+        page_text="反馈 methods body",
+        block_type="body",
+        section="methods",
+    )
+
+    payload = search(session, project_id="p1", query="反馈", limit=2, per_document=2)
+
+    assert [(item["evidence_id"], item["section"]) for item in payload["results"]] == [
+        (body.id, "methods")
+    ]
+
+
+def test_matrix_payload_without_run_id_records_a_null_run_trace(session: Session) -> None:
+    from app.services.evidence import AliasMap
+    from app.services.matrices import _matrix_payload
+
+    _document(session)
+    _evidence(
+        session,
+        "d1",
+        0,
+        "Feedback improves learning.",
+        page_index=1,
+        page_text="Feedback improves learning.",
+        block_type="body",
+        section="abstract",
+    )
+    project = session.get(Project, "p1")
+    document = session.get(Document, "d1")
+
+    _matrix_payload(session, project, [document], {}, AliasMap(), [])
+
+    trace = session.execute(select(RetrievalTrace)).scalars().one()
+    assert trace.run_id is None
+    assert trace.strategy == "document_candidates"
