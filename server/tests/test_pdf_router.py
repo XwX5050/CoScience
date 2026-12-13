@@ -7,6 +7,7 @@ from app.parsing.pdf_router import (
     MAX_CHUNKS_PER_DOC,
     PageScore,
     arbitrate,
+    arbitrate_visual_sample,
     classify_probe,
     initial_plan,
     page_range_for,
@@ -150,3 +151,41 @@ def test_empty_equation_placeholder_is_kept_when_upgrade_recovers_nothing() -> N
 
     assert arbitrate(original, upgraded, ["empty_equation"]).outcome == "escalation_failed"
     assert arbitrate(original, dropped, ["empty_equation"]).outcome == "escalation_failed"
+
+
+def test_visual_sample_page_without_a_table_gain_keeps_the_lower_result() -> None:
+    # A page basic parsed only because the document-level sample confirmed image
+    # tables carries no page gate of its own. Without a table gain it must be a
+    # plain kept_lower tie, not escalation_failed (which used to pay for an
+    # unnecessary standard retry).
+    original = _score(content_chars=100)
+    upgraded = _score(content_chars=100)
+
+    decision = arbitrate_visual_sample(original, upgraded, [])
+
+    assert decision.accepted is False
+    assert decision.outcome == "kept_lower"
+
+
+def test_visual_sample_page_with_a_table_gain_is_accepted() -> None:
+    original = _score(content_chars=100)
+    upgraded = _score(nonempty_tables=1, table_chars=800, content_chars=900)
+
+    decision = arbitrate_visual_sample(original, upgraded, [])
+
+    assert decision.accepted is True
+    assert decision.outcome == "kept_higher"
+
+
+def test_visual_sample_page_keeps_its_page_gate_arbitration() -> None:
+    # A real page gate still drives the decision even when the page was only
+    # escalated by the sample batch and gained no table.
+    original = _score(equations=1, content_chars=100)
+    upgraded = _score(equations=0, content_chars=140)
+
+    decision = arbitrate_visual_sample(original, upgraded, ["empty_equation"])
+
+    assert decision.accepted is True
+    assert decision.outcome == "kept_higher"
+    unresolved = arbitrate_visual_sample(original, _score(equations=1, content_chars=100), ["empty_equation"])
+    assert unresolved.outcome == "escalation_failed"

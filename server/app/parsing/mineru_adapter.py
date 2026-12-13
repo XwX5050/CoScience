@@ -58,6 +58,7 @@ from .pdf_router import (
     RoutePlan,
     arbitrate,
     arbitrate_unreadable,
+    arbitrate_visual_sample,
     escalation_pages,
     evaluate_page,
     finalise_document_route,
@@ -115,7 +116,6 @@ class _PageState:
     score: PageScore | None
     evaluation: GateEvaluation | None
     reasons: list[str]
-    trigger_reasons: list[str]
     arbitration: str | None = None
     escalated_to: str | None = None
     chunk_id: str | None = None
@@ -635,6 +635,8 @@ def _apply_candidate(
     probes: Sequence[PageProbe],
     plan: RoutePlan | None,
     page_sizes: Mapping[int, tuple[float, float]],
+    *,
+    visual_batch: bool = False,
 ) -> bool:
     """Arbitrate one upgrade against the current best whole-page result."""
     candidate_records = records_from_middle_page(
@@ -651,7 +653,11 @@ def _apply_candidate(
         state.evaluation = evaluation
         state.chunk_id = chunk_id
         return True
-    decision = arbitrate(current_score, evaluation.score, list(trigger_reasons))
+    decision = (
+        arbitrate_visual_sample(current_score, evaluation.score, list(trigger_reasons))
+        if visual_batch
+        else arbitrate(current_score, evaluation.score, list(trigger_reasons))
+    )
     if not decision.accepted:
         state.arbitration = decision.outcome
         if decision.outcome == "escalation_failed":
@@ -805,7 +811,7 @@ def _parse_tiered(
             reason_list.append("chunk_retry")
         if routes[page_index] == "unavailable":
             states[page_index] = _PageState(
-                page_index, None, "", "unavailable", None, None, reason_list, [], None, None, None
+                page_index, None, "", "unavailable", None, None, reason_list, None, None, None
             )
             continue
         raw = proceed.get(page_index)
@@ -817,7 +823,6 @@ def _parse_tiered(
             None,
             None,
             reason_list,
-            [],
             None,
             None,
             chunk_ids.get(page_index),
@@ -867,28 +872,42 @@ def _parse_tiered(
         g3_trigger_pages=g3_pages,
     )
     visual_batch: list[int] = []
-    if sample_pages:
-        result = executor.run_group("basic", "txt", list(sample_pages), all_pages)
+    sampled_pages: set[int] = set()
+    sample_confirmed = False
+    # Parse the sample pages in page order and stop at the first confirmation:
+    # the remaining sample page (if any) is part of the escalated batch, so no
+    # page is parsed twice and the batch stays one basic call.
+    for sample_page in sample_pages:
+        result = executor.run_group("basic", "txt", [sample_page], all_pages)
         remember_candidate_group(result)
-        sample_table_chars = {
-            page_index: sum(
-                len(record.text)
-                for record in records_from_middle_page(raw, page_index, *page_sizes[page_index])
-                if record.native_type in {"table", "table_body"} and record.text.strip()
-            )
-            for page_index, raw in basic_cache.items()
-            if page_index in sample_pages
-        }
+        sampled_pages.add(sample_page)
+        sample_raw = basic_cache.get(sample_page)
+        sample_table_chars = (
+            {
+                sample_page: sum(
+                    len(record.text)
+                    for record in records_from_middle_page(
+                        sample_raw, sample_page, *page_sizes[sample_page]
+                    )
+                    if record.native_type in {"table", "table_body"} and record.text.strip()
+                )
+            }
+            if sample_raw is not None
+            else {}
+        )
         flash_by_page = {
-            page_index: states[page_index].score.nonempty_tables if states[page_index].score else 0
-            for page_index in sample_pages
+            sample_page: states[sample_page].score.nonempty_tables if states[sample_page].score else 0
         }
         if visual_sample_confirms_tables(sample_table_chars, flash_by_page):
-            visual_batch = escalation_pages(large_visual_areas, page_count)
-        else:
-            for page_index in sample_pages:
-                if states[page_index].raw is not None and not states[page_index].trigger_reasons:
-                    states[page_index].arbitration = "kept_lower"
+            sample_confirmed = True
+            break
+    if sample_confirmed:
+        visual_batch = escalation_pages(large_visual_areas, page_count)
+    else:
+        for page_index in sampled_pages:
+            state = states[page_index]
+            if state.raw is not None and not (state.evaluation and state.evaluation.triggers):
+                state.arbitration = "kept_lower"
 
     # Basic escalation for structural triggers and confirmed image tables.
     basic_pages = {
@@ -928,11 +947,9 @@ def _parse_tiered(
         for page_index in flash_targets:
             if page_index not in basic_cache:
                 continue
-            trigger_reasons = list(states[page_index].trigger_reasons)
-            if states[page_index].evaluation:
-                trigger_reasons = list(states[page_index].evaluation.triggers)
-            if page_index in visual_batch:
-                trigger_reasons.append("visual_sample_table")
+            trigger_reasons = (
+                list(states[page_index].evaluation.triggers) if states[page_index].evaluation else []
+            )
             candidate_tier, _, candidate_chunk, candidate_fallback = basic_meta.get(
                 page_index, ("basic", "txt", "", False)
             )
@@ -948,6 +965,7 @@ def _parse_tiered(
                 probes,
                 plan if probes else None,
                 page_sizes,
+                visual_batch=page_index in visual_batch,
             )
             if accepted:
                 proceed[page_index] = basic_cache[page_index]
@@ -969,7 +987,7 @@ def _parse_tiered(
         if state.raw is None or state.tier == "standard":
             continue
         triggers = set(state.evaluation.triggers) if state.evaluation else set()
-        if triggers or "escalation_failed" in state.reasons:
+        if triggers:
             standard_pages.append(state.page_index)
         elif state.route == "ocr" and state.score and state.score.alnum_chars < PAGE_READABLE_ALNUM:
             standard_pages.append(state.page_index)
