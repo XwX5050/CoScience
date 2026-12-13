@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from app.parsing.fidelity import evaluate_fidelity
 from app.parsing.pdf_probe import PageProbe
 
@@ -192,3 +194,211 @@ def test_equation_only_page_is_not_a_body_loss() -> None:
     page = _page(source, [{"block_type": "equation", "kind": "text", "text": "E = mc2"}])
     report = evaluate_fidelity([page], [_probe(source)], {0: {"blocks": []}}, ["native"])
     assert "text_loss" not in [reason for item in report.pages for reason in item.reasons]
+
+
+def _probe_lines(lines: list[tuple[str, float]], page_index: int = 0) -> PageProbe:
+    text_parts: list[str] = []
+    boxes: list[tuple[float, float, float, float]] = []
+    for line_index, (line, y) in enumerate(lines):
+        for offset, char in enumerate(line):
+            x0 = 0.05 + offset * 0.006
+            text_parts.append(char)
+            boxes.append((x0, y, x0 + 0.005, y + 0.01))
+        if line_index < len(lines) - 1:
+            text_parts.append("\n")
+            boxes.append((0.0, 0.0, 0.0, 0.0))
+    text = "".join(text_parts)
+    return PageProbe(
+        page_index=page_index,
+        width=600.0,
+        height=800.0,
+        rotation=0,
+        char_count=sum(1 for char in text if char.isalnum()),
+        max_image_area=0.0,
+        image_count=0,
+        text=text,
+        char_boxes=tuple(boxes),
+    )
+
+
+def _raw_figure(
+    bbox: list[float],
+    *,
+    body: str,
+    caption: str,
+) -> dict:
+    return {
+        "blocks": [
+            {
+                "type": "image",
+                "bbox": bbox,
+                "content": [
+                    {"type": "image_body", "bbox": bbox, "content": body},
+                    {
+                        "type": "image_caption",
+                        "bbox": [bbox[0], bbox[3], bbox[2], min(1.0, bbox[3] + 0.05)],
+                        "content": [{"type": "text", "content": caption}],
+                    },
+                ],
+            }
+        ]
+    }
+
+
+def _raw_equation(bbox: list[float]) -> dict:
+    return {"blocks": [{"type": "equation", "bbox": bbox, "content": ""}]}
+
+
+def test_low_text_recall_is_text_loss_even_without_a_whole_line_loss() -> None:
+    words = "alpha bravo charlie delta echo foxtrot golf hotel india juliet"
+    numbers = " ".join(str(index) for index in range(1, 31))
+    source = f"{words} {numbers}"
+    parsed = f"{words} " + " ".join(str(index) for index in range(1, 28))
+    report = evaluate_fidelity(
+        [_page(parsed, _body(parsed))],
+        [_probe(source)],
+        {0: {"blocks": []}},
+        ["native"],
+    )
+    assert report.pages[0].text_recall is not None
+    assert report.pages[0].text_recall < 0.97
+    assert "text_loss" in report.pages[0].reasons
+
+
+def test_missing_numeric_lines_are_not_skipped_as_noise() -> None:
+    words = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa"
+    source = f"{words}\n10 20\n30 40"
+    report = evaluate_fidelity(
+        [_page(words, _body(words))],
+        [_probe(source)],
+        {0: {"blocks": []}},
+        ["native"],
+    )
+    assert "text_loss" in report.pages[0].reasons
+    assert report.pages[0].missing_examples
+
+
+@pytest.mark.parametrize("hyphen", ["\u2010", "\u2011", "\u2012", "\u2013", "\u2043"])
+def test_unicode_line_end_hyphens_are_joined(hyphen: str) -> None:
+    from app.parsing.fidelity import _normalise
+
+    assert _normalise(f"In{hyphen}\nformation") == "Information"
+    assert _normalise(f"Satel{hyphen}\r\nlite") == "Satellite"
+
+
+def test_ordinary_hyphenated_words_are_not_glued() -> None:
+    from app.parsing.fidelity import _normalise
+
+    assert _normalise("state-of-the-art") == "state-of-the-art"
+    assert _normalise("In\u2043formation") == "In\u2043formation"
+
+
+def test_normal_figure_labels_inside_the_image_bbox_are_not_body_loss() -> None:
+    inside = "figure label alpha beta gamma"
+    outside = (
+        "participants completed the main experiment and the results were compared "
+        "across all conditions for every participant within the research study"
+    )
+    probe = _probe_lines([(inside, 0.15), (outside, 0.6)])
+    raw = _raw_figure([0.0, 0.1, 1.0, 0.2], body=inside, caption="Figure 1. Maze.")
+    report = evaluate_fidelity([_page(outside, _body(outside))], [probe], {0: raw}, ["native"])
+    assert report.status == "passed"
+
+
+def test_figure_labels_without_reliable_geometry_report_unverified() -> None:
+    inside = "figure label alpha beta gamma"
+    outside = (
+        "participants completed the main experiment and the results were compared "
+        "across all conditions for every participant within the research study"
+    )
+    source = f"{inside}\n{outside}"
+    raw = _raw_figure([0.0, 0.1, 1.0, 0.2], body=inside, caption="Figure 1. Maze.")
+    report = evaluate_fidelity([_page(outside, _body(outside))], [_probe(source)], {0: raw}, ["native"])
+    assert report.status == "unverified"
+    assert "geometry_unverified" in report.pages[0].reasons
+
+
+def test_body_loss_outside_a_figure_region_still_fails() -> None:
+    inside = "figure label alpha beta gamma"
+    outside = (
+        "participants completed the main experiment and the results were compared "
+        "across all conditions for every participant within the research study"
+    )
+    probe = _probe_lines([(inside, 0.15), (outside, 0.6)])
+    raw = _raw_figure([0.0, 0.1, 1.0, 0.2], body=inside, caption="Figure 1. Maze.")
+    parsed = "participants completed the main experiment"
+    report = evaluate_fidelity([_page(parsed, _body(parsed))], [probe], {0: raw}, ["native"])
+    assert "text_loss" in report.pages[0].reasons
+
+
+def test_partial_figure_overlap_only_masks_the_overlapping_characters() -> None:
+    line = "alpha bravo charlie delta echo foxtrot golf hotel india juliet"
+    probe = _probe_lines([(line, 0.15)])
+    raw = _raw_figure([0.0, 0.1, 0.12, 0.2], body="alpha bravo", caption="Figure 2. Label.")
+    kept = "charlie delta echo foxtrot golf hotel india juliet"
+    passed = evaluate_fidelity([_page(kept, _body(kept))], [probe], {0: raw}, ["native"])
+    assert all("text_loss" not in page.reasons for page in passed.pages)
+
+    dropped = "charlie delta echo"
+    failed = evaluate_fidelity([_page(dropped, _body(dropped))], [probe], {0: raw}, ["native"])
+    assert "text_loss" in failed.pages[0].reasons
+
+
+def test_formula_region_is_masked_but_body_outside_still_checked() -> None:
+    formula = "P = \\mathcal { I } + \\theta + \\alpha"
+    body = (
+        "participants completed the main experiment and the results were compared "
+        "across all conditions for every participant within the research study"
+    )
+    probe = _probe_lines([(formula, 0.2), (body, 0.6)])
+    raw = _raw_equation([0.0, 0.1, 1.0, 0.25])
+    passed = evaluate_fidelity([_page(body, _body(body))], [probe], {0: raw}, ["native"])
+    assert all("text_loss" not in page.reasons for page in passed.pages)
+
+    dropped = "participants completed the main experiment"
+    failed = evaluate_fidelity([_page(dropped, _body(dropped))], [probe], {0: raw}, ["native"])
+    assert "text_loss" in failed.pages[0].reasons
+
+
+def test_source_mask_regions_skip_table_figures() -> None:
+    from app.parsing.fidelity import source_mask_regions
+
+    figure = _raw_figure([0.0, 0.1, 1.0, 0.2], body="label", caption="Figure 1. Maze.")
+    assert source_mask_regions(figure)
+    table = _raw_figure([0.0, 0.1, 1.0, 0.2], body="Model\nSpiking 1 4319.86", caption="Table 1. Fit.")
+    assert source_mask_regions(table) == ()
+
+
+def test_formula_line_without_a_raw_equation_bbox_is_masked() -> None:
+    formula = "\\mathcal { L } ( \\theta ) = - \\sum _ { i = 1 } ^ { T } \\log p"
+    body = (
+        "participants completed the main experiment and the results were compared "
+        "across all conditions for every participant within the research study"
+    )
+    probe = _probe(f"{formula}\n{body}")
+    report = evaluate_fidelity([_page(body, _body(body))], [probe], {0: {"blocks": []}}, ["native"])
+    assert "text_loss" not in report.pages[0].reasons
+
+
+def test_formula_line_heuristic_does_not_mask_prose_with_inline_math() -> None:
+    from app.parsing.fidelity import _looks_like_formula_line
+
+    prose = "where \\lambda balances description faithfulness against spatial consistency with the current image"
+    formula = "\\mathcal { L } ( \\theta ) = - \\sum _ { i = 1 } ^ { T } \\log p"
+    tagged = "r_{\\mathrm {TFSF}} = s_{\\mathrm {it}} + \\lambda s_{\\mathrm {ir}},\\tag{9}"
+    assert not _looks_like_formula_line(prose)
+    assert _looks_like_formula_line(formula)
+    assert _looks_like_formula_line(tagged)
+
+
+def test_inline_formula_spans_are_masked_without_dropping_the_prose_line() -> None:
+    from app.parsing.fidelity import _mask_formula_lines
+
+    line = "the current image I_{\\mathrm{cur}} remains while participants completed the task"
+    masked = _mask_formula_lines(line)
+    assert "current image" in masked
+    assert "participants completed the task" in masked
+    assert "mathrm" not in masked
+
+    prose = "where \\lambda balances description faithfulness against spatial consistency with the current image"
+    assert "balances description faithfulness" in _mask_formula_lines(prose)

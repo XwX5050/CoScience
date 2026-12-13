@@ -29,7 +29,10 @@ class PageProbe:
     """Page metrics measured without loading any model.
 
     ``text`` keeps the PDFium text layer for the G1 recall gate; it is never
-    persisted and never leaves the parse worker.
+    persisted and never leaves the parse worker.  ``char_boxes`` keeps the
+    matching normalized character boxes (top-left origin) so fidelity can mask
+    figure/formula regions without dropping whole lines.  Both default to
+    empty so existing positional PageProbe construction stays compatible.
     """
 
     page_index: int
@@ -40,6 +43,7 @@ class PageProbe:
     max_image_area: float
     image_count: int
     text: str = field(default="", repr=False)
+    char_boxes: tuple[tuple[float, float, float, float], ...] = field(default=(), repr=False)
 
     @property
     def route_hint(self) -> str:
@@ -49,12 +53,43 @@ class PageProbe:
         return classify_probe(self).kind
 
 
+def _page_char_boxes(textpage: pdfium.PdfTextPage, text: str, width: float, height: float) -> tuple[tuple[float, float, float, float], ...]:
+    """Normalized top-left character boxes aligned with ``text`` characters.
+
+    PDFium returns boxes in page points with a bottom-left origin; the adapter
+    and reader use normalized top-left coordinates.  Any missing/invalid box
+    makes the whole page geometry unreliable (callers report unverified rather
+    than guessing which character belongs to a figure).
+    """
+    if not text or width <= 0 or height <= 0:
+        return ()
+    boxes: list[tuple[float, float, float, float]] = []
+    try:
+        for index in range(len(text)):
+            left, bottom, right, top = (float(value) for value in textpage.get_charbox(index))
+            values = (left, bottom, right, top)
+            if not all(math.isfinite(value) for value in values):
+                return ()
+            boxes.append(
+                (
+                    max(0.0, min(1.0, left / width)),
+                    max(0.0, min(1.0, 1.0 - top / height)),
+                    max(0.0, min(1.0, right / width)),
+                    max(0.0, min(1.0, 1.0 - bottom / height)),
+                )
+            )
+    except Exception:  # noqa: BLE001 - a single broken char box invalidates geometry
+        return ()
+    return tuple(boxes)
+
+
 def _probe_page(page: pdfium.PdfPage, page_index: int) -> PageProbe:
     width, height = (float(value) for value in page.get_size())
     rotation = int(page.get_rotation()) % 360
     textpage = page.get_textpage()
     try:
         text = textpage.get_text_range()
+        char_boxes = _page_char_boxes(textpage, text, width, height)
     finally:
         close = getattr(textpage, "close", None)
         if callable(close):
@@ -83,6 +118,7 @@ def _probe_page(page: pdfium.PdfPage, page_index: int) -> PageProbe:
         max_image_area=max(0.0, min(1.0, max_image_area)),
         image_count=image_count,
         text=text,
+        char_boxes=char_boxes,
     )
 
 

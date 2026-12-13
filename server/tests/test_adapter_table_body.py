@@ -44,3 +44,14 @@ def test_table_html_keeps_rows_and_columns() -> None:
     }
     table = next(record for record in _block_records(block) if record.native_type == "table_body")
     assert table.text == "Model\tk\nSpiking\t1"
+
+
+def test_direct_parent_table_html_keeps_rows_and_columns() -> None:
+    block = {
+        "type": "table",
+        "bbox": [0.05, 0.1, 0.95, 0.3],
+        "content": "<table><tr><td>Model</td><td>k</td></tr><tr><td>Spiking</td><td>1</td></tr></table>",
+    }
+    records = _block_records(block)
+    assert [record.native_type for record in records] == ["table_body"]
+    assert records[0].text == "Model\tk\nSpiking\t1"

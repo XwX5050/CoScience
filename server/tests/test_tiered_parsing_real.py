@@ -272,3 +272,40 @@ def test_p1_page_six_keeps_the_image_table_body(papers: dict[str, dict]) -> None
     assert "Spiking Neuron Network" in table_text
     assert "\n" in table_text
     assert papers["P1"]["routing"]["fidelity"]["status"] == "passed"
+
+
+def test_standard_fallback_runs_a_real_standard_tier(monkeypatch) -> None:
+    import app.parsing.fidelity as fidelity_module
+    import app.parsing.mineru_adapter as adapter
+    from app.parsing.fidelity import DocumentFidelity
+
+    calls: list[bool] = []
+    real_parse_tiered = adapter._parse_tiered
+
+    def recording_parse_tiered(*args, force_standard: bool = False, **kwargs):
+        calls.append(force_standard)
+        return real_parse_tiered(*args, force_standard=force_standard, **kwargs)
+
+    monkeypatch.setattr(adapter, "_parse_tiered", recording_parse_tiered)
+
+    real_evaluate = fidelity_module.evaluate_fidelity
+    seen = {"count": 0}
+
+    def first_failed(*args, **kwargs):
+        report = real_evaluate(*args, **kwargs)
+        seen["count"] += 1
+        if seen["count"] == 1:
+            return DocumentFidelity("failed", report.pages, (0,), report.source_pages, {"word_glue": 1})
+        return report
+
+    monkeypatch.setattr(fidelity_module, "evaluate_fidelity", first_failed)
+
+    entry = next(item for item in SOURCES if item["paper_no"] == "P1")
+    parsed = parse_pdf_file(str(OPEN_PAPERS / entry["file"]))
+
+    assert calls == [False, True]
+    assert seen["count"] == 2
+    assert parsed["routing"]["fidelity"]["fallback"] == "standard"
+    assert parsed["routing"]["fidelity"]["status"] == "passed"
+    assert parsed["routing"]["page_routes"] == ["standard"] * parsed["page_count"]
+    assert all(page["text_source"] == "mineru_standard" for page in parsed["pages"])

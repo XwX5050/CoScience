@@ -64,6 +64,7 @@ REASON_CODES = frozenset(
         "table_loss",
         "table_structure",
         "fidelity_failed",
+        "geometry_unverified",
     }
 )
 UNRESOLVED_REASONS = frozenset(

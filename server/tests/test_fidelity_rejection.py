@@ -176,3 +176,24 @@ def test_persist_parse_also_rejects_a_failed_fidelity_payload(tmp_path: pathlib.
         runs = session.execute(select(ParseRun).where(ParseRun.document_id == "doc_fid")).scalars().all()
         assert [row.status for row in runs] == ["succeeded"]
         assert session.get(Annotation, "ann_old") is not None
+
+
+def test_unverified_fidelity_is_not_persisted_as_success(tmp_path: pathlib.Path) -> None:
+    settings, db = _seed(tmp_path)
+    unverified = {
+        "page_count": 1,
+        "quality": "partial",
+        "parser_version": "4.2.3-adapter-6",
+        "routing": {"fidelity": {"status": "unverified", "failed_pages": [0], "reason_counts": {"geometry_unverified": 1}}},
+        "pages": [{"page_index": 0, "width": 600, "height": 800, "text": "新正文", "blocks": []}],
+    }
+    with db.session() as session:
+        with pytest.raises(CoScienceError) as caught:
+            documents_persist.persist_parse(session, settings, "doc_fid", unverified)
+        assert caught.value.code == "PARSE_FIDELITY_FAILED"
+        assert caught.value.detail["status"] == "unverified"
+        session.rollback()
+    with db.session() as session:
+        runs = session.execute(select(ParseRun).where(ParseRun.document_id == "doc_fid")).scalars().all()
+        assert [row.status for row in runs] == ["succeeded"]
+        assert session.get(Annotation, "ann_old") is not None

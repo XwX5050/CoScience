@@ -245,7 +245,11 @@ def _block_records(block: Mapping[str, Any]) -> list[AdapterRecord]:
                 records.append(AdapterRecord("table_body", "", bbox, not valid))
             return records
         bbox, valid = _resolve_bbox(parent_bbox)
-        return [AdapterRecord("table_body", _content_text(content), bbox, not valid)]
+        if isinstance(content, str) and "<table" in content.lower():
+            text = html_table_text(content)
+        else:
+            text = _content_text(content)
+        return [AdapterRecord("table_body", text, bbox, not valid)]
 
     text = _content_text(content)
     if not text and parent_type not in {"equation", "table_body"}:

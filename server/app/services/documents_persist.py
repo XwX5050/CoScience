@@ -201,6 +201,43 @@ def _routing_chunks(raw: Any) -> tuple[list[dict[str, Any]], bool]:
     return chunks[:_ROUTING_MAX_CHUNKS], truncated
 
 
+def _routing_fidelity_metrics(raw: Any) -> list[dict[str, Any]]:
+    """Numeric per-page fidelity metrics only; never source or body text."""
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return []
+    metrics: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        page_index = _routing_int(item.get("page_index"))
+        if page_index is None:
+            continue
+        entry: dict[str, Any] = {"page_index": page_index}
+        for key in ("word_boundary", "text_recall", "table_recall"):
+            value = item.get(key)
+            if value is None:
+                entry[key] = None
+                continue
+            number = _routing_float(value)
+            if number is not None:
+                entry[key] = number
+        for key in ("table_rows", "table_columns"):
+            pair = item.get(key)
+            if isinstance(pair, Sequence) and not isinstance(pair, (str, bytes)) and len(pair) == 2:
+                numbers = [_routing_int(value) for value in pair]
+                if all(number is not None for number in numbers):
+                    entry[key] = numbers
+        reasons: list[str] = []
+        raw_reasons = item.get("reasons")
+        if isinstance(raw_reasons, Sequence) and not isinstance(raw_reasons, (str, bytes)):
+            for reason in raw_reasons:
+                if isinstance(reason, str) and reason in REASON_CODES and reason not in reasons:
+                    reasons.append(reason)
+        entry["reasons"] = reasons
+        metrics.append(entry)
+    return metrics[:200]
+
+
 def _sanitize_routing(routing: Any, page_count: int) -> dict[str, Any] | None:
     """Whitelist and bound the routing diagnostic stored on the parse artifact."""
     if not isinstance(routing, Mapping):
@@ -243,7 +280,8 @@ def _sanitize_routing(routing: Any, page_count: int) -> dict[str, Any] | None:
         clean["pages"] = pages
 
     raw_fidelity = routing.get("fidelity")
-    if isinstance(raw_fidelity, Mapping) and raw_fidelity.get("status") in {"passed", "failed", "not_applicable"}:
+    if isinstance(raw_fidelity, Mapping) and raw_fidelity.get("status") in {"passed", "failed", "unverified", "not_applicable"}:
+        metrics = _routing_fidelity_metrics(raw_fidelity.get("metrics"))
         clean["fidelity"] = {
             "status": raw_fidelity["status"],
             "score": _routing_float(raw_fidelity.get("score")) or 0.0,
@@ -260,6 +298,10 @@ def _sanitize_routing(routing: Any, page_count: int) -> dict[str, Any] | None:
             },
             "truncated": bool(raw_fidelity.get("truncated")),
         }
+        if metrics:
+            clean["fidelity"]["metrics"] = metrics
+        if bool(raw_fidelity.get("metrics_truncated")):
+            clean["fidelity"]["metrics_truncated"] = True
         if raw_fidelity.get("fallback") == "standard":
             clean["fidelity"]["fallback"] = "standard"
 
@@ -490,16 +532,18 @@ def persist_parse(session: Session, settings: Settings, document_id: str, parsed
 
 
 def _fidelity_failure(parsed: Mapping[str, Any], document_id: str) -> CoScienceError | None:
-    """A failed original-fidelity gate must never be persisted as a success."""
+    """A failed or unverifiable original-fidelity gate must not be persisted."""
     routing = parsed.get("routing")
     fidelity = routing.get("fidelity") if isinstance(routing, Mapping) else None
-    if not isinstance(fidelity, Mapping) or fidelity.get("status") != "failed":
+    if not isinstance(fidelity, Mapping) or fidelity.get("status") not in {"failed", "unverified"}:
         return None
+    status = str(fidelity.get("status"))
     return CoScienceError(
         "PARSE_FIDELITY_FAILED",
-        message="新解析未通过原文保真门禁；已保留旧解析，原 PDF 仍可阅读。",
+        message="新解析未通过或无法验证原文保真门禁；已保留旧解析，原 PDF 仍可阅读。",
         scope={"document_id": document_id},
         detail={
+            "status": status,
             "failed_pages": list(fidelity.get("failed_pages") or [])[:10],
             "reason_counts": dict(fidelity.get("reason_counts") or {}),
         },
