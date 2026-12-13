@@ -144,7 +144,7 @@ AND upgraded.bbox_invalid <= original.bbox_invalid
 | 指标 | 计算 | 阈值 | 失败原因码 |
 | --- | --- | --- | --- |
 | `word_boundary` | PDFium 源文本与最终页文本的整词召回（源词 ≥20 才判） | ≥0.98 | `word_glue` |
-| `text_recall` | 源文本字母数字 token 在最终页文本中的召回（源 token ≥30 才判） | ≥0.97 | `text_loss` |
+| `text_recall` | 源文本字母数字 token 与中文二字组在最终页文本中的召回（源 token ≥30 才判） | ≥0.97 | `text_loss` |
 | `table_recall` | 原始 table_body/image_body 的 token 在最终页文本中的召回 | ≥0.98 | `table_loss` |
 | `table_shape` | 最终 table block 的行数/列数 ≥ 原始表格行/列的 80% | 行、列分别判 | `table_structure` |
 | `image_body_recall` | 原始 image_body/chart_body 的 token 在最终页文本中的召回 | ≥0.95 | `image_body_loss` |
@@ -183,14 +183,14 @@ AND upgraded.bbox_invalid <= original.bbox_invalid
 - `cover_page(text) -> bool`：首页无 `摘要`/`abstract`，且命中至少 2 个封面标记（`引用本文`、`在线阅读`、`您可能感兴趣`、`related articles`、`download citation`、`journal homepage`）。
 - `title_like(text) -> bool`：移植交接包的 `_title_like`，只认显式章节标题（`Discussion`、`4. Conclusion`、`Materials and Methods`、`3.2 Experimental Setup`、`摘要`、`结论。` 等），不用长度猜测；`Data availability`、`N = 87 participants`、`87`、`42.5` 不是标题。
 - `usable_evidence(block_type, text) -> bool`：排除 `title/heading/header/footer/page_number/reference/figure_caption/figure_footnote/table_caption/table_footnote/footnote`，再排除 `title_like`。
-- `running_furniture(text, page_text) -> bool`：短文本在页首/页尾 160 字符内出现，并在 ≥2 页重复，视为 running header/footer。
+- `running_furniture(text, page_text) -> bool`：≤120 字、无句末标点、且页面文本以它开头的短文本，视为 running header；不依赖跨页统计，避免候选查询加载整篇文本。
 
 `candidates_for_document`（`retrieval.py:167-207`）：
 
 1. 查询同时取 `Page.text`，建立 `(document_id, page_index) -> page_text`。
 2. 排除第 0 页且 `cover_page` 为真的证据。
 3. 排除 `usable_evidence` 为假的 block。
-4. 排除跨页重复的短 running furniture。
+4. 排除页首短 running header（`running_furniture`）。
 5. 仍按 section 轮转取 12 条；不按长度猜测，不把标题/封面重新放回。
 
 `search`（聊天/负向检索共用）：
@@ -299,7 +299,7 @@ AND upgraded.bbox_invalid <= original.bbox_invalid
 | 解析入口 | 标准回退、fidelity 写入 routing | 修改 `server/app/parsing/pdf.py`、`mineru_adapter.py` |
 | 持久化 | 拒绝未过门禁的新结果；routing.fidelity 白名单 | 修改 `server/app/services/documents_persist.py` |
 | 页面 API | evidence 增加 `block_id` | 修改 `server/app/services/documents_query.py` |
-| 证据过滤 | 封面/标题/家具过滤 | 新增 `server/app/services/page_filters.py`；修改 `retrieval.py` |
+| 证据过滤 | 封面/标题/家具过滤 | 新增 `server/app/services/page_filters.py`；修改 `retrieval.py`、`retrieval_candidates.py` |
 | 数字 | 去粘连、小整数不误判 | 修改 `server/app/services/numeric.py` |
 | 状态 | 干净 not_reported 不标 needs_review | 修改 `server/app/services/paper_cards.py` |
 | 聊天核验 | 模型 note 与确定性检查分离、去重 | 修改 `server/app/services/chat.py` |

@@ -230,6 +230,7 @@ MIN_TABLE_SHAPE = 0.80
 
 _WORD = re.compile(r"[A-Za-z]{3,}")
 _TOKEN = re.compile(r"[a-z0-9]+")
+_CJK = re.compile(r"[\u4e00-\u9fff]+")
 _TAG = re.compile(r"<[^>]+>")
 _TABLE_CAPTION = re.compile(r"^\s*(?:table|表)\s*\d+", re.I)
 _SPACE = re.compile(r"\s+")
@@ -259,7 +260,11 @@ def _words(text: str) -> list[str]:
 
 
 def _tokens(text: str) -> list[str]:
-    return _TOKEN.findall(_normalise(text).lower())
+    normalised = _normalise(text).lower()
+    tokens = _TOKEN.findall(normalised)
+    for run in _CJK.findall(normalised):
+        tokens.extend(run[index : index + 2] for index in range(len(run) - 1))
+    return tokens
 
 
 def _round(value: float | None) -> float | None:
@@ -706,7 +711,7 @@ from .table_text import html_table_text, looks_like_table_body
 
 ```python
         if value.get("type") == "table_body" and isinstance(content, str):
-            return html_table_text(content) or _html_text(content)
+            return html_table_text(content) if "<table" in content.lower() else content.strip()
 ```
 
 修改 `_table_body_text`：
@@ -715,7 +720,7 @@ from .table_text import html_table_text, looks_like_table_body
 def _table_body_text(child: Mapping[str, Any]) -> str:
     content = child.get("content")
     if isinstance(content, str):
-        return html_table_text(content) or _html_text(content)
+        return html_table_text(content) if "<table" in content.lower() else content.strip()
     return _content_text(content)
 ```
 
@@ -1526,6 +1531,17 @@ def usable_evidence(block_type: str | None, text: str) -> bool:
     return True
 
 
+def running_furniture(text: str, page_text: str) -> bool:
+    text_norm = _normalise(text)
+    page_norm = _normalise(page_text)
+    return (
+        bool(text_norm)
+        and len(text_norm) <= 120
+        and not re.search(r"[。！？!?]", text_norm)
+        and page_norm.startswith(text_norm)
+    )
+
+
 def evidence_allowed(
     *,
     block_type: str | None,
@@ -1537,9 +1553,7 @@ def evidence_allowed(
         return False
     if not usable_evidence(block_type, text):
         return False
-    page_norm = _normalise(page_text)
-    text_norm = _normalise(text)
-    if len(text_norm) <= 120 and page_norm.startswith(text_norm):
+    if running_furniture(text, page_text):
         return False
     return True
 ```
