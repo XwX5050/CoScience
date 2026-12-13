@@ -5,7 +5,9 @@ from __future__ import annotations
 from app.parsing.pdf_probe import PageProbe
 from app.parsing.pdf_router import (
     MAX_CHUNKS_PER_DOC,
+    GateBlock,
     PageScore,
+    _table_gate_reason,
     arbitrate,
     arbitrate_visual_sample,
     classify_probe,
@@ -189,3 +191,47 @@ def test_visual_sample_page_keeps_its_page_gate_arbitration() -> None:
     assert decision.outcome == "kept_higher"
     unresolved = arbitrate_visual_sample(original, _score(equations=1, content_chars=100), ["empty_equation"])
     assert unresolved.outcome == "escalation_failed"
+
+
+def _table_score(**overrides: object) -> PageScore:
+    values: dict[str, object] = {
+        "recall": 0.9,
+        "body_chars": 2000,
+        "table_chars": 0,
+        "equation_chars": 0,
+        "caption_chars": 100,
+        "content_chars": 2100,
+        "order_violations": 0,
+        "bbox_invalid": 0,
+        "tables": 0,
+        "nonempty_tables": 0,
+        "equations": 0,
+        "nonempty_equations": 0,
+        "alnum_chars": 1800,
+    }
+    values.update(overrides)
+    return PageScore(**values)  # type: ignore[arg-type]
+
+
+def test_table_gain_with_none_recall_is_accepted() -> None:
+    original = _table_score(recall=0.8373, content_chars=2948)
+    upgraded = _table_score(recall=None, content_chars=3200, tables=1, nonempty_tables=1, table_chars=300)
+    decision = arbitrate(original, upgraded, ["low_text_recall"])
+    assert decision.accepted
+    assert decision.outcome == "kept_higher"
+
+
+def test_table_gain_with_content_loss_is_rejected() -> None:
+    original = _table_score(recall=0.8373, content_chars=3000)
+    upgraded = _table_score(recall=None, content_chars=2500, tables=1, nonempty_tables=1, table_chars=300)
+    assert not arbitrate(original, upgraded, ["low_text_recall"]).accepted
+
+
+def test_image_caption_with_table_label_is_a_table_caption() -> None:
+    caption = GateBlock(native_type="image_caption", text="Table 1. Model Fit Summaries.", bbox=(0.1, 0.1, 0.9, 0.12))
+    assert _table_gate_reason([caption]) == "table_caption_without_table"
+
+
+def test_figure_caption_is_not_a_table_caption() -> None:
+    caption = GateBlock(native_type="image_caption", text="Figure 2. Learning curves.", bbox=(0.1, 0.1, 0.9, 0.12))
+    assert _table_gate_reason([caption]) is None

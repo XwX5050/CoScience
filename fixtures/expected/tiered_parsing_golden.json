@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "provenance": {
-    "generated_at_utc": "2026-12-13T05:19:05.286838Z",
+    "generated_at_utc": "2026-12-13T14:51:11.690012Z",
     "generator": "scripts/parse_benchmark.py --write-golden",
     "command": "server/.venv/bin/python scripts/parse_benchmark.py --write-golden",
     "versions": {
       "parser_name": "mineru",
-      "parser_version": "4.2.3-adapter-5",
+      "parser_version": "4.2.3-adapter-6",
       "parser_major": 3,
       "routing_version": "tiered-1",
       "probe_version": "probe-1",
@@ -83,13 +83,13 @@
       ],
       "doi": "10.1371/journal.pone.0123105",
       "year": 2015,
-      "quality": "partial",
+      "quality": "good",
       "page_count": 15,
       "routing": {
         "document_route": "tiered",
         "counts": {
-          "native": 13,
-          "structured": 2,
+          "native": 14,
+          "structured": 1,
           "ocr": 0,
           "standard": 0,
           "rotated": 0,
@@ -105,7 +105,7 @@
           "native",
           "native",
           "native",
-          "structured",
+          "native",
           "structured",
           "native",
           "native",
@@ -1293,11 +1293,8 @@
         {
           "page_index": 5,
           "text_source": "mineru_native",
-          "text_length": 3080,
-          "reasons": [
-            "low_text_recall",
-            "escalation_failed"
-          ],
+          "text_length": 3613,
+          "reasons": [],
           "blocks": [
             {
               "block_no": 0,
@@ -1334,33 +1331,33 @@
             {
               "block_no": 2,
               "reading_order": 2,
-              "block_type": "figure_footnote",
-              "kind": "figure_caption",
+              "block_type": "table",
+              "kind": "table",
               "section": "results",
               "indexed": true,
               "char_start": 90,
-              "char_end": 348,
+              "char_end": 622,
               "bbox": [
                 0.059,
-                0.225,
-                0.915,
-                0.25
+                0.119,
+                0.933,
+                0.21
               ]
             },
             {
               "block_no": 3,
               "reading_order": 3,
-              "block_type": "body",
-              "kind": "text",
+              "block_type": "figure_footnote",
+              "kind": "figure_caption",
               "section": "results",
               "indexed": true,
-              "char_start": 349,
-              "char_end": 386,
+              "char_start": 623,
+              "char_end": 881,
               "bbox": [
                 0.059,
-                0.263,
-                0.241,
-                0.272
+                0.225,
+                0.915,
+                0.25
               ]
             },
             {
@@ -1370,13 +1367,13 @@
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 387,
-              "char_end": 393,
+              "char_start": 882,
+              "char_end": 919,
               "bbox": [
-                0.901,
-                0.118,
-                0.941,
-                0.128
+                0.059,
+                0.263,
+                0.241,
+                0.272
               ]
             },
             {
@@ -1386,13 +1383,13 @@
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 394,
-              "char_end": 637,
+              "char_start": 920,
+              "char_end": 926,
               "bbox": [
-                0.327,
-                0.322,
-                0.934,
-                0.368
+                0.901,
+                0.118,
+                0.941,
+                0.128
               ]
             },
             {
@@ -1402,13 +1399,13 @@
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 638,
-              "char_end": 1072,
+              "char_start": 927,
+              "char_end": 1170,
               "bbox": [
                 0.327,
-                0.372,
-                0.941,
-                0.45
+                0.322,
+                0.934,
+                0.368
               ]
             },
             {
@@ -1418,13 +1415,13 @@
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 1073,
-              "char_end": 1435,
+              "char_start": 1171,
+              "char_end": 1605,
               "bbox": [
                 0.327,
-                0.454,
-                0.934,
-                0.516
+                0.372,
+                0.941,
+                0.45
               ]
             },
             {
@@ -1434,13 +1431,13 @@
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 1436,
-              "char_end": 1824,
+              "char_start": 1606,
+              "char_end": 1968,
               "bbox": [
                 0.327,
-                0.52,
-                0.929,
-                0.598
+                0.454,
+                0.934,
+                0.516
               ]
             },
             {
@@ -1450,8 +1447,24 @@
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 1825,
-              "char_end": 1957,
+              "char_start": 1969,
+              "char_end": 2357,
+              "bbox": [
+                0.327,
+                0.52,
+                0.929,
+                0.598
+              ]
+            },
+            {
+              "block_no": 10,
+              "reading_order": 10,
+              "block_type": "body",
+              "kind": "text",
+              "section": "results",
+              "indexed": true,
+              "char_start": 2358,
+              "char_end": 2490,
               "bbox": [
                 0.327,
                 0.602,
@@ -1460,35 +1473,19 @@
               ]
             },
             {
-              "block_no": 10,
-              "reading_order": 10,
+              "block_no": 11,
+              "reading_order": 11,
               "block_type": "heading",
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 1958,
-              "char_end": 1966,
+              "char_start": 2491,
+              "char_end": 2499,
               "bbox": [
                 0.327,
                 0.666,
                 0.406,
                 0.68
-              ]
-            },
-            {
-              "block_no": 11,
-              "reading_order": 11,
-              "block_type": "body",
-              "kind": "text",
-              "section": "results",
-              "indexed": true,
-              "char_start": 1967,
-              "char_end": 2358,
-              "bbox": [
-                0.327,
-                0.689,
-                0.941,
-                0.767
               ]
             },
             {
@@ -1498,13 +1495,13 @@
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 2359,
-              "char_end": 2868,
+              "char_start": 2500,
+              "char_end": 2891,
               "bbox": [
                 0.327,
-                0.771,
-                0.939,
-                0.866
+                0.689,
+                0.941,
+                0.767
               ]
             },
             {
@@ -1514,8 +1511,24 @@
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 2869,
-              "char_end": 3014,
+              "char_start": 2892,
+              "char_end": 3401,
+              "bbox": [
+                0.327,
+                0.771,
+                0.939,
+                0.866
+              ]
+            },
+            {
+              "block_no": 14,
+              "reading_order": 14,
+              "block_type": "body",
+              "kind": "text",
+              "section": "results",
+              "indexed": true,
+              "char_start": 3402,
+              "char_end": 3547,
               "bbox": [
                 0.327,
                 0.87,
@@ -1524,14 +1537,14 @@
               ]
             },
             {
-              "block_no": 14,
-              "reading_order": 14,
+              "block_no": 15,
+              "reading_order": 15,
               "block_type": "footer",
               "kind": "text",
               "section": "results",
               "indexed": false,
-              "char_start": 3015,
-              "char_end": 3073,
+              "char_start": 3548,
+              "char_end": 3606,
               "bbox": [
                 0.059,
                 0.947,
@@ -1540,14 +1553,14 @@
               ]
             },
             {
-              "block_no": 15,
-              "reading_order": 15,
+              "block_no": 16,
+              "reading_order": 16,
               "block_type": "page_number",
               "kind": "text",
               "section": "results",
               "indexed": false,
-              "char_start": 3074,
-              "char_end": 3080,
+              "char_start": 3607,
+              "char_end": 3613,
               "bbox": [
                 0.91,
                 0.947,
@@ -2047,11 +2060,9 @@
         },
         {
           "page_index": 9,
-          "text_source": "mineru_basic",
-          "text_length": 2354,
-          "reasons": [
-            "table_caption_without_table"
-          ],
+          "text_source": "mineru_native",
+          "text_length": 2616,
+          "reasons": [],
           "blocks": [
             {
               "block_no": 0,
@@ -2061,124 +2072,124 @@
               "section": "discussion",
               "indexed": false,
               "char_start": 0,
-              "char_end": 10,
+              "char_end": 59,
               "bbox": [
-                0.056,
-                0.031,
-                0.239,
-                0.065
+                0.57,
+                0.051,
+                0.941,
+                0.061
               ]
             },
             {
               "block_no": 1,
               "reading_order": 1,
-              "block_type": "header",
-              "kind": "text",
+              "block_type": "table_caption",
+              "kind": "table",
               "section": "discussion",
-              "indexed": false,
-              "char_start": 11,
-              "char_end": 70,
+              "indexed": true,
+              "char_start": 60,
+              "char_end": 89,
               "bbox": [
-                0.565,
-                0.048,
-                0.944,
-                0.063
+                0.327,
+                0.098,
+                0.509,
+                0.107
               ]
             },
             {
               "block_no": 2,
               "reading_order": 2,
-              "block_type": "table_caption",
-              "kind": "table",
+              "block_type": "body",
+              "kind": "text",
               "section": "discussion",
               "indexed": true,
-              "char_start": 71,
-              "char_end": 100,
+              "char_start": 90,
+              "char_end": 112,
               "bbox": [
-                0.324,
-                0.095,
-                0.511,
-                0.108
+                0.471,
+                0.118,
+                0.621,
+                0.128
               ]
             },
             {
               "block_no": 3,
               "reading_order": 3,
-              "block_type": "table",
-              "kind": "table",
+              "block_type": "body",
+              "kind": "text",
               "section": "discussion",
               "indexed": true,
-              "char_start": 101,
-              "char_end": 495,
+              "char_start": 113,
+              "char_end": 129,
               "bbox": [
-                0.322,
-                0.111,
-                0.942,
-                0.429
+                0.68,
+                0.118,
+                0.788,
+                0.128
               ]
             },
             {
               "block_no": 4,
               "reading_order": 4,
-              "block_type": "table_footnote",
-              "kind": "table",
+              "block_type": "body",
+              "kind": "text",
               "section": "discussion",
               "indexed": true,
-              "char_start": 496,
-              "char_end": 721,
+              "char_start": 130,
+              "char_end": 145,
               "bbox": [
-                0.322,
-                0.439,
+                0.847,
+                0.118,
                 0.941,
-                0.484
+                0.128
               ]
             },
             {
               "block_no": 5,
               "reading_order": 5,
-              "block_type": "table_footnote",
+              "block_type": "table",
               "kind": "table",
               "section": "discussion",
               "indexed": true,
-              "char_start": 722,
-              "char_end": 759,
+              "char_start": 146,
+              "char_end": 757,
               "bbox": [
-                0.323,
-                0.491,
-                0.512,
-                0.506
+                0.327,
+                0.131,
+                0.941,
+                0.427
               ]
             },
             {
               "block_no": 6,
               "reading_order": 6,
-              "block_type": "body",
-              "kind": "text",
+              "block_type": "figure_footnote",
+              "kind": "figure_caption",
               "section": "discussion",
               "indexed": true,
-              "char_start": 760,
-              "char_end": 1080,
+              "char_start": 758,
+              "char_end": 983,
               "bbox": [
-                0.321,
-                0.536,
-                0.939,
-                0.602
+                0.327,
+                0.442,
+                0.937,
+                0.482
               ]
             },
             {
               "block_no": 7,
               "reading_order": 7,
-              "block_type": "heading",
+              "block_type": "body",
               "kind": "text",
               "section": "discussion",
               "indexed": true,
-              "char_start": 1081,
-              "char_end": 1086,
+              "char_start": 984,
+              "char_end": 1021,
               "bbox": [
-                0.322,
-                0.62,
-                0.381,
-                0.639
+                0.327,
+                0.495,
+                0.509,
+                0.504
               ]
             },
             {
@@ -2188,13 +2199,13 @@
               "kind": "text",
               "section": "discussion",
               "indexed": true,
-              "char_start": 1087,
-              "char_end": 1447,
+              "char_start": 1022,
+              "char_end": 1342,
               "bbox": [
-                0.321,
-                0.644,
-                0.945,
-                0.711
+                0.327,
+                0.537,
+                0.935,
+                0.6
               ]
             },
             {
@@ -2204,13 +2215,13 @@
               "kind": "text",
               "section": "discussion",
               "indexed": true,
-              "char_start": 1448,
-              "char_end": 1458,
+              "char_start": 1343,
+              "char_end": 1348,
               "bbox": [
-                0.323,
-                0.728,
-                0.43,
-                0.746
+                0.327,
+                0.623,
+                0.378,
+                0.638
               ]
             },
             {
@@ -2220,61 +2231,93 @@
               "kind": "text",
               "section": "discussion",
               "indexed": true,
-              "char_start": 1459,
-              "char_end": 2068,
+              "char_start": 1349,
+              "char_end": 1709,
               "bbox": [
-                0.321,
-                0.752,
-                0.944,
-                0.862
+                0.327,
+                0.647,
+                0.941,
+                0.708
               ]
             },
             {
               "block_no": 11,
               "reading_order": 11,
-              "block_type": "body",
+              "block_type": "heading",
               "kind": "text",
               "section": "discussion",
               "indexed": true,
-              "char_start": 2069,
-              "char_end": 2287,
+              "char_start": 1710,
+              "char_end": 1720,
               "bbox": [
-                0.321,
-                0.862,
-                0.944,
-                0.902
+                0.327,
+                0.732,
+                0.426,
+                0.746
               ]
             },
             {
               "block_no": 12,
               "reading_order": 12,
-              "block_type": "footer",
+              "block_type": "body",
               "kind": "text",
               "section": "discussion",
-              "indexed": false,
-              "char_start": 2288,
-              "char_end": 2346,
+              "indexed": true,
+              "char_start": 1721,
+              "char_end": 2330,
               "bbox": [
-                0.056,
-                0.944,
-                0.429,
-                0.958
+                0.327,
+                0.755,
+                0.94,
+                0.86
               ]
             },
             {
               "block_no": 13,
               "reading_order": 13,
+              "block_type": "body",
+              "kind": "text",
+              "section": "discussion",
+              "indexed": true,
+              "char_start": 2331,
+              "char_end": 2549,
+              "bbox": [
+                0.327,
+                0.86,
+                0.94,
+                0.898
+              ]
+            },
+            {
+              "block_no": 14,
+              "reading_order": 14,
+              "block_type": "footer",
+              "kind": "text",
+              "section": "discussion",
+              "indexed": false,
+              "char_start": 2550,
+              "char_end": 2608,
+              "bbox": [
+                0.059,
+                0.947,
+                0.426,
+                0.957
+              ]
+            },
+            {
+              "block_no": 15,
+              "reading_order": 15,
               "block_type": "page_number",
               "kind": "text",
               "section": "discussion",
               "indexed": false,
-              "char_start": 2347,
-              "char_end": 2354,
+              "char_start": 2609,
+              "char_end": 2616,
               "bbox": [
-                0.901,
-                0.944,
-                0.944,
-                0.958
+                0.903,
+                0.947,
+                0.941,
+                0.957
               ]
             }
           ]
@@ -7490,7 +7533,7 @@
         {
           "page_index": 4,
           "text_source": "mineru_basic",
-          "text_length": 3873,
+          "text_length": 3875,
           "reasons": [
             "empty_equation"
           ],
@@ -7695,7 +7738,7 @@
               "section": "methods",
               "indexed": true,
               "char_start": 3015,
-              "char_end": 3217,
+              "char_end": 3219,
               "bbox": [
                 0.055,
                 0.737,
@@ -7710,8 +7753,8 @@
               "kind": "text",
               "section": "methods",
               "indexed": true,
-              "char_start": 3218,
-              "char_end": 3746,
+              "char_start": 3220,
+              "char_end": 3748,
               "bbox": [
                 0.054,
                 0.829,
@@ -7726,8 +7769,8 @@
               "kind": "text",
               "section": "methods",
               "indexed": true,
-              "char_start": 3747,
-              "char_end": 3796,
+              "char_start": 3749,
+              "char_end": 3798,
               "bbox": [
                 0.055,
                 0.886,
@@ -7742,8 +7785,8 @@
               "kind": "text",
               "section": "methods",
               "indexed": false,
-              "char_start": 3797,
-              "char_end": 3866,
+              "char_start": 3799,
+              "char_end": 3868,
               "bbox": [
                 0.055,
                 0.944,
@@ -7758,8 +7801,8 @@
               "kind": "text",
               "section": "methods",
               "indexed": false,
-              "char_start": 3867,
-              "char_end": 3873,
+              "char_start": 3869,
+              "char_end": 3875,
               "bbox": [
                 0.906,
                 0.945,
@@ -8404,7 +8447,7 @@
         {
           "page_index": 8,
           "text_source": "mineru_native",
-          "text_length": 1876,
+          "text_length": 1882,
           "reasons": [],
           "blocks": [
             {
@@ -8463,12 +8506,12 @@
               "section": "methods",
               "indexed": true,
               "char_start": 171,
-              "char_end": 836,
+              "char_end": 366,
               "bbox": [
                 0.324,
                 0.11,
                 0.941,
-                0.299
+                0.165
               ]
             },
             {
@@ -8478,11 +8521,11 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 837,
-              "char_end": 949,
+              "char_start": 367,
+              "char_end": 955,
               "bbox": [
                 0.324,
-                0.299,
+                0.165,
                 0.941,
                 0.331
               ]
@@ -8494,8 +8537,8 @@
               "kind": "text",
               "section": "methods",
               "indexed": true,
-              "char_start": 950,
-              "char_end": 999,
+              "char_start": 956,
+              "char_end": 1005,
               "bbox": [
                 0.324,
                 0.337,
@@ -8510,8 +8553,8 @@
               "kind": "figure_caption",
               "section": "methods",
               "indexed": true,
-              "char_start": 1000,
-              "char_end": 1204,
+              "char_start": 1006,
+              "char_end": 1210,
               "bbox": [
                 0.088,
                 0.727,
@@ -8526,8 +8569,8 @@
               "kind": "text",
               "section": "methods",
               "indexed": true,
-              "char_start": 1205,
-              "char_end": 1749,
+              "char_start": 1211,
+              "char_end": 1755,
               "bbox": [
                 0.324,
                 0.802,
@@ -8542,8 +8585,8 @@
               "kind": "text",
               "section": "methods",
               "indexed": false,
-              "char_start": 1750,
-              "char_end": 1799,
+              "char_start": 1756,
+              "char_end": 1805,
               "bbox": [
                 0.088,
                 0.76,
@@ -8558,8 +8601,8 @@
               "kind": "text",
               "section": "methods",
               "indexed": false,
-              "char_start": 1800,
-              "char_end": 1869,
+              "char_start": 1806,
+              "char_end": 1875,
               "bbox": [
                 0.059,
                 0.944,
@@ -8574,8 +8617,8 @@
               "kind": "text",
               "section": "methods",
               "indexed": false,
-              "char_start": 1870,
-              "char_end": 1876,
+              "char_start": 1876,
+              "char_end": 1882,
               "bbox": [
                 0.91,
                 0.945,
@@ -9020,7 +9063,7 @@
         {
           "page_index": 11,
           "text_source": "mineru_native",
-          "text_length": 1913,
+          "text_length": 1919,
           "reasons": [],
           "blocks": [
             {
@@ -9079,12 +9122,12 @@
               "section": "methods",
               "indexed": true,
               "char_start": 171,
-              "char_end": 852,
+              "char_end": 404,
               "bbox": [
                 0.324,
                 0.123,
                 0.941,
-                0.31
+                0.186
               ]
             },
             {
@@ -9094,11 +9137,11 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 853,
-              "char_end": 974,
+              "char_start": 405,
+              "char_end": 980,
               "bbox": [
                 0.324,
-                0.31,
+                0.186,
                 0.941,
                 0.343
               ]
@@ -9110,8 +9153,8 @@
               "kind": "text",
               "section": "methods",
               "indexed": true,
-              "char_start": 975,
-              "char_end": 1024,
+              "char_start": 981,
+              "char_end": 1030,
               "bbox": [
                 0.324,
                 0.349,
@@ -9126,8 +9169,8 @@
               "kind": "figure_caption",
               "section": "methods",
               "indexed": true,
-              "char_start": 1025,
-              "char_end": 1229,
+              "char_start": 1031,
+              "char_end": 1235,
               "bbox": [
                 0.088,
                 0.728,
@@ -9142,8 +9185,8 @@
               "kind": "text",
               "section": "methods",
               "indexed": true,
-              "char_start": 1230,
-              "char_end": 1416,
+              "char_start": 1236,
+              "char_end": 1422,
               "bbox": [
                 0.324,
                 0.8,
@@ -9158,8 +9201,8 @@
               "kind": "text",
               "section": "methods",
               "indexed": true,
-              "char_start": 1417,
-              "char_end": 1785,
+              "char_start": 1423,
+              "char_end": 1791,
               "bbox": [
                 0.324,
                 0.832,
@@ -9174,8 +9217,8 @@
               "kind": "text",
               "section": "methods",
               "indexed": false,
-              "char_start": 1786,
-              "char_end": 1835,
+              "char_start": 1792,
+              "char_end": 1841,
               "bbox": [
                 0.088,
                 0.761,
@@ -9190,8 +9233,8 @@
               "kind": "text",
               "section": "methods",
               "indexed": false,
-              "char_start": 1836,
-              "char_end": 1905,
+              "char_start": 1842,
+              "char_end": 1911,
               "bbox": [
                 0.059,
                 0.944,
@@ -9206,8 +9249,8 @@
               "kind": "text",
               "section": "methods",
               "indexed": false,
-              "char_start": 1906,
-              "char_end": 1913,
+              "char_start": 1912,
+              "char_end": 1919,
               "bbox": [
                 0.903,
                 0.945,
@@ -12270,7 +12313,7 @@
         {
           "page_index": 6,
           "text_source": "mineru_native",
-          "text_length": 1973,
+          "text_length": 1985,
           "reasons": [],
           "blocks": [
             {
@@ -12297,7 +12340,7 @@
               "section": "discussion",
               "indexed": true,
               "char_start": 280,
-              "char_end": 738,
+              "char_end": 750,
               "bbox": [
                 0.059,
                 0.148,
@@ -12312,8 +12355,8 @@
               "kind": "text",
               "section": "discussion",
               "indexed": true,
-              "char_start": 739,
-              "char_end": 788,
+              "char_start": 751,
+              "char_end": 800,
               "bbox": [
                 0.059,
                 0.461,
@@ -12328,8 +12371,8 @@
               "kind": "text",
               "section": "discussion",
               "indexed": true,
-              "char_start": 789,
-              "char_end": 1184,
+              "char_start": 801,
+              "char_end": 1196,
               "bbox": [
                 0.059,
                 0.718,
@@ -12344,8 +12387,8 @@
               "kind": "text",
               "section": "discussion",
               "indexed": false,
-              "char_start": 1185,
-              "char_end": 1234,
+              "char_start": 1197,
+              "char_end": 1246,
               "bbox": [
                 0.059,
                 0.763,
@@ -12360,8 +12403,8 @@
               "kind": "text",
               "section": "discussion",
               "indexed": false,
-              "char_start": 1235,
-              "char_end": 1892,
+              "char_start": 1247,
+              "char_end": 1904,
               "bbox": [
                 0.059,
                 0.795,
@@ -12376,8 +12419,8 @@
               "kind": "text",
               "section": "discussion",
               "indexed": false,
-              "char_start": 1893,
-              "char_end": 1966,
+              "char_start": 1905,
+              "char_end": 1978,
               "bbox": [
                 0.059,
                 0.944,
@@ -12392,8 +12435,8 @@
               "kind": "text",
               "section": "discussion",
               "indexed": false,
-              "char_start": 1967,
-              "char_end": 1973,
+              "char_start": 1979,
+              "char_end": 1985,
               "bbox": [
                 0.91,
                 0.945,
@@ -20716,17 +20759,65 @@
               "section": "methods",
               "indexed": true,
               "char_start": 1633,
-              "char_end": 3302,
+              "char_end": 2033,
               "bbox": [
                 0.059,
                 0.471,
                 0.761,
-                0.857
+                0.564
               ]
             },
             {
               "block_no": 8,
               "reading_order": 8,
+              "block_type": "table",
+              "kind": "table",
+              "section": "methods",
+              "indexed": true,
+              "char_start": 2034,
+              "char_end": 2459,
+              "bbox": [
+                0.059,
+                0.564,
+                0.761,
+                0.662
+              ]
+            },
+            {
+              "block_no": 9,
+              "reading_order": 9,
+              "block_type": "table",
+              "kind": "table",
+              "section": "methods",
+              "indexed": true,
+              "char_start": 2460,
+              "char_end": 2771,
+              "bbox": [
+                0.059,
+                0.662,
+                0.761,
+                0.734
+              ]
+            },
+            {
+              "block_no": 10,
+              "reading_order": 10,
+              "block_type": "table",
+              "kind": "table",
+              "section": "methods",
+              "indexed": true,
+              "char_start": 2772,
+              "char_end": 3302,
+              "bbox": [
+                0.059,
+                0.734,
+                0.761,
+                0.857
+              ]
+            },
+            {
+              "block_no": 11,
+              "reading_order": 11,
               "block_type": "table_caption",
               "kind": "table",
               "section": "methods",
@@ -20741,8 +20832,8 @@
               ]
             },
             {
-              "block_no": 9,
-              "reading_order": 9,
+              "block_no": 12,
+              "reading_order": 12,
               "block_type": "table_footnote",
               "kind": "table",
               "section": "methods",
@@ -20757,8 +20848,8 @@
               ]
             },
             {
-              "block_no": 10,
-              "reading_order": 10,
+              "block_no": 13,
+              "reading_order": 13,
               "block_type": "footer",
               "kind": "text",
               "section": "methods",
@@ -20773,8 +20864,8 @@
               ]
             },
             {
-              "block_no": 11,
-              "reading_order": 11,
+              "block_no": 14,
+              "reading_order": 14,
               "block_type": "page_number",
               "kind": "text",
               "section": "methods",
@@ -20958,12 +21049,12 @@
               "section": "methods",
               "indexed": true,
               "char_start": 10,
-              "char_end": 564,
+              "char_end": 550,
               "bbox": [
                 0.061,
                 0.123,
                 0.921,
-                0.178
+                0.177
               ]
             },
             {
@@ -20973,13 +21064,13 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 565,
-              "char_end": 937,
+              "char_start": 551,
+              "char_end": 1323,
               "bbox": [
                 0.061,
-                0.178,
+                0.177,
                 0.921,
-                0.216
+                0.254
               ]
             },
             {
@@ -20989,13 +21080,13 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 938,
-              "char_end": 1538,
+              "char_start": 1324,
+              "char_end": 1801,
               "bbox": [
                 0.061,
-                0.216,
+                0.254,
                 0.921,
-                0.276
+                0.302
               ]
             },
             {
@@ -21005,13 +21096,13 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 1539,
-              "char_end": 2194,
+              "char_start": 1802,
+              "char_end": 2559,
               "bbox": [
                 0.061,
-                0.276,
+                0.302,
                 0.921,
-                0.341
+                0.377
               ]
             },
             {
@@ -21021,13 +21112,13 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 2195,
-              "char_end": 2831,
+              "char_start": 2560,
+              "char_end": 3028,
               "bbox": [
                 0.061,
-                0.341,
+                0.377,
                 0.921,
-                0.405
+                0.424
               ]
             },
             {
@@ -21037,13 +21128,13 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 2832,
-              "char_end": 3453,
+              "char_start": 3029,
+              "char_end": 3438,
               "bbox": [
                 0.061,
-                0.405,
+                0.424,
                 0.921,
-                0.467
+                0.465
               ]
             },
             {
@@ -21053,11 +21144,11 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 3454,
+              "char_start": 3439,
               "char_end": 3818,
               "bbox": [
                 0.061,
-                0.467,
+                0.465,
                 0.921,
                 0.503
               ]
@@ -21272,12 +21363,12 @@
               "section": "methods",
               "indexed": true,
               "char_start": 10,
-              "char_end": 673,
+              "char_end": 68,
               "bbox": [
                 0.058,
                 0.122,
                 0.92,
-                0.187
+                0.128
               ]
             },
             {
@@ -21287,11 +21378,11 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 674,
+              "char_start": 69,
               "char_end": 1079,
               "bbox": [
                 0.058,
-                0.187,
+                0.128,
                 0.92,
                 0.226
               ]
@@ -21320,12 +21411,12 @@
               "section": "methods",
               "indexed": true,
               "char_start": 1405,
-              "char_end": 2031,
+              "char_end": 1928,
               "bbox": [
                 0.058,
                 0.258,
                 0.92,
-                0.319
+                0.309
               ]
             },
             {
@@ -21335,11 +21426,11 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 2032,
+              "char_start": 1929,
               "char_end": 2697,
               "bbox": [
                 0.058,
-                0.319,
+                0.309,
                 0.92,
                 0.384
               ]
@@ -21352,12 +21443,12 @@
               "section": "methods",
               "indexed": true,
               "char_start": 2698,
-              "char_end": 3342,
+              "char_end": 3127,
               "bbox": [
                 0.058,
                 0.384,
                 0.92,
-                0.448
+                0.426
               ]
             },
             {
@@ -21367,13 +21458,13 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 3343,
-              "char_end": 4023,
+              "char_start": 3128,
+              "char_end": 3577,
               "bbox": [
                 0.058,
-                0.448,
+                0.426,
                 0.92,
-                0.514
+                0.47
               ]
             },
             {
@@ -21383,11 +21474,11 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 4024,
+              "char_start": 3578,
               "char_end": 4085,
               "bbox": [
                 0.058,
-                0.514,
+                0.47,
                 0.92,
                 0.52
               ]
@@ -21573,7 +21664,7 @@
         {
           "page_index": 7,
           "text_source": "mineru_basic",
-          "text_length": 3373,
+          "text_length": 3394,
           "reasons": [
             "visual_sample_table"
           ],
@@ -21618,12 +21709,12 @@
               "section": "methods",
               "indexed": true,
               "char_start": 12,
-              "char_end": 691,
+              "char_end": 643,
               "bbox": [
                 0.062,
                 0.144,
                 0.701,
-                0.269
+                0.259
               ]
             },
             {
@@ -21633,13 +21724,13 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 692,
-              "char_end": 1383,
+              "char_start": 644,
+              "char_end": 1272,
               "bbox": [
                 0.062,
-                0.269,
+                0.259,
                 0.701,
-                0.396
+                0.373
               ]
             },
             {
@@ -21649,11 +21740,11 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 1384,
-              "char_end": 1461,
+              "char_start": 1273,
+              "char_end": 1475,
               "bbox": [
                 0.062,
-                0.396,
+                0.373,
                 0.701,
                 0.41
               ]
@@ -21665,8 +21756,8 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 1462,
-              "char_end": 1463,
+              "char_start": 1476,
+              "char_end": 1477,
               "bbox": [
                 0.061,
                 0.435,
@@ -21681,13 +21772,13 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 1464,
-              "char_end": 2163,
+              "char_start": 1478,
+              "char_end": 2056,
               "bbox": [
                 0.061,
                 0.456,
                 0.703,
-                0.593
+                0.569
               ]
             },
             {
@@ -21697,11 +21788,11 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 2164,
-              "char_end": 2566,
+              "char_start": 2057,
+              "char_end": 2587,
               "bbox": [
                 0.061,
-                0.593,
+                0.569,
                 0.703,
                 0.672
               ]
@@ -21713,8 +21804,8 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 2567,
-              "char_end": 2735,
+              "char_start": 2588,
+              "char_end": 2756,
               "bbox": [
                 0.054,
                 0.685,
@@ -21729,8 +21820,8 @@
               "kind": "table",
               "section": "methods",
               "indexed": true,
-              "char_start": 2736,
-              "char_end": 2785,
+              "char_start": 2757,
+              "char_end": 2806,
               "bbox": [
                 0.055,
                 0.718,
@@ -21745,8 +21836,8 @@
               "kind": "text",
               "section": "methods",
               "indexed": true,
-              "char_start": 2786,
-              "char_end": 2810,
+              "char_start": 2807,
+              "char_end": 2831,
               "bbox": [
                 0.055,
                 0.752,
@@ -21761,8 +21852,8 @@
               "kind": "text",
               "section": "methods",
               "indexed": true,
-              "char_start": 2811,
-              "char_end": 3048,
+              "char_start": 2832,
+              "char_end": 3069,
               "bbox": [
                 0.054,
                 0.774,
@@ -21777,8 +21868,8 @@
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 3049,
-              "char_end": 3056,
+              "char_start": 3070,
+              "char_end": 3077,
               "bbox": [
                 0.055,
                 0.822,
@@ -21793,8 +21884,8 @@
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 3057,
-              "char_end": 3089,
+              "char_start": 3078,
+              "char_end": 3110,
               "bbox": [
                 0.055,
                 0.845,
@@ -21809,8 +21900,8 @@
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 3090,
-              "char_end": 3296,
+              "char_start": 3111,
+              "char_end": 3317,
               "bbox": [
                 0.054,
                 0.868,
@@ -21825,8 +21916,8 @@
               "kind": "text",
               "section": "results",
               "indexed": false,
-              "char_start": 3297,
-              "char_end": 3366,
+              "char_start": 3318,
+              "char_end": 3387,
               "bbox": [
                 0.055,
                 0.944,
@@ -21841,8 +21932,8 @@
               "kind": "text",
               "section": "results",
               "indexed": false,
-              "char_start": 3367,
-              "char_end": 3373,
+              "char_start": 3388,
+              "char_end": 3394,
               "bbox": [
                 0.906,
                 0.945,
@@ -21855,7 +21946,7 @@
         {
           "page_index": 8,
           "text_source": "mineru_basic",
-          "text_length": 3209,
+          "text_length": 3217,
           "reasons": [
             "visual_sample_table"
           ],
@@ -21900,7 +21991,7 @@
               "section": "results",
               "indexed": true,
               "char_start": 11,
-              "char_end": 666,
+              "char_end": 667,
               "bbox": [
                 0.061,
                 0.142,
@@ -21915,8 +22006,8 @@
               "kind": "table",
               "section": "results",
               "indexed": true,
-              "char_start": 667,
-              "char_end": 1281,
+              "char_start": 668,
+              "char_end": 1289,
               "bbox": [
                 0.061,
                 0.285,
@@ -21931,8 +22022,8 @@
               "kind": "table",
               "section": "results",
               "indexed": true,
-              "char_start": 1282,
-              "char_end": 1283,
+              "char_start": 1290,
+              "char_end": 1291,
               "bbox": [
                 0.061,
                 0.429,
@@ -21947,13 +22038,13 @@
               "kind": "table",
               "section": "results",
               "indexed": true,
-              "char_start": 1284,
-              "char_end": 1950,
+              "char_start": 1292,
+              "char_end": 1910,
               "bbox": [
                 0.061,
                 0.448,
                 0.74,
-                0.605
+                0.594
               ]
             },
             {
@@ -21963,11 +22054,11 @@
               "kind": "table",
               "section": "results",
               "indexed": true,
-              "char_start": 1951,
-              "char_end": 2152,
+              "char_start": 1911,
+              "char_end": 2160,
               "bbox": [
                 0.061,
-                0.605,
+                0.594,
                 0.74,
                 0.653
               ]
@@ -21979,8 +22070,8 @@
               "kind": "table",
               "section": "results",
               "indexed": true,
-              "char_start": 2153,
-              "char_end": 2325,
+              "char_start": 2161,
+              "char_end": 2333,
               "bbox": [
                 0.054,
                 0.668,
@@ -21995,8 +22086,8 @@
               "kind": "table",
               "section": "results",
               "indexed": true,
-              "char_start": 2326,
-              "char_end": 2375,
+              "char_start": 2334,
+              "char_end": 2383,
               "bbox": [
                 0.055,
                 0.7,
@@ -22011,8 +22102,8 @@
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 2376,
-              "char_end": 2890,
+              "char_start": 2384,
+              "char_end": 2898,
               "bbox": [
                 0.054,
                 0.74,
@@ -22027,8 +22118,8 @@
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 2891,
-              "char_end": 2929,
+              "char_start": 2899,
+              "char_end": 2937,
               "bbox": [
                 0.055,
                 0.845,
@@ -22043,8 +22134,8 @@
               "kind": "text",
               "section": "results",
               "indexed": true,
-              "char_start": 2930,
-              "char_end": 3132,
+              "char_start": 2938,
+              "char_end": 3140,
               "bbox": [
                 0.053,
                 0.867,
@@ -22059,8 +22150,8 @@
               "kind": "text",
               "section": "results",
               "indexed": false,
-              "char_start": 3133,
-              "char_end": 3202,
+              "char_start": 3141,
+              "char_end": 3210,
               "bbox": [
                 0.055,
                 0.944,
@@ -22075,8 +22166,8 @@
               "kind": "text",
               "section": "results",
               "indexed": false,
-              "char_start": 3203,
-              "char_end": 3209,
+              "char_start": 3211,
+              "char_end": 3217,
               "bbox": [
                 0.906,
                 0.945,
@@ -22382,12 +22473,12 @@
               "section": "results",
               "indexed": true,
               "char_start": 9,
-              "char_end": 584,
+              "char_end": 570,
               "bbox": [
                 0.062,
                 0.12,
                 0.761,
-                0.265
+                0.261
               ]
             },
             {
@@ -22397,13 +22488,13 @@
               "kind": "table",
               "section": "results",
               "indexed": true,
-              "char_start": 585,
-              "char_end": 1240,
+              "char_start": 571,
+              "char_end": 1217,
               "bbox": [
                 0.062,
-                0.265,
+                0.261,
                 0.761,
-                0.43
+                0.424
               ]
             },
             {
@@ -22413,13 +22504,13 @@
               "kind": "table",
               "section": "results",
               "indexed": true,
-              "char_start": 1241,
-              "char_end": 1866,
+              "char_start": 1218,
+              "char_end": 1850,
               "bbox": [
                 0.062,
-                0.43,
+                0.424,
                 0.761,
-                0.587
+                0.583
               ]
             },
             {
@@ -22429,11 +22520,11 @@
               "kind": "table",
               "section": "results",
               "indexed": true,
-              "char_start": 1867,
+              "char_start": 1851,
               "char_end": 2102,
               "bbox": [
                 0.062,
-                0.587,
+                0.583,
                 0.761,
                 0.646
               ]

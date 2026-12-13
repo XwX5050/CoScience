@@ -122,7 +122,7 @@ def test_mineru_blocks_preserve_structure_and_metadata(runtime) -> None:
     result = parse_pdf_file(str(pdf))
 
     assert result["parser_name"] == "mineru"
-    assert result["parser_version"] == "4.2.3-adapter-5"
+    assert result["parser_version"] == "4.2.3-adapter-6"
     assert result["title"] == "Effects of Generic Feedback"
     assert result["authors"] == ["Suzete Chiviacowsky", "Ricardo Drews"]
     assert result["year"] == 2025
@@ -137,8 +137,9 @@ def test_mineru_blocks_preserve_structure_and_metadata(runtime) -> None:
     assert by_text["A cited reference entry"]["indexed"] is False
     assert by_text["Figure 1: Practice setup"]["kind"] == "figure_caption"
     assert by_text["Table 1: Participant counts"]["kind"] == "table"
-    table_text = next(text for text in by_text if text.startswith("Group N Immediate 96"))
+    table_text = next(text for text in by_text if text.startswith("Group\tN"))
     assert by_text[table_text]["kind"] == "table"
+    assert table_text.splitlines() == ["Group\tN", "Immediate\t96"]
     assert by_text["Figure 1: Practice setup"]["bbox"] == [0.55, 0.43, 0.88, 0.5]
     assert by_text["Ninety-six children participated. DOI: 10.1371/journal.pone.0088989"]["section"] == "methods"
     assert all("not-text" not in block["text"] for block in blocks)
@@ -178,7 +179,7 @@ def test_mineru_parser_major_separates_new_evidence_ids() -> None:
     from app.parsing.pdf import PARSER_MAJOR, PARSER_VERSION
 
     assert PARSER_MAJOR == 3
-    assert PARSER_VERSION == "4.2.3-adapter-5"
+    assert PARSER_VERSION == "4.2.3-adapter-6"
     evidence_id = build_evidence_id("prj", "doc", 0, 3, "quote", parser_major=PARSER_MAJOR)
     assert evidence_id.startswith("EV-PRJ-DOC-3-0-3-")
     previous_major_id = build_evidence_id("prj", "doc", 0, 3, "quote", parser_major=2)

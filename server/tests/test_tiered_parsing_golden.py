@@ -128,7 +128,7 @@ def test_golden_provenance_versions_and_corpus_hashes(
 
     provenance = golden["provenance"]
     assert provenance["versions"] == benchmark._versions()
-    assert provenance["versions"]["parser_version"] == "4.2.3-adapter-5"
+    assert provenance["versions"]["parser_version"] == "4.2.3-adapter-6"
     assert provenance["versions"]["parser_major"] == 3
     assert provenance["versions"]["routing_version"] == "tiered-1"
     assert provenance["versions"]["probe_version"] == "probe-1"

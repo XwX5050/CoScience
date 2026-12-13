@@ -454,3 +454,61 @@ def test_page_api_exposes_block_type_without_routing(runtime) -> None:
     serialized = json.dumps(payload, ensure_ascii=False)
     assert "routing" not in serialized
     assert "tiered-1" not in serialized
+
+
+def test_routing_fidelity_keeps_metrics_but_never_examples(runtime) -> None:
+    db, settings = runtime
+    project_id = _project(db)
+    document_id = _document(db, project_id)
+    routing = {
+        "version": "tiered-1",
+        "adapter_version": PARSER_VERSION,
+        "fidelity": {
+            "status": "passed",
+            "score": 0.975,
+            "source_pages": 2,
+            "failed_pages": [1],
+            "reason_counts": {"word_glue": 1, "table_loss": 0, "unknown_reason": 3},
+            "pages": [{"page_index": 1, "missing_examples": ["SECRET-BODY-TEXT"], "reasons": ["text_loss"]}],
+            "metrics": [
+                {
+                    "page_index": 0,
+                    "word_boundary": 0.99,
+                    "text_recall": 0.98,
+                    "table_recall": None,
+                    "table_rows": [2, 2],
+                    "table_columns": [2, 2],
+                    "reasons": [],
+                    "missing_examples": ["SECRET-BODY-TEXT"],
+                }
+            ],
+            "metrics_truncated": False,
+            "fallback": "standard",
+            "truncated": False,
+        },
+    }
+
+    stored = _routing_for(document_id, db, settings, _parsed(routing=routing))
+
+    assert stored["fidelity"] == {
+        "status": "passed",
+        "score": 0.975,
+        "source_pages": 2,
+        "failed_pages": [1],
+        "reason_counts": {"word_glue": 1, "table_loss": 0},
+        "truncated": False,
+        "metrics": [
+            {
+                "page_index": 0,
+                "word_boundary": 0.99,
+                "text_recall": 0.98,
+                "table_recall": None,
+                "table_rows": [2, 2],
+                "table_columns": [2, 2],
+                "reasons": [],
+            }
+        ],
+        "fallback": "standard",
+    }
+    assert "SECRET-BODY-TEXT" not in json.dumps(stored)
+    assert "missing_examples" not in json.dumps(stored)
