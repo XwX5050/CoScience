@@ -581,3 +581,50 @@ def test_plain_table_body_row_count_does_not_guess_columns() -> None:
     )
     report = evaluate_fidelity([page], [_probe("Model Spiking 1 4319.86")], {0: raw}, ["native"])
     assert report.status == "passed"
+
+
+def test_chinese_natural_line_with_two_commands_is_not_whole_line_masked() -> None:
+    from app.parsing.fidelity import _looks_like_formula_line, _mask_formula_lines
+
+    line = "其中 \\alpha 和 \\beta 控制"
+    assert not _looks_like_formula_line(line)
+    masked = _mask_formula_lines(line)
+    assert "其中" in masked
+    assert "控制" in masked
+    assert "alpha" not in masked
+
+
+def test_loss_of_chinese_natural_line_with_two_commands_fails() -> None:
+    body = (
+        "participants completed the main experiment and the results were compared "
+        "across all conditions for every participant within the research study"
+    )
+    lost = "其中 \\alpha 和 \\beta 控制"
+    report = evaluate_fidelity(
+        [_page(body, _body(body))],
+        [_probe(f"{body}\n{lost}")],
+        {0: {"blocks": []}},
+        ["native"],
+    )
+    assert "text_loss" in report.pages[0].reasons
+
+
+def test_present_chinese_natural_line_with_two_commands_passes() -> None:
+    body = (
+        "participants completed the main experiment and the results were compared "
+        "across all conditions for every participant within the research study"
+    )
+    line = "其中 \\alpha 和 \\beta 控制"
+    source = f"{body}\n{line}"
+    report = evaluate_fidelity([_page(source, _body(source))], [_probe(source)], {0: {"blocks": []}}, ["native"])
+    assert report.status == "passed"
+    assert "text_loss" not in report.pages[0].reasons
+
+
+def test_short_english_function_words_outside_spans_count_as_prose() -> None:
+    from app.parsing.fidelity import _looks_like_formula_line, _mask_formula_lines
+
+    line = "a \\alpha an \\beta is"
+    assert not _looks_like_formula_line(line)
+    masked = _mask_formula_lines(line)
+    assert "a" in masked and "an" in masked and "is" in masked

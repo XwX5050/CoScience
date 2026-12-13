@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "provenance": {
     "reviewed": true,
-    "generated_at_utc": "2026-12-13T14:54:57.302822Z",
+    "generated_at_utc": "2026-12-13T15:39:13.020604Z",
     "generator": "scripts/original_fidelity.py --write-golden",
     "parser_version": "4.2.3-adapter-6",
     "python": "3.12.13",

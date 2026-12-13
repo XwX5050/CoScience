@@ -33,6 +33,12 @@ LINE_HYPHENS = "-\u2010\u2011\u2012\u2013\u2043"
 _WORD = re.compile(r"[A-Za-z]{3,}")
 _TOKEN = re.compile(r"[a-z0-9]+")
 _CJK = re.compile(r"[\u4e00-\u9fff]+")
+_CJK_CHAR = re.compile(r"[\u4e00-\u9fff]")
+_FUNCTION_WORDS = frozenset(
+    "a an the is are was were be been being am of to in on at for with by from as and or not no but if then "
+    "than so that this these those it its their they we you he she his her our your can may must should would "
+    "could will has have had do does did".split()
+)
 _TAG = re.compile(r"<[^>]+>")
 _SENTENCE_END = re.compile(r"[。！？!?]|\.(?:\s|$)")
 _LATEX = re.compile(r"\\[A-Za-z]+|\\begin\{|\\frac|\\sum|\\int|\\sqrt")
@@ -67,6 +73,21 @@ def _normalise(text: str) -> str:
 
 def _words(text: str) -> list[str]:
     return [match.group(0).lower() for match in _WORD.finditer(_normalise(text))]
+
+
+def _has_prose_outside_spans(text: str) -> bool:
+    """Any CJK text, function word, or long word means prose remains."""
+    if _CJK_CHAR.search(text):
+        return True
+    for match in re.finditer(r"[A-Za-z]+", text):
+        if match.group(0).lower() in _FUNCTION_WORDS:
+            return True
+    return bool(_words(text))
+
+
+def _line_tokens(text: str) -> list[str]:
+    """Token list for line-level loss checks; CJK characters count individually."""
+    return [*_tokens(text), *_CJK_CHAR.findall(text or "")]
 
 
 def _tokens(text: str) -> list[str]:
@@ -131,13 +152,13 @@ def text_recall(source: str, parsed: str, formula: str = "") -> float | None:
 
 
 def _missing_examples(source: str, body_texts: Sequence[str], formula: str) -> tuple[list[str], int]:
-    parsed_lines = [set(_tokens(text)) for text in body_texts if text.strip()]
+    parsed_lines = [set(_line_tokens(text)) for text in body_texts if text.strip()]
     all_parsed = set().union(*parsed_lines) if parsed_lines else set()
-    formula_tokens = _tokens(formula)
+    formula_tokens = _line_tokens(formula)
     examples: list[str] = []
     total_missing = 0
     for line in (source or "").splitlines():
-        line_tokens = _subtract(_tokens(line), formula_tokens)
+        line_tokens = _subtract(_line_tokens(line), formula_tokens)
         if len(line_tokens) < 2:
             continue
         unique = set(line_tokens)
@@ -434,7 +455,7 @@ def _looks_like_formula_line(text: str) -> bool:
     if not spans:
         return False
     remainder = _INLINE_FORMULA.sub(" ", stripped)
-    if _words(remainder):
+    if _has_prose_outside_spans(remainder):
         return False
     covered = sum(match.end() - match.start() for match in spans) / len(stripped)
     symbols = sum(1 for char in stripped if char in _MATH_CHARS)
