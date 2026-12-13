@@ -242,6 +242,27 @@ def _sanitize_routing(routing: Any, page_count: int) -> dict[str, Any] | None:
     if pages:
         clean["pages"] = pages
 
+    raw_fidelity = routing.get("fidelity")
+    if isinstance(raw_fidelity, Mapping) and raw_fidelity.get("status") in {"passed", "failed", "not_applicable"}:
+        clean["fidelity"] = {
+            "status": raw_fidelity["status"],
+            "score": _routing_float(raw_fidelity.get("score")) or 0.0,
+            "source_pages": _routing_int(raw_fidelity.get("source_pages")) or 0,
+            "failed_pages": [
+                page_index
+                for value in (raw_fidelity.get("failed_pages") or [])
+                if (page_index := _routing_int(value)) is not None
+            ][:50],
+            "reason_counts": {
+                str(key): number
+                for key, value in (raw_fidelity.get("reason_counts") or {}).items()
+                if isinstance(key, str) and key in REASON_CODES and (number := _routing_int(value)) is not None
+            },
+            "truncated": bool(raw_fidelity.get("truncated")),
+        }
+        if raw_fidelity.get("fallback") == "standard":
+            clean["fidelity"]["fallback"] = "standard"
+
     raw_warnings = routing.get("warnings")
     if isinstance(raw_warnings, Mapping):
         warnings = {
@@ -468,10 +489,30 @@ def persist_parse(session: Session, settings: Settings, document_id: str, parsed
         raise
 
 
+def _fidelity_failure(parsed: Mapping[str, Any], document_id: str) -> CoScienceError | None:
+    """A failed original-fidelity gate must never be persisted as a success."""
+    routing = parsed.get("routing")
+    fidelity = routing.get("fidelity") if isinstance(routing, Mapping) else None
+    if not isinstance(fidelity, Mapping) or fidelity.get("status") != "failed":
+        return None
+    return CoScienceError(
+        "PARSE_FIDELITY_FAILED",
+        message="新解析未通过原文保真门禁；已保留旧解析，原 PDF 仍可阅读。",
+        scope={"document_id": document_id},
+        detail={
+            "failed_pages": list(fidelity.get("failed_pages") or [])[:10],
+            "reason_counts": dict(fidelity.get("reason_counts") or {}),
+        },
+    )
+
+
 def _persist_parse_locked(
     session: Session, settings: Settings, document_id: str, parsed: dict[str, Any], run_id: str | None = None
 ) -> dict[str, Any]:
     document = _require_parse_target(session, document_id)
+    fidelity_failure = _fidelity_failure(parsed, document_id)
+    if fidelity_failure is not None:
+        raise fidelity_failure
 
     now = dt.datetime.now(dt.UTC)
     parser_version = parsed.get("parser_version", PARSER_VERSION)
@@ -570,6 +611,13 @@ def _persist_parse_locked(
                 }
             )
             if evidence_id in existing_evidence:
+                existing = existing_evidence[evidence_id]
+                if existing.quote_hash != quote_hash(block_text) or normalize_quote(existing.quote_raw) != normalize_quote(block_text):
+                    raise CoScienceError(
+                        "EVIDENCE_ID_COLLISION",
+                        message="解析结果与旧证据 ID 冲突，已拒绝覆盖旧证据。",
+                        scope={"document_id": document_id, "evidence_id": evidence_id},
+                    )
                 reuse_actions.append(
                     {
                         "evidence_id": evidence_id,
@@ -819,6 +867,9 @@ def parse_document(session: Session, settings: Settings, document_id: str, run_i
         mark_parse_failed(session, document_id, "PDF_CORRUPTED")
         raise CoScienceError("PDF_CORRUPTED", detail={"reason": str(exc)[:120]}, scope={"document_id": document_id}) from exc
 
+    fidelity_failure = _fidelity_failure(parsed, document_id)
+    if fidelity_failure is not None:
+        raise fidelity_failure
     result = persist_parse(session, settings, document_id, parsed, run_id=run_id)
     if parsed.get("quality") == "no_text_layer":
         result["warning"] = {"code": "PDF_NO_TEXT_LAYER", "message": "该 PDF 无文本层，已降级为仅可人工翻阅。"}

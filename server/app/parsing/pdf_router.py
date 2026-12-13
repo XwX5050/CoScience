@@ -59,6 +59,11 @@ REASON_CODES = frozenset(
         "empty_equation_unverified",
         "reference_leak",
         "unknown_block_type",
+        "word_glue",
+        "text_loss",
+        "table_loss",
+        "table_structure",
+        "fidelity_failed",
     }
 )
 UNRESOLVED_REASONS = frozenset(
@@ -72,6 +77,7 @@ UNRESOLVED_REASONS = frozenset(
         "table_unverified",
         "reference_leak",
         "escalation_failed",
+        "fidelity_failed",
     }
 )
 
@@ -515,7 +521,9 @@ def _g1_applicable(blocks: Sequence[GateBlock], context: PageContext) -> bool:
 def _is_table_caption(block: GateBlock) -> bool:
     if block.native_type == "table_caption":
         return True
-    return block.native_type == "text" and len(block.text) <= 300 and bool(TABLE_CAPTION_TEXT.match(block.text))
+    if block.native_type in {"text", "image_caption", "chart_caption"}:
+        return len(block.text) <= 300 and bool(TABLE_CAPTION_TEXT.match(block.text))
+    return False
 
 
 def _near(
@@ -640,6 +648,18 @@ def arbitrate(original: PageScore, upgraded: PageScore, reasons: Sequence[str]) 
         return Arbitration(True, "kept_higher")
 
     if original.recall is None or upgraded.recall is None:
+        table_gain = (
+            upgraded.nonempty_tables > original.nonempty_tables
+            or upgraded.table_chars > original.table_chars + 20
+        )
+        if (
+            upgraded.recall is None
+            and table_gain
+            and upgraded.content_chars >= original.content_chars * 0.95
+            and upgraded.order_violations <= original.order_violations
+            and upgraded.bbox_invalid <= original.bbox_invalid
+        ):
+            return Arbitration(True, "kept_higher")
         return Arbitration(False, "kept_lower")
     improved = upgraded.recall >= original.recall + 0.01 or (
         original.recall < TEXT_RECALL_MIN and upgraded.recall >= TEXT_RECALL_MIN

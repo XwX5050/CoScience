@@ -48,6 +48,7 @@ from .pdf_router import (
     PAGE_READABLE_ALNUM,
     ROUTE_VALUES,
     ROUTING_VERSION,
+    TABLE_CAPTION_TEXT,
     TEXT_ALNUM_MIN,
     UNRESOLVED_REASONS,
     GateBlock,
@@ -70,6 +71,7 @@ from .pdf_router import (
     visual_sample_confirms_tables,
     visual_sample_plan,
 )
+from .table_text import html_table_text, looks_like_table_body
 
 TEXT_SOURCE_BY_ROUTE = {
     "native": "mineru_native",
@@ -153,12 +155,6 @@ def _configure_mineru_home() -> None:
     os.environ.setdefault("MINERU_TELEMETRY_DISABLED", "1")
 
 
-def _html_text(value: str) -> str:
-    from bs4 import BeautifulSoup
-
-    return BeautifulSoup(value, "html.parser").get_text(" ", strip=True)
-
-
 def _content_text(value: Any) -> str:
     if value is None:
         return ""
@@ -169,7 +165,7 @@ def _content_text(value: Any) -> str:
     if isinstance(value, dict):
         content = value.get("content")
         if value.get("type") == "table_body" and isinstance(content, str):
-            return _html_text(content)
+            return html_table_text(content) if "<table" in content.lower() else content.strip()
         return _content_text(content)
     return ""
 
@@ -188,7 +184,7 @@ def _resolve_bbox(primary: Any, parent: Any = None) -> tuple[list[float], bool]:
 def _table_body_text(child: Mapping[str, Any]) -> str:
     content = child.get("content")
     if isinstance(content, str):
-        return _html_text(content)
+        return html_table_text(content) if "<table" in content.lower() else content.strip()
     return _content_text(content)
 
 
@@ -199,18 +195,33 @@ def _block_records(block: Mapping[str, Any]) -> list[AdapterRecord]:
     content = block.get("content")
 
     if parent_type in {"image", "chart"}:
-        records: list[AdapterRecord] = []
         if not isinstance(content, list):
-            return records
-        for child in content:
+            return []
+        children = [child for child in content if isinstance(child, Mapping)]
+        caption_is_table = any(
+            str(child.get("type") or "") in {"image_caption", "chart_caption", "table_caption"}
+            and bool(TABLE_CAPTION_TEXT.match(_content_text(child.get("content"))))
+            for child in children
+        )
+        records: list[AdapterRecord] = []
+        for child in children:
             child_type = str(child.get("type") or "")
-            if child_type not in {"image_caption", "chart_caption", "image_footnote", "chart_footnote"}:
+            if child_type in {"image_caption", "chart_caption", "image_footnote", "chart_footnote"}:
+                text = _content_text(child.get("content"))
+                if text:
+                    bbox, valid = _resolve_bbox(child.get("bbox"), parent_bbox)
+                    records.append(AdapterRecord(child_type, text, bbox, not valid))
                 continue
-            text = _content_text(child.get("content"))
-            if not text:
+            if child_type not in {"image_body", "chart_body"}:
+                continue
+            raw = child.get("content")
+            text = html_table_text(raw) if isinstance(raw, str) and "<table" in raw.lower() else _content_text(raw)
+            if not text.strip():
+                continue
+            if not (caption_is_table or looks_like_table_body(text)):
                 continue
             bbox, valid = _resolve_bbox(child.get("bbox"), parent_bbox)
-            records.append(AdapterRecord(child_type, text, bbox, not valid))
+            records.append(AdapterRecord("table_body", text, bbox, not valid))
         return records
 
     if parent_type == "table":
@@ -747,9 +758,21 @@ def _parse_tiered(
     page_count: int,
     page_sizes: Mapping[int, tuple[float, float]],
     executor: _TierExecutor,
+    *,
+    force_standard: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any], dict[str, int]]:
     all_pages = list(range(page_count))
-    if probe_failed or not probes:
+    if force_standard:
+        classes = initial_plan(probes).page_classes if probes and not probe_failed else ()
+        plan = RoutePlan(
+            "standard",
+            tuple("standard" for _ in all_pages),
+            (RouteGroup(tuple(all_pages), "standard", "auto"),),
+            {},
+            classes,
+        )
+        warnings: dict[str, int] = {"forced_standard": 1}
+    elif probe_failed or not probes:
         plan = RoutePlan(
             "scan",
             tuple("ocr" for _ in all_pages),
@@ -757,7 +780,7 @@ def _parse_tiered(
             {},
             (),
         )
-        warnings: dict[str, int] = {"probe_failed": 1}
+        warnings = {"probe_failed": 1}
     else:
         plan = initial_plan(probes)
         warnings = {}
@@ -1151,6 +1174,10 @@ def _parse_tiered(
     final_route_list = [final_routes[page_index] for page_index in all_pages]
     final_pages = list(pages)
 
+    from .fidelity import evaluate_fidelity
+
+    fidelity = evaluate_fidelity(final_pages, probes, chosen_raw, final_route_list)
+
     counts = Counter(final_route_list)
     routing = {
         "version": ROUTING_VERSION,
@@ -1164,6 +1191,7 @@ def _parse_tiered(
         "pages": [],
         "warnings": {},
         "truncated": False,
+        "fidelity": fidelity.as_dict(),
     }
     page_entries = []
     for page_index in all_pages:
@@ -1205,6 +1233,8 @@ def _parse_tiered(
     if leaks:
         unresolved.add("reference_leak")
         warning_counts["reference_leak"] = leaks
+    if fidelity.status == "failed":
+        unresolved.add("fidelity_failed")
     readable = sum(
         1
         for page in final_pages
@@ -1342,13 +1372,23 @@ def parse_pdf_file(path: str) -> dict[str, Any]:
     executor = _TierExecutor(parse_path)
     try:
         if any(source_rotations.values()):
-            pages, routes, routing, info = _parse_rotated(
+            pages, _routes, routing, info = _parse_rotated(
                 file_path, source_rotations, page_count, page_sizes, executor
             )
         else:
-            pages, routes, routing, info = _parse_tiered(
+            pages, _routes, routing, info = _parse_tiered(
                 probes, probe_failed, page_count, page_sizes, executor
             )
+            fast_fidelity = routing.get("fidelity") or {}
+            if fast_fidelity.get("status") == "failed":
+                standard_pages, standard_routes, standard_routing, standard_info = _parse_tiered(
+                    probes, probe_failed, page_count, page_sizes, executor, force_standard=True
+                )
+                from .fidelity import choose_fidelity_candidate
+
+                if choose_fidelity_candidate(fast_fidelity, standard_routing.get("fidelity") or {}) == "standard":
+                    standard_routing.setdefault("fidelity", {})["fallback"] = "standard"
+                    pages, _routes, routing, info = standard_pages, standard_routes, standard_routing, standard_info
     finally:
         executor.close()
         if temp_path is not None:

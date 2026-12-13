@@ -124,10 +124,14 @@ def test_p1_restores_table_two_equation_and_references(papers: dict[str, dict]) 
     page_nine = p1["pages"][9]
     assert _nonempty_tables(page_nine), "P1 page 10 table must be recovered"
     assert any("Table 2" in block["text"] for block in page_nine["blocks"])
+    table_text = "\n".join(block["text"] for block in _nonempty_tables(page_nine))
+    assert "\n" in table_text
 
     routes = {entry["page_index"]: entry for entry in p1["routing"]["pages"]}
-    assert routes[9]["route"] == "structured"
-    assert "table_caption_without_table" in routes[9]["reasons"]
+    # The numeric image body is a table body already in flash, so page 10 no
+    # longer needs a basic escalation; it keeps the native route.
+    assert page_nine["text_source"] == "mineru_native"
+    assert routes.get(9, {}).get("route", "native") == "native"
     assert routes[10]["route"] == "structured"
     assert "empty_equation" in routes[10]["reasons"]
 
@@ -209,7 +213,7 @@ def test_offsets_bbox_and_routing_invariants(papers: dict[str, dict], mixed_scan
         assert sum(routing["counts"].values()) == page_count
         assert routing["version"] == "tiered-1"
         assert routing["probe_version"] == "probe-1"
-        assert routing["adapter_version"] == "4.2.3-adapter-5"
+        assert routing["adapter_version"] == "4.2.3-adapter-6"
         assert routing["mineru_version"]
         assert len(routing["chunks"]) <= 32
         assert len(routing["pages"]) <= 200
@@ -258,3 +262,13 @@ def test_word_centres_fall_inside_block_bboxes(papers: dict[str, dict], paper_no
             ):
                 inside += 1
     assert inside / len(words) >= 0.995, (paper_no, page_index, inside, len(words))
+
+
+def test_p1_page_six_keeps_the_image_table_body(papers: dict[str, dict]) -> None:
+    page = papers["P1"]["pages"][5]
+    tables = [block for block in page["blocks"] if block["kind"] == "table" and block["text"].strip()]
+    assert tables, [(block["block_type"], block["kind"], block["text"][:60]) for block in page["blocks"]]
+    table_text = "\n".join(block["text"] for block in tables)
+    assert "Spiking Neuron Network" in table_text
+    assert "\n" in table_text
+    assert papers["P1"]["routing"]["fidelity"]["status"] == "passed"
