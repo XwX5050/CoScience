@@ -80,9 +80,19 @@ export function reviewDisclosure(content: ChatMessage["content"]): ReviewDisclos
   return { count, notes, checks };
 }
 
-/** Unique card-level verification notes, in row order. */
-export function uniqueVerificationNotes(
-  sentences?: Array<{ verification_note?: string }> | null,
-): string[] {
-  return uniqueStrings((sentences ?? []).map((sentence) => sentence.verification_note));
+/**
+ * Unique card-level verification notes, in row order.
+ *
+ * Persisted cards can carry malformed collections (`{}` instead of an array,
+ * null or array rows), so the input is treated as unknown and only non-empty
+ * string notes survive.
+ */
+export function uniqueVerificationNotes(sentences: unknown): string[] {
+  if (!Array.isArray(sentences)) return [];
+  return uniqueStrings(
+    sentences.map((sentence) => {
+      if (!sentence || typeof sentence !== "object" || Array.isArray(sentence)) return null;
+      return (sentence as { verification_note?: unknown }).verification_note;
+    }),
+  );
 }

@@ -6,6 +6,7 @@ import type { ChatMessage } from "../src/api/types";
 import { MessageBlocks } from "../src/features/chat/Thread";
 import { OverviewPage } from "../src/features/papers/OverviewPage";
 import { StatusBadge } from "../src/features/status/StatusBadge";
+import { uniqueVerificationNotes } from "../src/features/status/verification";
 
 const apiMock = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), delete: vi.fn() }));
 
@@ -288,6 +289,20 @@ const CLEAN_DETAIL = {
   summary: [{ slot: "problem", text: "P1 摘要", evidence_ids: [], statement_type: "direct", status: "ok" }],
 };
 
+// Persisted cards can carry malformed summary_sentences ({} instead of an
+// array, null entries, array entries); the page must still render and keep the
+// valid notes.
+const BROKEN_SENTENCES_DETAIL = {
+  ...DETAIL,
+  card: {
+    summary_sentences: [
+      null,
+      { slot: "problem", text: "P1 摘要", evidence_ids: [], statement_type: "direct", verification_note: "模型不确定样本量" },
+      {},
+    ],
+  },
+};
+
 function renderOverview() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
@@ -306,6 +321,30 @@ beforeEach(() => {
   apiMock.get.mockReset();
   apiMock.post.mockReset();
   apiMock.delete.mockReset();
+});
+
+describe("核验说明输入归一化", () => {
+  it("summary_sentences 不是数组时返回空列表", () => {
+    expect(uniqueVerificationNotes({})).toEqual([]);
+    expect(uniqueVerificationNotes("not-an-array")).toEqual([]);
+    expect(uniqueVerificationNotes(null)).toEqual([]);
+    expect(uniqueVerificationNotes(undefined)).toEqual([]);
+  });
+
+  it("跳过 null/数组项，保留有效 note 的顺序、trim 与去重", () => {
+    expect(uniqueVerificationNotes([null])).toEqual([]);
+    expect(
+      uniqueVerificationNotes([
+        null,
+        [],
+        { verification_note: "  第一条  " },
+        { verification_note: "" },
+        { verification_note: 42 },
+        { verification_note: "第一条" },
+        { verification_note: "第二条" },
+      ]),
+    ).toEqual(["第一条", "第二条"]);
+  });
 });
 
 describe("Overview 核验说明", () => {
@@ -352,5 +391,19 @@ describe("Overview 核验说明", () => {
     expect(screen.queryByText(/核验说明/)).toBeNull();
     expect(screen.queryByText(/待核验/)).toBeNull();
     expect(screen.queryByText(/已核验|通过/)).toBeNull();
+  });
+
+  it("异常 summary_sentences 不阻断渲染且保留有效核验说明", async () => {
+    apiMock.get.mockImplementation((path: string) => {
+      if (path === "/api/v1/documents/doc_1") return Promise.resolve(BROKEN_SENTENCES_DETAIL);
+      return Promise.reject(new Error(`未 mock 的 GET：${path}`));
+    });
+
+    renderOverview();
+    expect(await screen.findByRole("heading", { name: "论文一" })).toBeVisible();
+
+    expect(screen.getByText("核验说明（1）")).toBeInTheDocument();
+    expect(screen.getAllByText(/模型不确定样本量/)).toHaveLength(1);
+    expect(screen.getAllByText("待核验")).toHaveLength(2);
   });
 });
