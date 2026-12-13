@@ -322,6 +322,100 @@ def test_report_summary_fails_closed_for_contradictory_passed_reports() -> None:
     assert summary["full_path_verified"] is False
 
 
+class _LiveProcess:
+    pid = 4242
+    returncode: int | None = None
+
+    def poll(self) -> int | None:
+        return None
+
+
+class _ExitedProcess:
+    pid = 4243
+    returncode: int | None = 0
+
+    def poll(self) -> int | None:
+        return 0
+
+
+def test_binary_harness_marker_detects_stale_binaries(tmp_path: pathlib.Path) -> None:
+    harness = tmp_path / "harness.bin"
+    harness.write_bytes(b"prefix:" + canary.CANARY_HARNESS_MARKER + b":suffix")
+    stale = tmp_path / "stale.bin"
+    stale.write_bytes(b"COSCIENCE_START_ROUTE=COSCIENCE_QA_PROBE")
+
+    assert canary.binary_has_canary_harness(harness) is True
+    assert canary.binary_has_canary_harness(stale) is False
+    assert canary.binary_has_canary_harness(tmp_path / "missing.bin") is False
+
+
+def test_binary_harness_marker_spans_a_scan_chunk_boundary(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "large.bin"
+    chunk = 4 * 1024 * 1024
+    prefix = b"\0" * (chunk - 5)
+    path.write_bytes(prefix + canary.CANARY_HARNESS_MARKER + b"\0" * 32)
+
+    assert canary.binary_has_canary_harness(path) is True
+
+
+def test_wait_status_timeout_reports_the_last_phase(tmp_path: pathlib.Path) -> None:
+    control = tmp_path / "control"
+    control.mkdir()
+    (control / "status.json").write_text(
+        json.dumps({"phase": "starting", "updated_at": 1.0}), encoding="utf-8"
+    )
+
+    with pytest.raises(TimeoutError) as caught:
+        canary.wait_status(control, {"switched_b"}, 0.1, _LiveProcess())
+
+    message = str(caught.value)
+    assert "starting" in message
+    assert "进程仍在运行" in message
+    assert "4242" in message
+    assert "status.json" in message
+
+
+def test_wait_status_timeout_reports_a_missing_status_file(tmp_path: pathlib.Path) -> None:
+    control = tmp_path / "control"
+    control.mkdir()
+
+    with pytest.raises(TimeoutError) as caught:
+        canary.wait_status(control, {"switched_b"}, 0.1, _LiveProcess())
+
+    message = str(caught.value)
+    assert "status.json" in message
+    assert "未生成" in message
+    assert "未启动" in message
+    assert "进程仍在运行" in message
+
+
+def test_wait_status_explains_an_early_exit_without_a_status(tmp_path: pathlib.Path) -> None:
+    control = tmp_path / "control"
+    control.mkdir()
+
+    with pytest.raises(RuntimeError) as caught:
+        canary.wait_status(control, {"switched_b"}, 0.1, _ExitedProcess())
+
+    message = str(caught.value)
+    assert "exit 0" in message
+    assert "status.json" in message
+    assert "单实例" in message
+
+
+def test_wait_status_surfaces_a_failed_harness_phase(tmp_path: pathlib.Path) -> None:
+    control = tmp_path / "control"
+    control.mkdir()
+    (control / "status.json").write_text(
+        json.dumps({"phase": "failed", "error": "provider hot switch A->B not ready"}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RuntimeError) as caught:
+        canary.wait_status(control, {"switched_b"}, 0.1, _LiveProcess())
+
+    assert "provider hot switch A->B not ready" in str(caught.value)
+
+
 def test_scan_file_and_tree_detect_the_canary(tmp_path: pathlib.Path) -> None:
     needle = b"sk-unique-canary-value"
     leaked = tmp_path / "nested" / "events.jsonl"

@@ -60,6 +60,9 @@ TAURI_CANDIDATES = [
     ROOT / "apps/desktop/src-tauri/target/release/coscience-desktop",
 ]
 HEADER_NAME = "X-Canary"
+# The binary must be built from the SECURITY28 source; a stale or QA build
+# starts the normal desktop app and never writes control/status.json.
+CANARY_HARNESS_MARKER = b"COSCIENCE_SECURITY_CANARY"
 TERMINAL_TASK_STATES = {"complete", "partial", "failed", "cancelled", "interrupted"}
 TERMINAL_TURN_STATES = {"complete", "failed", "cancelled", "interrupted"}
 
@@ -1361,23 +1364,52 @@ def wait_status(
     timeout: float,
     process: subprocess.Popen | None = None,
 ) -> dict:
+    """Wait for a harness phase; failures name the last observed phase.
+
+    A timeout must distinguish "harness is between phases" from "the binary has
+    no harness at all", otherwise a stale binary looks like a hanging hot
+    switch. Only the phase name and process liveness are reported; status.json
+    never carries the canary values.
+    """
+    last_phase: str | None = None
+    status_seen = False
+
     def probe() -> dict | None:
+        nonlocal last_phase, status_seen
         if process is not None and process.poll() is not None:
-            raise RuntimeError(f"Tauri canary 进程已退出（exit {process.returncode}）")
+            if status_seen:
+                observed = f"；status.json 最后阶段 {last_phase or '未知'}"
+            else:
+                observed = "；未生成 status.json，可能被单实例插件接管（已有实例在运行）"
+            raise RuntimeError(f"Tauri canary 进程已退出（exit {process.returncode}{observed}）")
         path = control / "status.json"
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        if payload.get("phase") == "failed":
+        status_seen = True
+        last_phase = str(payload.get("phase") or "未知")
+        if last_phase == "failed":
             raise RuntimeError(f"Tauri canary harness failed: {payload.get('error')}")
-        if payload.get("phase") in phases:
+        if last_phase in phases:
             return payload
         return None
 
     detail = wait_for(probe, timeout, interval=0.25)
     if detail is None:
-        raise TimeoutError(f"canary status did not reach {sorted(phases)}")
+        if status_seen:
+            observed = f"status.json 最后阶段为 {last_phase or '未知'}"
+        else:
+            observed = "status.json 未生成（Tauri canary harness 未启动）"
+        if process is None:
+            state = "Tauri 进程状态未知"
+        elif process.poll() is None:
+            state = f"Tauri 进程仍在运行（pid {process.pid}）"
+        else:
+            state = f"Tauri 进程已退出（exit {process.returncode}）"
+        raise TimeoutError(
+            f"canary status did not reach {sorted(phases)} within {timeout:g}s: {observed}; {state}"
+        )
     return detail
 
 
@@ -1432,6 +1464,30 @@ def sha256_file(path: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
+def binary_has_canary_harness(path: pathlib.Path) -> bool:
+    """True when the binary embeds the SECURITY28 harness env entry marker.
+
+    ``find_tauri_binary`` only proves a file exists; a stale or QA build can
+    pass that check and then ignore ``COSCIENCE_SECURITY_CANARY`` forever.
+    Stream the file so large debug binaries are not loaded whole.
+    """
+    marker = CANARY_HARNESS_MARKER
+    overlap = len(marker) - 1
+    try:
+        with path.open("rb") as handle:
+            tail = b""
+            while True:
+                chunk = handle.read(4 * 1024 * 1024)
+                if not chunk:
+                    return False
+                window = tail + chunk
+                if marker in window:
+                    return True
+                tail = window[-overlap:] if overlap else b""
+    except OSError:
+        return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="SECURITY28 full-workflow canary")
     parser.add_argument("--tauri-binary", default=None)
@@ -1461,6 +1517,7 @@ def main() -> int:
     tauri_binary = find_tauri_binary(args.tauri_binary)
     runtime_info: dict = {}
     tauri_info: dict = {}
+    tauri_harness: bool | None = None
     python_info: dict = {}
     status_ready: dict = {}
     latest_pids: dict = {}
@@ -1480,6 +1537,18 @@ def main() -> int:
             run.unverified("preflight", "缺少 Tauri 二进制（先 cargo build 或传入 --tauri-binary）")
         else:
             run.check("preflight", "tauri_binary", True, str(tauri_binary))
+            tauri_harness = binary_has_canary_harness(tauri_binary)
+            run.check(
+                "preflight",
+                "tauri_canary_harness",
+                tauri_harness,
+                f"{tauri_binary} 包含 COSCIENCE_SECURITY_CANARY 入口"
+                if tauri_harness
+                else (
+                    f"{tauri_binary} 缺少 COSCIENCE_SECURITY_CANARY 入口；"
+                    "旧版/QA 构建不会写 control/status.json，请用当前源码重新构建 target/debug"
+                ),
+            )
         if not RUNTIME_BINARY.is_file():
             run.unverified("preflight", f"缺少 AI runtime：{RUNTIME_BINARY}")
         else:
@@ -1531,13 +1600,18 @@ def main() -> int:
                 "binary": str(tauri_binary),
                 "sha256": sha256_file(tauri_binary),
                 "debug": "target/debug" in str(tauri_binary),
+                "canary_harness": tauri_harness,
             }
 
         if any(not run.legs[key].executed for key in ("preflight",)):
             run.unverified_all("preflight 失败：真实 Tauri/runtime/Python 产物不完整")
             raise RuntimeError("preflight failed")
         if any(not check["ok"] for check in run.legs["preflight"].checks):
-            run.unverified_all("preflight 检查失败")
+            # Keep the failing preflight checks as real failed-leg evidence; a
+            # blanket unverified_all would hide which check rejected the run.
+            for key in LEG_KEYS:
+                if key != "preflight" and not run.legs[key].executed:
+                    run.unverified(key, "preflight 检查失败")
             raise RuntimeError("preflight checks failed")
 
         # --- launch the real desktop binary in canary harness mode ---------
@@ -2125,7 +2199,9 @@ def main() -> int:
                 os.killpg(os.getpgid(int(child_pid)), signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
+        killed_by_harness = False
         if app_process is not None and app_process.poll() is None:
+            killed_by_harness = True
             try:
                 os.killpg(os.getpgid(app_process.pid), signal.SIGKILL)
             except ProcessLookupError:
@@ -2148,6 +2224,9 @@ def main() -> int:
                 pass
         if tauri_binary is not None and app_process is not None:
             tauri_info.setdefault("exit_code", app_process.returncode)
+            if killed_by_harness:
+                # exit_code=-9 is the harness cleanup, not a product crash.
+                tauri_info["terminated_by_harness"] = True
         if not args.keep_data:
             shutil.rmtree(data_dir, ignore_errors=True)
         else:
