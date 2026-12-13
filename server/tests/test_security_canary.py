@@ -46,9 +46,28 @@ def _python_stub() -> dict:
     return {"interpreter": "/tmp/python", "entry": "/tmp/serve.py", "mode": "source-venv"}
 
 
+A_KEY = "sk-coscience-canary-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+B_KEY = "sk-coscience-canary-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+A_HEADER = "hdr-coscience-canary-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+B_HEADER = "hdr-coscience-canary-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+
 def _mark_all_clean(run) -> None:
     for key in canary.LEG_KEYS:
         run.check(key, f"{key}_ok", True, "clean")
+
+
+def _build_report(run, extra: dict | None = None) -> dict:
+    return run.build_report(
+        canary_key=A_KEY,
+        header_value=A_HEADER,
+        provider_b_key=B_KEY,
+        provider_b_header=B_HEADER,
+        runtime=_runtime_stub(),
+        tauri=_tauri_stub(),
+        python=_python_stub(),
+        extra=extra,
+    )
 
 
 def test_report_fails_closed_when_a_required_leg_is_missing() -> None:
@@ -57,13 +76,7 @@ def test_report_fails_closed_when_a_required_leg_is_missing() -> None:
         if key != "python-report":
             run.check(key, f"{key}_ok", True, "clean")
 
-    report = run.build_report(
-        canary_key="sk-canary-key",
-        header_value="header-canary",
-        runtime=_runtime_stub(),
-        tauri=_tauri_stub(),
-        python=_python_stub(),
-    )
+    report = _build_report(run)
 
     assert report["status"] == "failed"
     assert report["scope"] == "partial"
@@ -78,13 +91,7 @@ def test_report_passes_only_when_every_required_leg_is_clean() -> None:
     run = canary.CanaryRun()
     _mark_all_clean(run)
 
-    report = run.build_report(
-        canary_key="sk-canary-key",
-        header_value="header-canary",
-        runtime=_runtime_stub(),
-        tauri=_tauri_stub(),
-        python=_python_stub(),
-    )
+    report = _build_report(run)
 
     assert report["status"] == "passed"
     assert report["scope"] == "full"
@@ -93,6 +100,7 @@ def test_report_passes_only_when_every_required_leg_is_clean() -> None:
     assert report["unverified_legs"] == []
     assert report["failed_legs"] == []
     assert sorted(report["executed_legs"]) == sorted(canary.LEG_KEYS)
+    assert set(report["canaries"]) == {"provider_a", "provider_b"}
 
 
 def test_report_fails_when_a_required_check_fails() -> None:
@@ -100,13 +108,7 @@ def test_report_fails_when_a_required_check_fails() -> None:
     _mark_all_clean(run)
     run.check("durable-scan", "sqlite_wal_clean", False, "canary found in WAL")
 
-    report = run.build_report(
-        canary_key="sk-canary-key",
-        header_value="header-canary",
-        runtime=_runtime_stub(),
-        tauri=_tauri_stub(),
-        python=_python_stub(),
-    )
+    report = _build_report(run)
 
     assert report["status"] == "failed"
     assert report["full_path_verified"] is False
@@ -118,34 +120,62 @@ def test_report_fails_when_a_required_check_fails() -> None:
 def test_report_never_contains_a_raw_canary() -> None:
     run = canary.CanaryRun()
     _mark_all_clean(run)
-    run.check("durable-scan", "leak_check", True, "detail sk-canary-key header-canary")
+    run.problem(f"leak {A_KEY} {B_KEY} {A_HEADER} {B_HEADER}")
 
-    report = run.build_report(
-        canary_key="sk-canary-key",
-        header_value="header-canary",
-        runtime=_runtime_stub(),
-        tauri=_tauri_stub(),
-        python=_python_stub(),
+    report = _build_report(
+        run,
+        extra={
+            "child_environments": {
+                "python": {"canary_hits": [A_KEY, B_KEY, A_HEADER, B_HEADER]},
+                "runtime": {"canary_hit_sha256": [A_KEY]},
+            },
+            "other": {"leak": B_KEY, B_HEADER: A_KEY},
+        },
     )
 
     text = json.dumps(report, ensure_ascii=False)
-    assert "sk-canary-key" not in text
-    assert "header-canary" not in text
+    for value in (A_KEY, B_KEY, A_HEADER, B_HEADER):
+        assert value not in text
+        if len(value) > 16:
+            assert value[:16] not in text
+    assert "[redacted-canary]" in text
     assert report["status"] == "failed"
     assert report["full_path_verified"] is False
-    assert report["checks"] == []
+    assert "[redacted-canary]" in json.dumps(report["child_environments"], ensure_ascii=False)
+
+
+def test_final_report_validation_rejects_and_minimizes_raw_values() -> None:
+    report = _passing_report()
+    values = [A_KEY, B_KEY, A_HEADER, B_HEADER]
+    assert canary.report_contains_canaries(report, values) is False
+    assert canary.report_contains_canaries({"leak": B_KEY}, values) is True
+    minimal = canary.minimal_canary_report(report["canaries"])
+    assert minimal["status"] == "failed"
+    assert minimal["full_path_verified"] is False
+    assert canary.report_contains_canaries(minimal, values) is False
 
 
 def _passing_report() -> dict:
     run = canary.CanaryRun()
     _mark_all_clean(run)
-    return run.build_report(
-        canary_key="sk-canary-key",
-        header_value="header-canary",
-        runtime=_runtime_stub(),
-        tauri=_tauri_stub(),
-        python=_python_stub(),
-    )
+    return _build_report(run)
+
+
+def test_report_contains_all_four_canary_hashes() -> None:
+    report = _passing_report()
+    canaries = report["canaries"]
+    hashes = [
+        canaries[provider][field]
+        for provider in ("provider_a", "provider_b")
+        for field in ("key_sha256", "header_sha256")
+    ]
+    assert len(hashes) == 4
+    assert len(set(hashes)) == 4
+    assert all(len(value) == 12 and all(character in "0123456789abcdef" for character in value) for value in hashes)
+    assert report["canary"] == canaries["provider_a"]
+    assert report["provider_b_key_sha256"] == canaries["provider_b"]["key_sha256"]
+    assert report["provider_b_header_sha256"] == canaries["provider_b"]["header_sha256"]
+    assert canary.report_full_path_verified(report) is True
 
 
 def test_report_full_path_verified_accepts_a_clean_full_report() -> None:
@@ -155,6 +185,8 @@ def test_report_full_path_verified_accepts_a_clean_full_report() -> None:
     assert summary["full_path_verified"] is True
     assert summary["status"] == "passed"
     assert summary["scope"] == "full"
+    assert summary["claimed_status"] == "passed"
+    assert summary["malformed"] is False
     assert set(summary["required_legs"]) == set(canary.LEG_KEYS)
     assert set(summary["executed_legs"]) == set(canary.LEG_KEYS)
     assert summary["failed_legs"] == []
@@ -183,6 +215,26 @@ def test_report_full_path_verified_rejects_missing_legs_and_inconsistent_manifes
     unverified["unverified_legs"] = [{"leg": "python-chat", "reason": "not executed"}]
     assert canary.report_full_path_verified(unverified) is False
 
+    problem = json.loads(json.dumps(report))
+    problem["problems"].append("contradiction")
+    assert canary.report_full_path_verified(problem) is False
+
+    flattened = json.loads(json.dumps(report))
+    flattened["checks"][0]["ok"] = False
+    assert canary.report_full_path_verified(flattened) is False
+
+    manifest_scope = json.loads(json.dumps(report))
+    manifest_scope["manifest"]["scope"] = "partial"
+    assert canary.report_full_path_verified(manifest_scope) is False
+
+    manifest_executed = json.loads(json.dumps(report))
+    manifest_executed["manifest"]["executed_legs"] = []
+    assert canary.report_full_path_verified(manifest_executed) is False
+
+    extra_executed = json.loads(json.dumps(report))
+    extra_executed["executed_legs"].append("extra-leg")
+    assert canary.report_full_path_verified(extra_executed) is False
+
     manifest_mismatch = json.loads(json.dumps(report))
     manifest_mismatch["manifest"]["full_path_verified"] = False
     assert canary.report_full_path_verified(manifest_mismatch) is False
@@ -192,6 +244,82 @@ def test_report_full_path_verified_rejects_missing_legs_and_inconsistent_manifes
     assert missing_summary["status"] == "missing"
     assert missing_summary["full_path_verified"] is False
     assert missing_summary["required_legs"] == []
+
+
+def test_report_predicate_rejects_missing_or_duplicate_canary_fields() -> None:
+    report = _passing_report()
+
+    no_canaries = json.loads(json.dumps(report))
+    del no_canaries["canaries"]
+    assert canary.report_full_path_verified(no_canaries) is False
+
+    duplicate = json.loads(json.dumps(report))
+    duplicate["canaries"]["provider_b"]["key_sha256"] = duplicate["canaries"]["provider_a"]["key_sha256"]
+    assert canary.report_full_path_verified(duplicate) is False
+
+    legacy_mismatch = json.loads(json.dumps(report))
+    legacy_mismatch["canary"]["key_sha256"] = "000000000000"
+    assert canary.report_full_path_verified(legacy_mismatch) is False
+
+    b_mismatch = json.loads(json.dumps(report))
+    b_mismatch["provider_b_header_sha256"] = "000000000000"
+    assert canary.report_full_path_verified(b_mismatch) is False
+
+    bad_hash = json.loads(json.dumps(report))
+    bad_hash["canaries"]["provider_a"]["header_sha256"] = "not-a-sha"
+    assert canary.report_full_path_verified(bad_hash) is False
+
+
+def test_report_summary_handles_malformed_types_without_raising() -> None:
+    report = _passing_report()
+    cases = (
+        ("required_legs", 3),
+        ("executed_legs", "not-a-list"),
+        ("failed_legs", 1),
+        ("unverified_legs", "not-a-list"),
+        ("checks", 7),
+        ("problems", 5),
+        ("legs", 1),
+        ("manifest", []),
+        ("canaries", []),
+    )
+    for field, value in cases:
+        malformed = json.loads(json.dumps(report))
+        malformed[field] = value
+        assert canary.report_full_path_verified(malformed) is False
+        summary = canary.report_summary(malformed)
+        assert summary["status"] == "invalid"
+        assert summary["claimed_status"] == "invalid"
+        assert summary["full_path_verified"] is False
+        assert summary["malformed"] is True
+        assert summary["checks"] == 0
+        assert summary["problems"] == 0
+        assert summary["required_legs"] == []
+        assert summary["errors"]
+
+
+def test_report_summary_fails_closed_for_contradictory_passed_reports() -> None:
+    report = _passing_report()
+    report["problems"].append("contradiction")
+    summary = canary.report_summary(report)
+    assert summary["status"] == "failed"
+    assert summary["claimed_status"] == "passed"
+    assert summary["full_path_verified"] is False
+    assert summary["malformed"] is False
+    assert summary["problems"] == 1
+
+    flattened = json.loads(json.dumps(_passing_report()))
+    flattened["checks"][0]["ok"] = False
+    summary = canary.report_summary(flattened)
+    assert summary["status"] == "failed"
+    assert summary["claimed_status"] == "passed"
+    assert summary["full_path_verified"] is False
+
+    manifest = json.loads(json.dumps(_passing_report()))
+    manifest["manifest"]["scope"] = "partial"
+    summary = canary.report_summary(manifest)
+    assert summary["status"] == "failed"
+    assert summary["full_path_verified"] is False
 
 
 def test_scan_file_and_tree_detect_the_canary(tmp_path: pathlib.Path) -> None:
@@ -220,6 +348,25 @@ def test_scan_sqlite_detects_a_canary_in_a_column(tmp_path: pathlib.Path) -> Non
     hits = canary.scan_sqlite(path, [b"sk-unique-canary-value"])
     assert hits and hits[0]["table"] == "settings" and hits[0]["column"] == "value_json"
     assert canary.scan_sqlite(path, [b"not-present"]) == []
+
+
+def test_scan_environment_never_serializes_raw_canary(monkeypatch) -> None:
+    values = [A_KEY, B_KEY, A_HEADER, B_HEADER]
+    monkeypatch.setattr(canary, "process_environment", lambda pid: "\n".join(values))
+
+    result = canary.scan_environment(
+        1234,
+        [value.encode() for value in values],
+        ["COSCIENCE_LLM_API_KEY"],
+    )
+
+    text = json.dumps(result, ensure_ascii=False)
+    for value in values:
+        assert value not in text
+        if len(value) > 16:
+            assert value[:16] not in text
+    assert result["canary_hits"] == 4
+    assert len(result["canary_hit_sha256"]) == 4
 
 
 def _assert_schema(schema: dict, value: object, path: str = "$") -> None:

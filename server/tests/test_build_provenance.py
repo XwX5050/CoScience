@@ -474,8 +474,10 @@ def _canary_report(canary) -> dict:
     for key in canary.LEG_KEYS:
         run.check(key, f"{key}_ok", True, "clean")
     return run.build_report(
-        canary_key="sk-build-test",
-        header_value="header-build-test",
+        canary_key="sk-build-test-a",
+        header_value="header-build-test-a",
+        provider_b_key="sk-build-test-b",
+        provider_b_header="header-build-test-b",
         runtime={"version": "0.2.0"},
         tauri={"binary": "/tmp/coscience-desktop"},
         python={"mode": "source-venv"},
@@ -606,3 +608,54 @@ def test_manifest_invalid_canary_report_fails_closed(tmp_path: pathlib.Path, mon
     assert record["full_path_verified"] is False
     assert record["required_legs"] == []
     assert record["problems"] == 1
+
+
+def test_manifest_does_not_keep_a_stale_passing_canary(tmp_path: pathlib.Path, monkeypatch) -> None:
+    canary = _load_script("security_canary")
+    manifest = _load_script("manifest")
+    report = _canary_report(canary)
+    path = tmp_path / "artifacts" / "security-canary.json"
+    path.parent.mkdir(parents=True)
+    monkeypatch.setattr(manifest, "ROOT", tmp_path)
+
+    path.write_text(json.dumps(report), encoding="utf-8")
+    record = manifest.security_canary_record()
+    assert record is not None and record["full_path_verified"] is True
+
+    contradictory = json.loads(json.dumps(report))
+    contradictory["checks"][0]["ok"] = False
+    path.write_text(json.dumps(contradictory), encoding="utf-8")
+    record = manifest.security_canary_record()
+    assert record is not None
+    assert record["status"] == "failed"
+    assert record["full_path_verified"] is False
+    assert record["claimed_status"] == "passed"
+
+    malformed = json.loads(json.dumps(report))
+    malformed["required_legs"] = 3
+    path.write_text(json.dumps(malformed), encoding="utf-8")
+    record = manifest.security_canary_record()
+    assert record is not None
+    assert record["status"] == "invalid"
+    assert record["full_path_verified"] is False
+    assert record["malformed"] is True
+
+
+def test_verify_logs_rejects_malformed_and_contradictory_canary() -> None:
+    canary = _load_script("security_canary")
+    verify_logs = _load_script("verify_logs")
+    report = _canary_report(canary)
+
+    malformed = json.loads(json.dumps(report))
+    malformed["problems"] = 5
+    summary, problems = verify_logs.security_canary_result(malformed)
+    assert summary["status"] == "invalid"
+    assert summary["full_path_verified"] is False
+    assert problems
+
+    contradictory = json.loads(json.dumps(report))
+    contradictory["problems"].append("contradiction")
+    summary, problems = verify_logs.security_canary_result(contradictory)
+    assert summary["status"] == "failed"
+    assert summary["full_path_verified"] is False
+    assert problems

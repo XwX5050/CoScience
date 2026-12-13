@@ -168,6 +168,8 @@ class CanaryRun:
         *,
         canary_key: str,
         header_value: str,
+        provider_b_key: str,
+        provider_b_header: str,
         runtime: dict,
         tauri: dict,
         python: dict,
@@ -184,6 +186,16 @@ class CanaryRun:
         failed = [leg.key for leg in self.legs.values() if leg.executed and not leg.ok]
         full = self.all_required_ok and not self.problems
         status = "passed" if full else "failed"
+        hashes = {
+            "provider_a": {
+                "key_sha256": hashlib.sha256(canary_key.encode()).hexdigest()[:12],
+                "header_sha256": hashlib.sha256(header_value.encode()).hexdigest()[:12],
+            },
+            "provider_b": {
+                "key_sha256": hashlib.sha256(provider_b_key.encode()).hexdigest()[:12],
+                "header_sha256": hashlib.sha256(provider_b_header.encode()).hexdigest()[:12],
+            },
+        }
         manifest = {
             "status": status,
             "scope": "full" if full else "partial",
@@ -199,10 +211,12 @@ class CanaryRun:
             "status": status,
             "scope": manifest["scope"],
             "full_path_verified": full,
-            "canary": {
-                "key_sha256": hashlib.sha256(canary_key.encode()).hexdigest()[:12],
-                "header_sha256": hashlib.sha256(header_value.encode()).hexdigest()[:12],
-            },
+            # A's hashes keep the historical shape; ``canaries`` is the
+            # authoritative A/B view used by the fail-closed consumers.
+            "canary": dict(hashes["provider_a"]),
+            "canaries": hashes,
+            "provider_b_key_sha256": hashes["provider_b"]["key_sha256"],
+            "provider_b_header_sha256": hashes["provider_b"]["header_sha256"],
             "runtime": runtime,
             "tauri": tauri,
             "python": python,
@@ -212,7 +226,7 @@ class CanaryRun:
             "unverified_legs": unverified,
             "failed_legs": failed,
             "checks": [check for leg in legs for check in leg["checks"]],
-            "problems": self.problems,
+            "problems": list(self.problems),
             "manifest": manifest,
             "allowed_locations": [
                 "Tauri canary 进程环境（key/header 注入源）",
@@ -223,25 +237,111 @@ class CanaryRun:
             ],
             **(extra or {}),
         }
-        text = json.dumps(report, ensure_ascii=False)
-        if canary_key in text or header_value in text:
+        needles = canary_needles([canary_key, header_value, provider_b_key, provider_b_header])
+        report, leaked = redact_canaries(report, needles)
+        if leaked:
+            # A leak means the acceptance failed even if every workload ran;
+            # the recursive redaction above already removed the values from
+            # every field, including caller-supplied extras.
             report["status"] = "failed"
             report["scope"] = "partial"
             report["full_path_verified"] = False
             report["manifest"]["status"] = "failed"
             report["manifest"]["scope"] = "partial"
             report["manifest"]["full_path_verified"] = False
-            report["problems"] = ["扫描报告自身包含 canary，拒绝写盘"]
-            report["checks"] = []
-            report["legs"] = []
-            report["executed_legs"] = []
-            report["unverified_legs"] = [{"leg": key, "reason": "报告自身包含 canary"} for key in LEG_KEYS]
-            report["failed_legs"] = LEG_KEYS
+            report["problems"] = ["扫描报告包含 canary，已递归脱敏并拒绝通过"]
+        if report_contains_canaries(report, [canary_key, header_value, provider_b_key, provider_b_header]):
+            report = minimal_canary_report(hashes)
         return report
 
 
+CANARY_REDACTION = "[redacted-canary]"
+_SHA12_RE = re.compile(r"^[0-9a-f]{12}$")
+
+
+def canary_needles(values: list[str]) -> list[str]:
+    """Full canary values plus a unique prefix, longest first."""
+    needles: set[str] = set()
+    for value in values:
+        if not isinstance(value, str) or not value:
+            continue
+        needles.add(value)
+        if len(value) > 16:
+            needles.add(value[:16])
+    return sorted(needles, key=len, reverse=True)
+
+
+def _redact_canary_values(value: object, needles: list[str]) -> tuple[object, bool]:
+    if isinstance(value, str):
+        replaced = value
+        for needle in needles:
+            replaced = replaced.replace(needle, CANARY_REDACTION)
+        return replaced, replaced != value
+    if isinstance(value, list):
+        changed = False
+        items = []
+        for item in value:
+            redacted, item_changed = _redact_canary_values(item, needles)
+            items.append(redacted)
+            changed = changed or item_changed
+        return items, changed
+    if isinstance(value, dict):
+        changed = False
+        mapped = {}
+        for key, item in value.items():
+            redacted_key, key_changed = _redact_canary_values(key, needles)
+            redacted_item, item_changed = _redact_canary_values(item, needles)
+            mapped[redacted_key] = redacted_item
+            changed = changed or key_changed or item_changed
+        return mapped, changed
+    return value, False
+
+
+def redact_canaries(report: object, needles: list[str]) -> tuple[object, bool]:
+    return _redact_canary_values(report, needles)
+
+
+def report_contains_canaries(report: object, values: list[str]) -> bool:
+    text = json.dumps(report, ensure_ascii=False, default=str)
+    return any(needle in text for needle in canary_needles(values))
+
+
+def minimal_canary_report(hashes: dict) -> dict:
+    """A safe failure report with hashes/status only, never caller extras."""
+    unverified = [{"leg": key, "reason": "报告脱敏失败"} for key in LEG_KEYS]
+    generated_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    manifest = {
+        "status": "failed",
+        "scope": "partial",
+        "full_path_verified": False,
+        "required_legs": LEG_KEYS,
+        "executed_legs": [],
+        "unverified_legs": unverified,
+        "failed_legs": [],
+        "generated_at": generated_at,
+    }
+    return {
+        "generated_at": generated_at,
+        "status": "failed",
+        "scope": "partial",
+        "full_path_verified": False,
+        "canary": dict(hashes.get("provider_a") or {}),
+        "canaries": hashes,
+        "provider_b_key_sha256": ((hashes.get("provider_b") or {}).get("key_sha256")),
+        "provider_b_header_sha256": ((hashes.get("provider_b") or {}).get("header_sha256")),
+        "required_legs": LEG_KEYS,
+        "legs": [],
+        "executed_legs": [],
+        "unverified_legs": unverified,
+        "failed_legs": [],
+        "checks": [],
+        "problems": ["报告脱敏失败，拒绝写入详细内容"],
+        "manifest": manifest,
+    }
+
+
 def report_leg_keys(entries: object) -> list[str]:
-    """Normalize ``failed_legs`` (strings) and ``unverified_legs`` (dicts)."""
+    """Normalize valid leg entries for display; shape validation is separate."""
     if not isinstance(entries, list):
         return []
     keys: list[str] = []
@@ -252,64 +352,181 @@ def report_leg_keys(entries: object) -> list[str]:
     return keys
 
 
+def _string_list(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) and item for item in value)
+
+
+def _leg_list(value: object) -> bool:
+    if not isinstance(value, list):
+        return False
+    for entry in value:
+        if isinstance(entry, str) and entry:
+            continue
+        if isinstance(entry, dict) and isinstance(entry.get("leg"), str) and entry["leg"]:
+            continue
+        return False
+    return True
+
+
+def _check_valid(check: object) -> bool:
+    return (
+        isinstance(check, dict)
+        and isinstance(check.get("leg"), str)
+        and bool(check["leg"])
+        and isinstance(check.get("check"), str)
+        and bool(check["check"])
+        and isinstance(check.get("ok"), bool)
+    )
+
+
+def _leg_valid(entry: object) -> bool:
+    return (
+        isinstance(entry, dict)
+        and isinstance(entry.get("leg"), str)
+        and bool(entry["leg"])
+        and isinstance(entry.get("executed"), bool)
+        and isinstance(entry.get("ok"), bool)
+        and isinstance(entry.get("checks"), list)
+        and bool(entry["checks"])
+        and all(_check_valid(check) and check.get("leg") == entry["leg"] for check in entry["checks"])
+    )
+
+
+def _sha12_valid(value: object) -> bool:
+    return isinstance(value, str) and bool(_SHA12_RE.fullmatch(value))
+
+
+def report_shape_errors(report: object) -> list[str]:
+    """Defensive shape validation; never raises on JSON-valid malformed input."""
+    if not isinstance(report, dict):
+        return ["report: object expected"]
+    errors: list[str] = []
+    if not isinstance(report.get("status"), str):
+        errors.append("status: string expected")
+    if not isinstance(report.get("scope"), str):
+        errors.append("scope: string expected")
+    if not isinstance(report.get("full_path_verified"), bool):
+        errors.append("full_path_verified: boolean expected")
+    if not _string_list(report.get("required_legs")):
+        errors.append("required_legs: string list expected")
+    if not _string_list(report.get("executed_legs")):
+        errors.append("executed_legs: string list expected")
+    if not _string_list(report.get("failed_legs")):
+        errors.append("failed_legs: string list expected")
+    if not _leg_list(report.get("unverified_legs")):
+        errors.append("unverified_legs: leg list expected")
+    checks = report.get("checks")
+    if not isinstance(checks, list) or not all(_check_valid(check) for check in checks):
+        errors.append("checks: check list expected")
+    problems = report.get("problems")
+    if not isinstance(problems, list) or not all(isinstance(problem, str) for problem in problems):
+        errors.append("problems: string list expected")
+    legs = report.get("legs")
+    if not isinstance(legs, list) or not all(_leg_valid(leg) for leg in legs):
+        errors.append("legs: leg list expected")
+    manifest = report.get("manifest")
+    if not isinstance(manifest, dict):
+        errors.append("manifest: object expected")
+    else:
+        if not isinstance(manifest.get("status"), str):
+            errors.append("manifest.status: string expected")
+        if not isinstance(manifest.get("scope"), str):
+            errors.append("manifest.scope: string expected")
+        if not isinstance(manifest.get("full_path_verified"), bool):
+            errors.append("manifest.full_path_verified: boolean expected")
+        if not _string_list(manifest.get("required_legs")):
+            errors.append("manifest.required_legs: string list expected")
+        if not _string_list(manifest.get("executed_legs")):
+            errors.append("manifest.executed_legs: string list expected")
+        if not _string_list(manifest.get("failed_legs")):
+            errors.append("manifest.failed_legs: string list expected")
+        if not _leg_list(manifest.get("unverified_legs")):
+            errors.append("manifest.unverified_legs: leg list expected")
+    canaries = report.get("canaries")
+    if not isinstance(canaries, dict) or set(canaries) != {"provider_a", "provider_b"}:
+        errors.append("canaries: provider_a/provider_b expected")
+        canaries = None
+    else:
+        hashes: list[str] = []
+        for provider in ("provider_a", "provider_b"):
+            entry = canaries.get(provider)
+            if not isinstance(entry, dict) or set(entry) != {"key_sha256", "header_sha256"}:
+                errors.append(f"canaries.{provider}: key/header expected")
+                continue
+            if not _sha12_valid(entry.get("key_sha256")) or not _sha12_valid(entry.get("header_sha256")):
+                errors.append(f"canaries.{provider}: sha256 prefix expected")
+            hashes.extend([entry.get("key_sha256"), entry.get("header_sha256")])
+        if len(hashes) == 4 and len(set(hashes)) != 4:
+            errors.append("canaries: four distinct hashes expected")
+    legacy = report.get("canary")
+    if not isinstance(legacy, dict) or not _sha12_valid(legacy.get("key_sha256")) or not _sha12_valid(legacy.get("header_sha256")):
+        errors.append("canary: A key/header hashes expected")
+    elif isinstance(canaries, dict) and isinstance(canaries.get("provider_a"), dict):
+        if (
+            legacy.get("key_sha256") != canaries["provider_a"].get("key_sha256")
+            or legacy.get("header_sha256") != canaries["provider_a"].get("header_sha256")
+        ):
+            errors.append("canary: does not match canaries.provider_a")
+    for field, provider in (("provider_b_key_sha256", "provider_b"), ("provider_b_header_sha256", "provider_b")):
+        value = report.get(field)
+        if not _sha12_valid(value):
+            errors.append(f"{field}: sha256 prefix expected")
+        elif isinstance(canaries, dict) and isinstance(canaries.get(provider), dict):
+            expected = canaries[provider].get("key_sha256" if field.endswith("key_sha256") else "header_sha256")
+            if value != expected:
+                errors.append(f"{field}: does not match canaries.{provider}")
+    return errors
+
+
 def report_full_path_verified(report: dict | None) -> bool:
     """Fail-closed full-path predicate shared by manifest/log consumers.
 
-    True only when the canary report itself claims ``passed/full`` AND every
-    required leg is present, executed, clean, absent from failed/unverified
-    lists, and mirrored by the embedded manifest. Any missing, malformed or
-    inconsistent field returns False; consumers must not supply a permissive
-    default.
+    True only when the report is structurally valid, claims ``passed/full``,
+    has no top-level problems, every canonical leg executed cleanly, the
+    flattened checks equal the per-leg checks, the A/B canary fields are
+    complete/distinct, and the embedded manifest agrees on status, scope,
+    required and executed legs.
     """
     if not isinstance(report, dict):
+        return False
+    if report_shape_errors(report):
         return False
     if report.get("status") != "passed" or report.get("scope") != "full":
         return False
     if report.get("full_path_verified") is not True:
         return False
-    required = report.get("required_legs")
-    executed = report.get("executed_legs")
-    if not isinstance(required, list) or not required:
+    required = report["required_legs"]
+    if set(required) != set(LEG_KEYS) or len(required) != len(set(required)):
         return False
-    if not all(isinstance(key, str) and key for key in required):
+    executed = report["executed_legs"]
+    if set(executed) != set(required) or len(executed) != len(set(executed)):
         return False
-    if set(required) != set(LEG_KEYS):
+    if report["failed_legs"] or report["unverified_legs"] or report["problems"]:
         return False
-    if not isinstance(executed, list):
+    legs = report["legs"]
+    by_key = {leg["leg"]: leg for leg in legs}
+    if len(by_key) != len(legs) or set(by_key) != set(required):
         return False
-    executed_set = {key for key in executed if isinstance(key, str) and key}
-    if set(required) - executed_set:
-        return False
-    if report_leg_keys(report.get("failed_legs")):
-        return False
-    if report_leg_keys(report.get("unverified_legs")):
-        return False
-    legs = report.get("legs")
-    if not isinstance(legs, list):
-        return False
-    by_key = {leg.get("leg"): leg for leg in legs if isinstance(leg, dict)}
+    per_leg_checks: list[dict] = []
     for key in required:
-        leg = by_key.get(key)
-        if not isinstance(leg, dict):
+        leg = by_key[key]
+        if leg["executed"] is not True or leg["ok"] is not True:
             return False
-        if leg.get("executed") is not True or leg.get("ok") is not True:
-            return False
-        checks = leg.get("checks")
-        if not isinstance(checks, list) or not checks:
-            return False
-        if any(not isinstance(check, dict) or check.get("ok") is not True for check in checks):
-            return False
-    manifest = report.get("manifest")
-    if not isinstance(manifest, dict):
+        per_leg_checks.extend(leg["checks"])
+    if report["checks"] != per_leg_checks:
         return False
-    if manifest.get("status") != "passed" or manifest.get("full_path_verified") is not True:
+    manifest = report["manifest"]
+    if manifest.get("status") != "passed" or manifest.get("scope") != "full":
         return False
-    manifest_required = manifest.get("required_legs")
-    if not isinstance(manifest_required, list) or set(manifest_required) != set(required):
+    if manifest.get("full_path_verified") is not True:
         return False
-    if report_leg_keys(manifest.get("failed_legs")):
+    manifest_required = manifest["required_legs"]
+    manifest_executed = manifest["executed_legs"]
+    if set(manifest_required) != set(LEG_KEYS) or len(manifest_required) != len(set(manifest_required)):
         return False
-    if report_leg_keys(manifest.get("unverified_legs")):
+    if set(manifest_executed) != set(required) or len(manifest_executed) != len(set(manifest_executed)):
+        return False
+    if manifest["failed_legs"] or manifest["unverified_legs"]:
         return False
     return True
 
@@ -319,6 +536,7 @@ def report_summary(report: dict | None) -> dict:
     if not isinstance(report, dict):
         return {
             "status": "missing",
+            "claimed_status": "missing",
             "scope": "unverified",
             "full_path_verified": False,
             "required_legs": [],
@@ -327,19 +545,46 @@ def report_summary(report: dict | None) -> dict:
             "unverified_legs": [],
             "checks": 0,
             "problems": 0,
+            "malformed": False,
+            "errors": [],
+            "canaries": {},
         }
-    required = [key for key in report.get("required_legs") or [] if isinstance(key, str) and key]
-    executed = [key for key in report.get("executed_legs") or [] if isinstance(key, str) and key]
+    errors = report_shape_errors(report)
+    if errors:
+        return {
+            "status": "invalid",
+            "claimed_status": "invalid",
+            "scope": "partial",
+            "full_path_verified": False,
+            "required_legs": [],
+            "executed_legs": [],
+            "failed_legs": [],
+            "unverified_legs": [],
+            "checks": 0,
+            "problems": 0,
+            "malformed": True,
+            "errors": errors[:8],
+            "canaries": {},
+        }
+    full = report_full_path_verified(report)
+    claimed_status = report["status"]
+    # A contradictory report that claims passed but fails the predicate must
+    # not keep a passing summary that consumers could mistake for evidence.
+    status = "failed" if claimed_status == "passed" and not full else claimed_status
     return {
-        "status": report.get("status", "unverified"),
-        "scope": report.get("scope", "partial"),
-        "full_path_verified": report_full_path_verified(report),
-        "required_legs": required,
-        "executed_legs": executed,
-        "failed_legs": report_leg_keys(report.get("failed_legs")),
-        "unverified_legs": report_leg_keys(report.get("unverified_legs")),
-        "checks": len(report.get("checks") or []),
-        "problems": len(report.get("problems") or []),
+        "status": status,
+        "claimed_status": claimed_status,
+        "scope": report["scope"],
+        "full_path_verified": full,
+        "required_legs": list(report["required_legs"]),
+        "executed_legs": list(report["executed_legs"]),
+        "failed_legs": list(report["failed_legs"]),
+        "unverified_legs": report_leg_keys(report["unverified_legs"]),
+        "checks": len(report["checks"]),
+        "problems": len(report["problems"]),
+        "malformed": False,
+        "errors": [],
+        "canaries": report["canaries"],
     }
 
 
@@ -833,7 +1078,12 @@ def scan_file(path: pathlib.Path, needles: list[bytes]) -> list[dict]:
                 window = tail + chunk
                 for needle in needles:
                     if needle in window:
-                        hits.append({"path": str(path), "needle": needle.decode("utf-8", "replace")[:24] + "…"})
+                        hits.append(
+                            {
+                                "path": str(path),
+                                "needle_sha256": hashlib.sha256(needle).hexdigest()[:12],
+                            }
+                        )
                 tail = window[-overlap:] if overlap else b""
     except OSError as error:
         hits.append({"path": str(path), "error": str(error)[:200]})
@@ -871,7 +1121,14 @@ def scan_sqlite(path: pathlib.Path, needles: list[bytes]) -> list[dict]:
                     blob = text.encode("utf-8", "replace") if isinstance(text, str) else text
                     for needle in needles:
                         if needle in blob:
-                            hits.append({"path": str(path), "table": table, "column": column})
+                            hits.append(
+                                {
+                                    "path": str(path),
+                                    "table": table,
+                                    "column": column,
+                                    "needle_sha256": hashlib.sha256(needle).hexdigest()[:12],
+                                }
+                            )
         connection.close()
     except sqlite3.Error as error:
         hits.append({"path": str(path), "error": str(error)[:200]})
@@ -893,12 +1150,17 @@ def sqlite_events(path: pathlib.Path) -> dict:
 
 def scan_environment(pid: int | None, needles: list[bytes], forbidden_names: list[str]) -> dict:
     text = process_environment(pid)
-    found = [needle.decode("utf-8", "replace") for needle in needles if needle.decode("utf-8", "replace") in text]
+    hit_hashes = [
+        hashlib.sha256(needle).hexdigest()[:12]
+        for needle in needles
+        if needle.decode("utf-8", "replace") in text
+    ]
     forbidden = [name for name in forbidden_names if name in text]
     return {
         "pid": pid,
         "available": bool(text),
-        "canary_hits": found,
+        "canary_hits": len(hit_hashes),
+        "canary_hit_sha256": hit_hashes,
         "forbidden_names": forbidden,
         "sample_length": len(text),
     }
@@ -1882,15 +2144,16 @@ def main() -> int:
         else:
             print(f"canary data kept at {data_dir}", file=sys.stderr)
 
+    canary_values = [canary_key_a, canary_key_b, header_a, header_b]
     report = run.build_report(
         canary_key=canary_key_a,
         header_value=header_a,
+        provider_b_key=canary_key_b,
+        provider_b_header=header_b,
         runtime=runtime_info,
         tauri=tauri_info,
         python=python_info,
         extra={
-            "provider_b_key_sha256": hashlib.sha256(canary_key_b.encode()).hexdigest()[:12],
-            "provider_b_header_sha256": hashlib.sha256(header_b.encode()).hexdigest()[:12],
             "events": events_info,
             "exports": export_files,
             "child_environments": {
@@ -1902,7 +2165,26 @@ def main() -> int:
     )
     report_path = pathlib.Path(args.report)
     report_path.parent.mkdir(parents=True, exist_ok=True)
+    # Final defense in depth: sanitize every field (including extras and any
+    # future caller data) and re-validate the exact payload before writing.
+    report, leaked = redact_canaries(report, canary_needles(canary_values))
+    if leaked:
+        report["status"] = "failed"
+        report["scope"] = "partial"
+        report["full_path_verified"] = False
+        report["manifest"]["status"] = "failed"
+        report["manifest"]["scope"] = "partial"
+        report["manifest"]["full_path_verified"] = False
+        report["problems"] = ["扫描报告包含 canary，已递归脱敏并拒绝通过"]
     payload = json.dumps(report, ensure_ascii=False, indent=2)
+    if report_contains_canaries(report, canary_values):
+        report = minimal_canary_report(report.get("canaries") or {})
+        payload = json.dumps(report, ensure_ascii=False, indent=2)
+    if report_contains_canaries(report, canary_values):
+        # Never leave a raw canary (or a stale passing report) on disk.
+        report_path.unlink(missing_ok=True)
+        print("canary 报告脱敏失败，拒绝写盘并删除旧报告", file=sys.stderr)
+        return 1
     report_path.write_text(payload, encoding="utf-8")
 
     summary = {
