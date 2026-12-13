@@ -90,6 +90,31 @@ def test_word_glue_fails_but_spacing_passes() -> None:
     assert spaced_report.status == "passed"
 
 
+def test_partially_missing_line_with_high_block_overlap_is_not_text_loss() -> None:
+    source = "alpha bravo charlie delta echo foxtrot golf hotel india juliet"
+    parsed = "alpha bravo charlie delta echo foxtrot"
+    report = evaluate_fidelity(
+        [_page(parsed, [{"block_type": "body", "kind": "text", "text": parsed}])],
+        [_probe(source)],
+        {0: {"blocks": []}},
+        ["native"],
+    )
+    assert "text_loss" not in [reason for item in report.pages for reason in item.reasons]
+
+
+def test_full_sentence_loss_over_noise_budget_fails() -> None:
+    source = "alpha bravo charlie delta echo foxtrot golf hotel\nindia juliet kilo lima mike november oscar papa"
+    parsed = "alpha bravo charlie delta echo foxtrot golf hotel"
+    report = evaluate_fidelity(
+        [_page(parsed, [{"block_type": "body", "kind": "text", "text": parsed}])],
+        [_probe(source)],
+        {0: {"blocks": []}},
+        ["native"],
+    )
+    assert "text_loss" in report.pages[0].reasons
+    assert report.pages[0].missing_examples
+
+
 def test_non_table_image_body_is_not_a_body_recall_gate() -> None:
     image = "label one label two label three label four label five"
     report = evaluate_fidelity(
@@ -154,6 +179,20 @@ def test_table_text_without_kind_table_does_not_count_as_structure() -> None:
     page = _page("Model\tk\nSpiking\t1", [{"block_type": "table", "kind": "text", "text": "Model\tk\nSpiking\t1"}])
     report = evaluate_fidelity([page], [_probe("Model k Spiking 1")], {0: raw}, ["native"])
     assert "table_structure" in report.pages[0].reasons
+
+
+def test_table_caption_does_not_inflate_table_shape() -> None:
+    raw = {"blocks": [{"type": "table", "content": [{"type": "table_body", "content": "<table><tr><td>Model</td><td>k</td></tr><tr><td>Spiking</td><td>1</td></tr></table>"}]}]}
+    page = _page("Model\tk\nSpiking\t1", [{"block_type": "table_caption", "kind": "table", "text": "Model\tk\nSpiking\t1"}])
+    report = evaluate_fidelity([page], [_probe("Model k Spiking 1")], {0: raw}, ["native"])
+    assert "table_structure" in report.pages[0].reasons
+
+
+def test_table_parent_html_content_is_expected_table() -> None:
+    raw = {"blocks": [{"type": "table", "content": "<table><tr><td>Model</td><td>k</td></tr><tr><td>Spiking</td><td>1</td></tr></table>"}]}
+    page = _page("Model\tk\nSpiking\t1", [{"block_type": "table", "kind": "table", "text": "Model\tk\nSpiking\t1"}])
+    report = evaluate_fidelity([page], [_probe("Model k Spiking 1")], {0: raw}, ["native"])
+    assert report.status == "passed"
 
 
 def test_formula_block_does_not_hide_missing_body_sentence() -> None:
@@ -350,8 +389,9 @@ def text_recall(source: str, parsed: str, formula: str = "") -> float | None:
     return sum(1 for token in source_tokens if token in haystack) / len(source_tokens)
 
 
-def _missing_examples(source: str, parsed: str, formula: str) -> tuple[list[str], int]:
-    parsed_tokens = set(_tokens(parsed))
+def _missing_examples(source: str, body_texts: Sequence[str], formula: str) -> tuple[list[str], int]:
+    parsed_lines = [set(_tokens(text)) for text in body_texts if text.strip()]
+    all_parsed = set().union(*parsed_lines) if parsed_lines else set()
     formula_tokens = _tokens(formula)
     examples: list[str] = []
     total_missing = 0
@@ -359,19 +399,34 @@ def _missing_examples(source: str, parsed: str, formula: str) -> tuple[list[str]
         line_tokens = _subtract(_tokens(line), formula_tokens)
         if len(line_tokens) < 4:
             continue
-        missing = [token for token in line_tokens if token not in parsed_tokens]
+        unique = set(line_tokens)
+        missing = [token for token in line_tokens if token not in all_parsed]
+        if len(missing) / len(line_tokens) < 0.40:
+            continue
+        # A line that is mostly present in one parsed block is a reflow/OCR
+        # boundary difference, not a lost sentence.
+        best_overlap = max((len(unique & parsed) / len(unique) for parsed in parsed_lines), default=0.0)
+        if best_overlap >= 0.60:
+            continue
         total_missing += len(missing)
-        if len(missing) / len(line_tokens) >= 0.40:
-            examples.append(" ".join(missing[:8]))
+        examples.append(" ".join(missing[:8]))
     return examples[:5], total_missing
 
 
-def _expected_table_text(raw_page: Mapping[str, Any]) -> str:
+def _expected_table(raw_page: Mapping[str, Any]) -> tuple[str, bool]:
     parts: list[str] = []
+    has_html_columns = False
     for block in raw_page.get("blocks") or []:
         if not isinstance(block, Mapping) or block.get("type") not in {"image", "chart", "table"}:
             continue
-        children = [child for child in (block.get("content") or []) if isinstance(child, Mapping)]
+        content = block.get("content")
+        if block.get("type") == "table" and isinstance(content, str):
+            text = html_table_text(content)
+            if text.strip():
+                parts.append(text)
+                has_html_columns = True
+            continue
+        children = [child for child in (content or []) if isinstance(child, Mapping)]
         caption_is_table = any(
             child.get("type") in {"image_caption", "chart_caption", "table_caption"}
             and _TABLE_CAPTION.match(_plain(child.get("content")))
@@ -381,14 +436,22 @@ def _expected_table_text(raw_page: Mapping[str, Any]) -> str:
             child_type = str(child.get("type") or "")
             raw = child.get("content")
             if child_type == "table_body":
-                text = html_table_text(raw) if isinstance(raw, str) else _plain(raw)
+                if isinstance(raw, str) and "<table" in raw.lower():
+                    text = html_table_text(raw)
+                    has_html_columns = True
+                else:
+                    text = _plain(raw)
                 if text.strip():
                     parts.append(text)
             elif child_type in {"image_body", "chart_body"} and caption_is_table:
-                text = html_table_text(raw) if isinstance(raw, str) else _plain(raw)
+                if isinstance(raw, str) and "<table" in raw.lower():
+                    text = html_table_text(raw)
+                    has_html_columns = True
+                else:
+                    text = _plain(raw)
                 if text.strip() or looks_like_table_body(text):
                     parts.append(text)
-    return "\n".join(parts)
+    return "\n".join(parts), has_html_columns
 
 
 def _shape(text: str) -> tuple[int, int]:
@@ -402,7 +465,7 @@ def _page_table_shape(blocks: Sequence[Mapping[str, Any]]) -> tuple[int, int]:
     rows = 0
     columns = 0
     for block in blocks:
-        if block.get("kind") != "table":
+        if block.get("kind") != "table" or block.get("block_type") != "table":
             continue
         block_rows, block_columns = _shape(str(block.get("text") or ""))
         rows += block_rows
@@ -485,7 +548,7 @@ def evaluate_fidelity(
         ]
         body_text = "\n".join(str(block.get("text") or "") for block in body_blocks if str(block.get("text") or "").strip())
         raw = raw_by_page.get(probe.page_index) or {}
-        table_text = _expected_table_text(raw)
+        table_text, table_has_html_columns = _expected_table(raw)
         expected_rows, expected_columns = _shape(table_text)
         found_rows, found_columns = _page_table_shape(blocks)
         reasons: list[str] = []
@@ -494,9 +557,10 @@ def evaluate_fidelity(
         if boundary is not None and boundary < MIN_WORD_BOUNDARY:
             reasons.append("word_glue")
         recall = text_recall(probe.text, body_text, formula)
-        examples, missing_total = _missing_examples(probe.text, body_text, formula)
+        body_texts = [str(block.get("text") or "") for block in body_blocks if str(block.get("text") or "").strip()]
+        examples, missing_total = _missing_examples(probe.text, body_texts, formula)
         noise_budget = max(MIN_NOISE_TOKENS, int(len(_tokens(probe.text)) * NOISE_RATIO))
-        if examples or (recall is not None and recall < MIN_TEXT_RECALL and missing_total > noise_budget):
+        if examples and missing_total > noise_budget:
             reasons.append("text_loss")
 
         table_recall = None
@@ -509,7 +573,7 @@ def evaluate_fidelity(
                     reasons.append("table_loss")
         if expected_rows >= 2 and found_rows < max(1, int(expected_rows * MIN_TABLE_SHAPE)):
             reasons.append("table_structure")
-        elif expected_columns >= 2 and found_columns < 2:
+        elif table_has_html_columns and expected_columns >= 2 and found_columns < 2:
             reasons.append("table_structure")
 
         if (
@@ -555,7 +619,7 @@ def choose_fidelity_candidate(fast: Mapping[str, Any], standard: Mapping[str, An
 
 Run: `cd server && .venv/bin/python -m pytest tests/test_fidelity_metrics.py -q`
 
-Expected: PASS（8 passed）。若 `test_formula_block_does_not_hide_missing_body_sentence` 未触发，检查 `missing_examples` 与 `noise_budget`，不要放宽行级 40% 规则。
+Expected: PASS（11 passed）。若 `test_formula_block_does_not_hide_missing_body_sentence` 未触发，检查 `missing_examples` 与 `noise_budget`，不要放宽行级 40% 规则。
 
 - [ ] **Step 6: 提交**
 
@@ -838,7 +902,8 @@ Create `fixtures/expected/original_fidelity_golden.json`（片段人工选取；
     },
     "P3_deferred_feedback_category_learning.pdf": {
       "pages": [
-        {"page_index": 0, "fragments": ["PLOS ONE", "Deferred feedback effects on category learning"]}
+        {"page_index": 0, "fragments": ["PLOS ONE", "Deferred feedback effects on category learning"]},
+        {"page_index": 1, "fragments": ["COVIS assumes that people have two parallel systems of category learning"]}
       ],
       "table_cells": [],
       "gates": {"word_boundary": 0.98, "text_recall": 0.97, "table_recall": 0.98}
@@ -846,6 +911,7 @@ Create `fixtures/expected/original_fidelity_golden.json`（片段人工选取；
     "P4_podcast_driving_retention.pdf": {
       "pages": [
         {"page_index": 0, "fragments": ["PLOS One", "OPEN ACCESS"]},
+        {"page_index": 3, "fragments": ["a podcast while driving in a virtual environment that simulated either city roads"]},
         {"page_index": 8, "fragments": ["Limitations and future directions"]}
       ],
       "table_cells": [],
@@ -854,6 +920,7 @@ Create `fixtures/expected/original_fidelity_golden.json`（片段人工选取；
     "P5_vr_simulator_feedback.pdf": {
       "pages": [
         {"page_index": 0, "fragments": ["RESEARCH ARTICLE", "3D stereopsis"]},
+        {"page_index": 2, "fragments": ["Learning gains were measured in two ways"]},
         {"page_index": 5, "fragments": ["Stereo rendering"]}
       ],
       "table_cells": [],
@@ -862,6 +929,7 @@ Create `fixtures/expected/original_fidelity_golden.json`（片段人工选取；
     "P6_feedback_feedforward_scoping.pdf": {
       "pages": [
         {"page_index": 0, "fragments": ["PLOS One", "OPEN ACCESS"]},
+        {"page_index": 1, "fragments": ["Current assessment practices rely on a limited set of recurring methods"]},
         {"page_index": 8, "fragments": ["3555 records were excluded"]}
       ],
       "table_cells": [],
@@ -1300,7 +1368,7 @@ def test_fidelity_failure_keeps_old_parse_and_does_not_mark_document_failed(tmp_
 
 Run: `cd server && .venv/bin/python -m pytest tests/test_fidelity_fallback.py tests/test_fidelity_rejection.py -q`
 
-Expected: FAIL：`choose_fidelity_candidate` 已存在但 rejection 尚未改。
+Expected: `tests/test_fidelity_fallback.py` PASS（`choose_fidelity_candidate` 在 Task 1 已实现）；`tests/test_fidelity_rejection.py` FAIL，因为 `parse_document` 的 fidelity 拒绝分支和旧数据保留尚未接入。不要为了制造红基线而修改已通过的 `choose` 测试。
 
 - [ ] **Step 3: 增加原因码与 `_parse_tiered` 门禁**
 
@@ -2743,7 +2811,8 @@ describe("pdfTextLayer", () => {
     const page = { getTextContent: vi.fn().mockResolvedValue({ items: [] }) };
     const viewport = { scale: 2, width: 1224, height: 1584 };
 
-    const handle = await renderTextLayer({ TextLayer } as never, page as never, container, viewport as never);
+    const handle = renderTextLayer({ TextLayer } as never, page as never, container, viewport as never);
+    await handle.completion;
 
     expect(container.style.getPropertyValue("--scale-factor")).toBe("2");
     expect(TextLayer).toHaveBeenCalledWith({ textContentSource: { items: [] }, container, viewport });
@@ -2751,12 +2820,25 @@ describe("pdfTextLayer", () => {
     expect(layer.cancel).toHaveBeenCalledTimes(1);
   });
 
+  it("can be cancelled before render starts", async () => {
+    let resolveContent: (value: { items: never[] }) => void = () => undefined;
+    const textContent = new Promise<{ items: never[] }>((resolve) => { resolveContent = resolve; });
+    const layer = { render: vi.fn().mockResolvedValue(undefined), cancel: vi.fn() };
+    const TextLayer = vi.fn(() => layer);
+    const page = { getTextContent: vi.fn().mockReturnValue(textContent) };
+    const handle = renderTextLayer({ TextLayer } as never, page as never, document.createElement("div"), { scale: 1, width: 600, height: 800 } as never);
+    handle.cancel();
+    resolveContent({ items: [] });
+    await handle.completion;
+    expect(TextLayer).not.toHaveBeenCalled();
+  });
+
   it("propagates a layer render failure instead of swallowing it", async () => {
     const layer = { render: vi.fn().mockRejectedValue(new Error("cmap missing")), cancel: vi.fn() };
     const TextLayer = vi.fn(() => layer);
     const page = { getTextContent: vi.fn().mockResolvedValue({ items: [] }) };
     await expect(
-      renderTextLayer({ TextLayer } as never, page as never, document.createElement("div"), { scale: 1, width: 600, height: 800 } as never),
+      renderTextLayer({ TextLayer } as never, page as never, document.createElement("div"), { scale: 1, width: 600, height: 800 } as never).completion,
     ).rejects.toThrow("cmap missing");
   });
 });
@@ -2771,26 +2853,38 @@ Expected: FAIL，模块不存在。
 - [ ] **Step 3: 写 `pdfTextLayer.ts`**
 
 ```ts
-import type { PDFPageProxy, PageViewport } from "pdfjs-dist";
+import type { PDFPageProxy, PageViewport, TextLayer as PdfTextLayer } from "pdfjs-dist";
 
 export interface TextLayerHandle {
+  completion: Promise<void>;
   cancel: () => void;
 }
 
-export async function renderTextLayer(
+export function renderTextLayer(
   pdfjs: typeof import("pdfjs-dist"),
   page: PDFPageProxy,
   container: HTMLElement,
   viewport: PageViewport,
-): Promise<TextLayerHandle> {
-  container.replaceChildren();
-  container.style.setProperty("--scale-factor", String(viewport.scale));
-  container.style.width = `${viewport.width}px`;
-  container.style.height = `${viewport.height}px`;
-  const textContent = await page.getTextContent();
-  const layer = new pdfjs.TextLayer({ textContentSource: textContent, container, viewport });
-  await layer.render();
-  return { cancel: () => layer.cancel() };
+): TextLayerHandle {
+  let cancelled = false;
+  let layer: PdfTextLayer | null = null;
+  const completion = (async () => {
+    container.replaceChildren();
+    container.style.setProperty("--scale-factor", String(viewport.scale));
+    container.style.width = `${viewport.width}px`;
+    container.style.height = `${viewport.height}px`;
+    const textContent = await page.getTextContent();
+    if (cancelled) return;
+    layer = new pdfjs.TextLayer({ textContentSource: textContent, container, viewport });
+    await layer.render();
+  })();
+  return {
+    completion,
+    cancel: () => {
+      cancelled = true;
+      layer?.cancel();
+    },
+  };
 }
 ```
 
@@ -3059,6 +3153,13 @@ describe("OriginalPdfViewer", () => {
     expect(onFitWidth.mock.calls[0][0]).toBeGreaterThan(1);
   });
 
+  it("shows a visible metric error and keeps a retry action", async () => {
+    const failingDoc = { getPage: vi.fn().mockRejectedValue(new Error("size failed")) };
+    render(<OriginalPdfViewer doc={failingDoc as never} pageCount={1} pageIndex={0} zoom={1} pages={PAGES} focusEvidence={null} scrollTo={{ index: 0, token: 0 }} onFitWidth={vi.fn()} onPageChange={vi.fn()} onSelection={vi.fn()} />);
+    expect(await screen.findByText(/无法读取第 1 页尺寸/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "重试页面尺寸" })).toBeInTheDocument();
+  });
+
   it("uses rotated page metrics for placeholders and shows evidence", async () => {
     render(<OriginalPdfViewer doc={doc as never} pageCount={2} pageIndex={0} zoom={1} pages={PAGES} focusEvidence="ev_0" scrollTo={{ index: 0, token: 0 }} onFitWidth={vi.fn()} onPageChange={vi.fn()} onSelection={vi.fn()} />);
     await waitFor(() => expect(document.querySelector('[data-page-index="0"] canvas')).not.toBeNull());
@@ -3148,7 +3249,8 @@ function PageLayer({ doc, pageNumber, zoom, payload, focusEvidence, metrics, ret
       await renderTask.promise;
       if (cancelled || !textRef.current) return;
       const pdfjs = await import("pdfjs-dist");
-      textLayer = await renderTextLayer(pdfjs, page, textRef.current, viewport);
+      textLayer = renderTextLayer(pdfjs, page, textRef.current, viewport);
+      await textLayer.completion;
     })().catch((cause) => {
       if (!cancelled) setError(cause instanceof Error ? `PDF 页面渲染失败：${cause.message}` : "PDF 页面渲染失败");
     });
@@ -3213,6 +3315,8 @@ export interface OriginalPdfViewerProps {
 export function OriginalPdfViewer({ doc, pageCount, pageIndex, zoom, pages, focusEvidence, scrollTo, onFitWidth, onPageChange, onSelection }: OriginalPdfViewerProps) {
   const viewerRef = useRef<HTMLDivElement>(null);
   const [metrics, setMetrics] = useState<Map<number, PageMetrics>>(new Map());
+  const [metricsError, setMetricsError] = useState<string | null>(null);
+  const [metricsRetry, setMetricsRetry] = useState(0);
   const [viewportWidth, setViewportWidth] = useState(0);
   const fitted = useRef(false);
   const lastScrollToken = useRef(0);
@@ -3222,18 +3326,25 @@ export function OriginalPdfViewer({ doc, pageCount, pageIndex, zoom, pages, focu
 
   useEffect(() => {
     fitted.current = false;
+    setMetricsError(null);
     let cancelled = false;
     (async () => {
       const next = new Map<number, PageMetrics>();
       for (let index = 0; index < pageCount; index += 1) {
-        const page = await doc.getPage(index + 1);
-        const viewport = page.getViewport({ scale: 1 });
-        next.set(index, { width: viewport.width, height: viewport.height, rotation: viewport.rotation });
+        try {
+          const page = await doc.getPage(index + 1);
+          const viewport = page.getViewport({ scale: 1 });
+          next.set(index, { width: viewport.width, height: viewport.height, rotation: viewport.rotation });
+        } catch (cause) {
+          if (!cancelled) {
+            setMetricsError(cause instanceof Error ? `无法读取第 ${index + 1} 页尺寸：${cause.message}` : `无法读取第 ${index + 1} 页尺寸`);
+          }
+        }
       }
       if (!cancelled) setMetrics(next);
-    })().catch(() => undefined);
+    })();
     return () => { cancelled = true; };
-  }, [doc, pageCount]);
+  }, [doc, pageCount, metricsRetry]);
 
   useEffect(() => {
     const root = viewerRef.current;
@@ -3304,6 +3415,12 @@ export function OriginalPdfViewer({ doc, pageCount, pageIndex, zoom, pages, focu
 
   return (
     <div className="reader-viewer" ref={viewerRef} data-view="original" onMouseUp={onMouseUp}>
+      {metricsError ? (
+        <div className="error-block" role="alert">
+          <span>{metricsError}</span>
+          <button className="btn btn-sm" type="button" onClick={() => setMetricsRetry((value) => value + 1)}>重试页面尺寸</button>
+        </div>
+      ) : null}
       {Array.from({ length: pageCount }, (_, index) => {
         const near = Math.abs(index - pageIndex) <= RENDER_RADIUS;
         return near ? (
@@ -3456,10 +3573,10 @@ Expected: FAIL，默认仍是重排、无原文视图。
 
 - [ ] **Step 3: 增量修改 `PdfPage.tsx`**
 
-保留现有 imports、`documentInfo`、`pageQueries`、`annotation` 查询、`startParse`、`saveProgress`、深链接参数和返回链接。新增/替换：
+现有 `PdfPage.tsx` 未导入 `useQueryClient`，也没有 GET progress 查询；本任务显式新增这两个定义，现有 `saveProgress` PUT mutation、`documentInfo`、`pageQueries`、annotation 查询、深链接参数和返回链接保留。新增/替换：
 
 ```tsx
-import { useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { OriginalPdfViewer, type ReaderSelection } from "./OriginalPdfViewer";
 import { usePdfDocument } from "./usePdfDocument";
 import { evidenceMapForBlocks } from "./evidenceBinding";
@@ -3698,7 +3815,7 @@ git commit -m "feat(fidelity37): make original PDF the default without losing re
 
 - [ ] **Step 1: 写 auth helper**
 
-Create `apps/web/e2e/support.ts`:
+当前 `apps/web/e2e` 没有 auth support fixture；新增唯一 `support.ts`。若实现时已有同名 helper，则复用它并补充 handshake 读取，不再创建第二份平行 helper。`authedRequest` 只包装 handshake token，不重复现有 fixture。
 
 ```ts
 import fs from "node:fs";
@@ -3723,6 +3840,8 @@ export async function authedRequest(): Promise<APIRequestContext> {
 `tests/use` 增加剪贴板权限；beforeAll 用 `authedRequest()` 替代无认证 request（项目/导入/任务查询）。测试主体：
 
 ```ts
+import { authedRequest } from "./support";
+
 test.use({ permissions: ["clipboard-read", "clipboard-write"] });
 
 test("原文页、fit-width、翻页、缩放、复制、证据高亮与重排辅助", async ({ page }) => {

@@ -105,14 +105,14 @@
 - **解析 token**：`pages[i]` 非公式 block 的 token。
 - `word_boundary`：源英文词（≥3 字母）在解析正文中的整词召回；源词 <20 时 None。
 - `text_recall`：源 token 在解析正文中的召回；源 token <30 时 None。
-- **采样噪声**：`missing_tokens` 按源行分组；只有缺失行同时满足“缺失 ≥40% token”且“没有任何解析 block 与该行 token 重叠 ≥60%”才计入 `text_loss`。允许 `max(3, 1% 源 token)` 的噪声预算；缺失示例写入诊断，不用单一比例掩盖整句丢失。
+- **采样噪声**：`missing_tokens` 按源行分组；只有缺失行同时满足“缺失 ≥40% token”且“没有任何解析 block 与该行 token 重叠 ≥60%”才计为未解释缺失；这些未解释缺失 token 总数还必须超过 `max(3, 1% 源 token)` 噪声预算，才计入 `text_loss`。部分缺失但单块重叠 ≥60% 的行是重排/OCR 边界差异，不算整句丢失；测试覆盖该边界与真正整句丢失。缺失示例写入诊断，不用单一比例掩盖整句丢失。
 - **测试**：同页“公式 + 正文”中正文整句丢失，即使公式块存在且 recall 计算排除公式，仍必须 `text_loss`。
 
 #### 3.3.2 表格指标
 
-- 只从 `table_body` 子块或**表格图注下的** `image_body/chart_body` 提取 expected table text；普通 image/chart body 不进入正文召回，也不设阈值。
+- 只从 `table_body` 子块、`table.content` 直接为 HTML 字符串、或**表格图注下的** `image_body/chart_body` 提取 expected table text；普通 image/chart body 不进入正文召回，也不设阈值。
 - `table_recall`：expected table token 在最终页文本中的召回，阈值 ≥0.98。
-- `table_shape`：expected 来自 HTML `<tr>/<td>`；最终只统计 `kind=="table"` 的 block 的文本行/制表符列。expected 有 ≥2 列而最终 `<2` 列 → `table_structure`；纯文本 expected 无 tab 时只检查行数，不把空格猜成列。
+- `table_shape`：expected 来自 HTML `<tr>/<td>`；最终只统计 `kind=="table"` **且 `block_type=="table"`** 的 block 的文本行/制表符列，`table_caption`/`table_footnote` 虽然 `kind=table` 也不能增加行列。只有 expected 是真实 HTML cell 且 ≥2 列时，最终 `<2` 列才触发 `table_structure`；纯文本 expected 只检查行数，不把空格猜成列。
 - 快速结果无结构（caption 是表格但最终 `kind=="table"` 的文本无行列）→ `table_structure` 失败，触发一次整篇 `standard`；标准仍无结构则该样本失败。
 - 表格图注下的 `image_body` 由 `table_recall` 覆盖，不再单独设 `image_body_recall` 阈值。
 
@@ -121,7 +121,7 @@
 `parse_pdf_file`：
 
 1. 先跑 tiered；`routing.fidelity.status=="failed"` 时用同一 executor 跑一次 `_parse_tiered(force_standard=True)`。
-2. 标准结果通过或失败页更少/评分更高 → 整篇采用标准，`routing.fidelity.fallback="standard"`；否则保留标准结果作为最佳候选，但仍标记 failed。
+2. `choose_fidelity_candidate` 选择更好者：标准结果通过或失败页更少/评分更高 → 整篇采用标准，`routing.fidelity.fallback="standard"`；标准不更好时保留 fast。无论选择哪个，只要最终 fidelity 仍是 failed，都必须标记 failed，不能因“分数更高”写成通过。
 3. `parse_document` 在持久化前检查 `routing.fidelity.status`；failed → 抛 `PARSE_FIDELITY_FAILED`，**不调用 `mark_parse_failed`、不写 ParseRun/Page/Block/Evidence**。任务运行器把 step 记为 failed，diagnostics 只进 step/run；`Document.status` 保持原值，旧 succeeded run 仍是 `page_payload` 来源，原 PDF 和批注仍可读。
 4. 首次解析失败时文档保持 `imported`，页面 API 返回 NOT_PARSED，PDF 仍可阅读，可再次 reprocess。
 5. `persist_parse` 复用旧 Evidence 时增加保护：只有 `quote_raw` 规范化后与新 block 文本一致且 `quote_hash` 一致才复用；若同一确定性 ID 与不同文本冲突，拒绝覆盖并报 `EVIDENCE_ID_COLLISION`，旧数据不变。解析版本变化本身不禁止复用相同 quote。
@@ -133,12 +133,12 @@
 - 默认 `--check`：解析公开 fixtures（`P1..P6` + `spaced_two_tables.pdf`），与 `fixtures/expected/original_fidelity_golden.json` 比较；输出 `artifacts/original-fidelity-check.json`，失败退出非 0。
 - `--write-golden`：只有显式指定才更新 golden；更新前打印人工核对清单（公开 PDF 授权、页码、片段、表格 cell、parser 版本）。验收流程（Task 19）只允许 `--check`。
 - `--documents <path...>`：本机私有样本；路径必须由真实库 `documents.stored_path` 解析，输出到 `artifacts/`；不读写公开 golden。
-- golden 内容：
+- golden 内容与覆盖：
   - provenance（生成时间、命令、parser 版本、Python/平台、PDF sha256、人工核对标记）；
-  - 每篇每页人工选取的 2–5 个**正文片段**（例如 P1 第 6 页 `Table 1. Model Fit Summaries.`、`Spiking Neuron Network`、`Bayes—do not repeat current state`）；
-  - 表格 **cell 行序列**（表头行 + 至少 2 行数据；元素为 cell 文本，不依赖空格分隔）；
+  - **所有适用页都跑 fidelity 指标**；每篇人工核对**代表页**的正文片段，有表格的代表页还包含 cell 行序列（表头行 + 至少 2 行数据）；代表页必须覆盖 6 篇公开论文和 `spaced_two_tables.pdf`，不允许只给 P1/P2/P6 占位；
+  - 完整逐页 block 文本只有在实现阶段确认稳定时才保存并逐块比较；否则片段/cell 只证明代表页，不能宣称“全文精确”。当前设计不预先编造未核对的逐页文本；
   - 指标阈值（word_boundary ≥0.98、text_recall ≥0.97、table_recall ≥0.98、table rows/cols 下限）。
-- 测试不比较完整 block 文本，只比较片段、cell 序列和门禁阈值，避免非确定性全文冻结；片段/序列由人工维护，不由解析器随机抽取。
+- 测试不比较不稳定的完整 block 文本；片段/序列由人工维护，不由解析器随机抽取。公开 golden 在实现阶段从真实 PDF 人工选择并核对。
 - 私有样本只在本机 `artifacts/original-fidelity-private.json` 记录实际结果，不提交。
 
 ### 3.6 证据候选与检索
@@ -205,8 +205,8 @@
 - 缩放保持当前页位置：记录当前页顶部相对滚动容器的偏移，缩放后按新页高比例恢复滚动；翻页/深链接用显式 `scrollTo` token，观察器更新 URL 不触发强制滚动。
 - placeholder 使用缓存的实际页 viewport（含 rotation）宽高 × zoom；不同页尺寸/旋转不能固定 `800*zoom`。未知尺寸用首屏比例占位并标记 `aria-busy`。
 - canvas：`viewport = page.getViewport({scale: zoom})`；像素尺寸乘 devicePixelRatio，CSS 尺寸为 viewport 宽高；CSS 不再 `max-width:100%` 钳制。
-- textLayer：`new pdfjs.TextLayer({textContentSource, container, viewport})`，设置 `--scale-factor`；pdfjs-dist 4.10.38 已导出，不新增依赖。
-- 渲染 effect 必须有 operation/cancel 标记，卸载/改页/改缩放时 `renderTask.cancel()`、`textLayer.cancel()`，异步过期不 setState；错误显示到页级 error + 重试，不允许 `catch(()=>undefined)` 吞掉。
+- textLayer：`renderTextLayer` 启动后立即返回 `{completion, cancel}`，`cancel` 在 `getTextContent`/`render` 尚未完成时也可用；内部 `new pdfjs.TextLayer({textContentSource, container, viewport})`，设置 `--scale-factor`；pdfjs-dist 4.10.38 已导出，不新增依赖。
+- 渲染 effect 必须有 operation/cancel 标记，卸载/改页/改缩放时 `renderTask.cancel()`、`textLayer.cancel()`，异步过期不 setState；页尺寸读取逐页 try/catch，单页失败显示可见错误 + “重试页面尺寸”，其余页继续渲染，不能因一次失败整片空白；canvas/textLayer 错误显示到页级 error + 重试，不允许 `catch(()=>undefined)` 吞掉。
 - 证据层位于 canvas 之上、textLayer 之下，`pointer-events:none`；批注侧栏只列当前页，点击跳页；旧证据不在当前 page payload 时标“基于旧解析”。
 
 #### 3.10.3 选区与批注
