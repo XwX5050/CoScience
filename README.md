@@ -7,7 +7,7 @@
 - **云端边界**：云端只做模型推理；产品端仅使用用户配置的真实 API 模型，Mock/Replay 仅用于自动化测试。
 - **模型不碰引用**：模型只能返回本次调用白名单内的证据别名（E1…），页码与原文由本地证据库渲染；模型输出的 `quote/page/url` 一律被剥离并记违规。
 
-> 当前验证状态（2026-12-13 M29）：后端 **2002 passed / 9 skipped**（另有 1 项既有检索验收 `test_regressions_round7` 在本机与干净 main 基线均失败，见 §5）、前端 **245 passed** 且 build 通过、AI runtime **112 passed** 且 typecheck 通过、ruff 0 问题。前端 E2E 与 Rust 未在 M29 复跑；**真实供应商成功率仍需现场样本验证（unverified）**，性能数字不能替代真实业务成功率。详见 `docs/HANDOFF.md`。
+> 当前验证状态（2026-12-13 M29）：后端 **2004 passed / 9 skipped**（另有 1 项既有检索验收 `test_regressions_round7` 在本机与干净 main 基线均失败，见 §5）、前端 **245 passed** 且 build 通过、AI runtime **112 passed** 且 typecheck 通过、ruff 0 问题。前端 E2E 与 Rust 未在 M29 复跑；**真实供应商成功率仍需现场样本验证（unverified）**，性能数字不能替代真实业务成功率。详见 `docs/HANDOFF.md`。
 
 ## 1. 目录
 
@@ -86,9 +86,9 @@ server/.venv/bin/python scripts/serve.py --port 8765 --mode mock --data-dir .cos
 
 ```bash
 export COSCIENCE_MODE=live
-export COSCIENCE_AI_BASE_URL=http://127.0.0.1:<runtime-port>
-export COSCIENCE_AI_TOKEN=<runtime-request-token>
-export COSCIENCE_AI_CONFIG_REVISION=<runtime-config-revision>
+export COSCIENCE_AI_RUNTIME_BASE_URL=http://127.0.0.1:<runtime-port>
+export COSCIENCE_AI_RUNTIME_TOKEN=<runtime-request-token>
+export COSCIENCE_AI_RUNTIME_CONFIG_REVISION=<runtime-config-revision>
 export COSCIENCE_LLM_BASE_URL=https://your-endpoint.example/v1
 export COSCIENCE_LLM_MODEL=your-model-id
 ```
@@ -319,7 +319,7 @@ python3 scripts/run_logged.py --phase A --name backend-tests -- bash -lc "cd ser
 | R11 完整导出闸门（2026-11-24 21:26–21:34） | ruff 0 问题、后端 **166 passed**（163+3）、前端 **54 passed**（52+2 组件红测）、build 通过、E2E **21 passed**（20+1）、cargo **7**/check 通过、六问 6/6（关键词+向量）、bundle-verify passed（task complete、vector_ready=true）、manifest 390 条 / **1016 项校验 0 问题**；红基线 `run-20261124T130956-560c9de6`（3 failed） |
 | R12 版本合并/疑问续接/反链闸门（2026-11-24 23:37–23:38） | ruff 0 问题、后端 **178 passed**（含 12 项新回归）、前端 **62 passed**、build 通过、E2E **23 passed**（含合并与续接真实流程）；按本轮约定**未重建发布包**（上一轮 bundle 验证仍有效）；manifest 407 条 / **1052 项校验 0 问题**；红基线 `run-20261124T144945-37674eb0`（6 failed） |
 | R13 模板来源语义闸门（2026-11-24 16:22–16:30） | ruff 0 问题、后端 **193 passed**、前端 **62 passed**/build 通过、E2E **24 passed**（23+1 真实来源流程）；按本轮约定**不重建发布包、不改 Rust**；manifest 423 条 / **1090 项校验 0 问题**；红基线 `run-20261124T154544-bf79e5d0`、`run-20261124T155015-38b3e6bd` |
-| M29 旧内核删除闸门（2026-12-13） | ruff 0 问题、后端 **2002 passed / 9 skipped**（`test_regressions_round7` 的既有检索验收失败在干净 main 基线同样复现；`test_mineru_adapter` 构建用例在补齐 worktree venv 后通过）、前端 **245 passed**/build 通过、AI runtime **112 passed**/typecheck 通过；未重建发布包 |
+| M29 旧内核删除闸门（2026-12-13） | ruff 0 问题、后端 **2004 passed / 9 skipped**（`test_regressions_round7` 的既有检索验收失败在干净 main 基线同样复现；`test_mineru_adapter` 构建用例在补齐 worktree venv 后通过）、前端 **245 passed**/build 通过、AI runtime **112 passed**/typecheck 通过；未重建发布包 |
 | R14 文献筛选与笔记反链闸门（2026-11-25 01:28–01:39） | ruff 0 问题、后端 **204 passed**、前端 **66 passed**/build 通过、真实 sidecar E2E **25 passed**、cargo **7 passed**/check 通过、关键词与向量检索均 **6/6**；当前源码重建 sidecar/.app，bundle-verify 的真实 P2 流程、5 句摘要与 `vector_ready=true` 全部通过，新 `.app` 的 WKWebView 渲染与解析自动刷新 QA 通过；manifest 无缺失/失败里程碑，**444 条原始日志 / 1140 项校验 0 问题**，canary 0 |
 
 `fixtures/papers` 是 reportlab 生成的合成语料（`acceptance.json` 已标注 `synthetic: true`），只用于回归；设计文档 §14.3 要求的授权真实论文不在本仓库内。

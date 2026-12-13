@@ -8,7 +8,7 @@ Covers the quality-review probes:
   with a deep copy;
 - ``Setting.value_json`` may be legacy junk: startup ignores it, a save repairs
   it, only mode/base_url/model survive and a legacy api_key is removed;
-- live mode requires the full candidate configuration (URL, model and key);
+- live mode requires a valid provider URL/model and the local AI runtime;
 - a real template content change stales the associated current matrix and
   demotes verification, while PaperCards stay current for unchanged-field
   carry-over; an identical patch invalidates nothing;

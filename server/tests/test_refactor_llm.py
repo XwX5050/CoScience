@@ -271,3 +271,20 @@ def test_production_sources_have_no_legacy_provider_kernel() -> None:
         assert "Authorization" not in source, path
         assert "x-api-key" not in source, path
         assert "不是合法 JSON 对象。请只输出" not in path.read_text(encoding="utf-8"), path
+
+
+def test_live_runtime_env_docs_use_the_canonical_full_names() -> None:
+    """README, benchmark guidance and .env.example must name the variables Python reads."""
+    root = pathlib.Path(__file__).resolve().parents[2]
+    for relative in ("README.md", "scripts/benchmark.py", ".env.example"):
+        text = (root / relative).read_text(encoding="utf-8")
+        assert "COSCIENCE_AI_RUNTIME_BASE_URL" in text, relative
+        assert "COSCIENCE_AI_RUNTIME_TOKEN" in text, relative
+        assert "COSCIENCE_AI_BASE_URL" not in text, relative
+        assert "COSCIENCE_AI_TOKEN" not in text, relative
+
+    env_example = (root / ".env.example").read_text(encoding="utf-8")
+    assert "COSCIENCE_AI_RUNTIME_CONFIG_REVISION" in env_example
+    assert "COSCIENCE_LLM_API_KEY" not in env_example
+    assert "COSCIENCE_LLM_HEADERS" not in env_example
+    assert "钥匙串" in env_example

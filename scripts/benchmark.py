@@ -47,7 +47,7 @@ def live_prerequisite_problem(settings: Settings) -> str | None:
     if settings.is_mock_endpoint:
         return "live 模式指向本地 Mock 端点（llm_base_url 含 /mock/），拒绝运行并标记 unverified"
     if not settings.ai_runtime_configured:
-        return "缺少本地 AI runtime 配置（COSCIENCE_AI_BASE_URL/COSCIENCE_AI_TOKEN），真实模型未验证"
+        return "缺少本地 AI runtime 配置（COSCIENCE_AI_RUNTIME_BASE_URL/COSCIENCE_AI_RUNTIME_TOKEN），真实模型未验证"
     if not settings.llm_base_url:
         return "缺少 COSCIENCE_LLM_BASE_URL"
     if not settings.llm_model:

@@ -291,6 +291,60 @@ def test_benchmark_refuses_live_against_mock_endpoint(tmp_path: pathlib.Path) ->
     assert problem, "benchmark must refuse a mock endpoint in live mode"
 
 
+def test_live_runtime_env_uses_the_canonical_full_names(monkeypatch, tmp_path: pathlib.Path) -> None:
+    """A clean environment configures live only with COSCIENCE_AI_RUNTIME_* names."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "benchmark_module", pathlib.Path(__file__).resolve().parents[2] / "scripts" / "benchmark.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    from app.config import Settings
+
+    names = (
+        "COSCIENCE_AI_BASE_URL",
+        "COSCIENCE_AI_TOKEN",
+        "COSCIENCE_AI_CONFIG_REVISION",
+        "COSCIENCE_AI_RUNTIME_BASE_URL",
+        "COSCIENCE_AI_RUNTIME_TOKEN",
+        "COSCIENCE_AI_RUNTIME_CONFIG_REVISION",
+        "COSCIENCE_LLM_API_KEY",
+        "COSCIENCE_LLM_HEADERS",
+    )
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    base: dict[str, Any] = {
+        "mode": "live",
+        "llm_base_url": "https://api.example.com/v1",
+        "llm_model": "model-1",
+        "data_dir": tmp_path,
+        "_env_file": None,
+    }
+
+    # The short names shown by the old docs are not read by Python.
+    monkeypatch.setenv("COSCIENCE_AI_BASE_URL", "http://127.0.0.1:9911")
+    monkeypatch.setenv("COSCIENCE_AI_TOKEN", "short-token")
+    monkeypatch.setenv("COSCIENCE_AI_CONFIG_REVISION", "cfg_short")
+    short = Settings(**base)
+    assert short.ai_runtime_base_url == ""
+    assert short.live_configured is False
+    assert module.live_prerequisite_problem(short)
+
+    for name in ("COSCIENCE_AI_BASE_URL", "COSCIENCE_AI_TOKEN", "COSCIENCE_AI_CONFIG_REVISION"):
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("COSCIENCE_AI_RUNTIME_BASE_URL", "http://127.0.0.1:9911")
+    monkeypatch.setenv("COSCIENCE_AI_RUNTIME_TOKEN", "runtime-token")
+    monkeypatch.setenv("COSCIENCE_AI_RUNTIME_CONFIG_REVISION", "cfg_full")
+    full = Settings(**base)
+    assert full.ai_runtime_base_url == "http://127.0.0.1:9911"
+    assert full.ai_runtime_token == "runtime-token"
+    assert full.ai_runtime_config_revision == "cfg_full"
+    assert full.live_configured is True
+    assert module.live_prerequisite_problem(full) is None
+
+
 # --------------------------------------------------------------------------
 # 5. cancellation / deadline / startup recovery
 # --------------------------------------------------------------------------
