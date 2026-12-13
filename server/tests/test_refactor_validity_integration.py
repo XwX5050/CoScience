@@ -10,7 +10,7 @@ model made an otherwise identical rerun look stale.
 These tests lock the unified contract:
 
 - ``validity_key`` is computed from the CURRENT stage fingerprint (current
-  SYSTEM_PROMPT + current stage schema + explicit extraction/logic version),
+  generation-contract prompt + current stage schema + explicit extraction/logic version),
   the CURRENT configured request model and the live research-profile hash;
 - the supplier response model id and prompt hash stay provenance columns only;
 - legacy projects without a ``ResearchProfile`` row use the same Project-field

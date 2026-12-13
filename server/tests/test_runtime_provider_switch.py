@@ -164,7 +164,6 @@ async def test_provider_hot_apply_works_without_any_key(tmp_path) -> None:
         view = await http.get("/api/v1/settings")
 
         assert response.status_code == 200, response.text
-        assert settings.llm_api_key == ""
         assert isinstance(app.state.ai_client, HttpAiRuntimeClient)
         assert app.state.gateway.ai_client is app.state.ai_client
         live = await app.state.gateway.complete_structured(
@@ -249,7 +248,6 @@ async def test_live_only_desktop_starts_with_real_configuration_instead_of_mock(
         log_dir=tmp_path / "logs",
         llm_base_url="https://api.deepseek.com",
         llm_model="deepseek-flash",
-        llm_api_key="",
     )
     app = create_app(settings, token="review-token")
     assert settings.mode == "live"
@@ -261,9 +259,13 @@ async def test_live_only_desktop_starts_with_real_configuration_instead_of_mock(
     assert body["mode"] == "live"
     assert body["live_configured"] is False
     assert body["ai_runtime"]["status"] == "degraded"
+    with app.state.db.session() as session:
+        session.add(Project(id="p-live-only", name="项目"))
     with pytest.raises(CoScienceError) as excinfo:
-        app.state.gateway.resolve_target()
-    assert excinfo.value.code == "MODEL_AUTH_FAILED"
+        await app.state.gateway.complete_structured(
+            "query_rewrite", {"question": "feedback"}, alias_map={}, project_id="p-live-only"
+        )
+    assert excinfo.value.code == "SIDECAR_UNAVAILABLE"
 
 
 async def test_persisted_live_restart_without_config_never_falls_back_to_mock(
@@ -279,7 +281,6 @@ async def test_persisted_live_restart_without_config_never_falls_back_to_mock(
         log_dir=tmp_path / "logs",
         llm_base_url="https://provider.example/v1",
         llm_model="live-model",
-        llm_api_key="",
         ai_runtime_base_url="",
         ai_runtime_token="",
     )
@@ -331,7 +332,6 @@ async def test_live_only_desktop_rejects_mock_hot_apply(tmp_path) -> None:
         log_dir=tmp_path / "logs",
         llm_base_url="https://api.deepseek.com",
         llm_model="deepseek-flash",
-        llm_api_key="",
         ai_runtime_base_url="http://127.0.0.1:43210",
         ai_runtime_token="runtime-token",
     )

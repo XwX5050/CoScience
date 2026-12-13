@@ -149,11 +149,9 @@ def live_settings(
     values: dict[str, Any] = {
         "mode": "live",
         "llm_base_url": provider_url,
-        "llm_api_key": "test-key",
         "llm_model": "fake-model",
         "llm_protocol": "openai-chat",
         "llm_timeout_seconds": timeout,
-        "llm_stream_enabled": True,
         "data_dir": tmp_path,
         "log_dir": tmp_path / "logs",
         "mock_stub_enabled": False,

@@ -12,8 +12,7 @@ Covers:
   artifact is NOT_FOUND instead of 200/500;
 - a soft-deleted document hides its report from BOTH POST and GET (404);
 - a non-string focus is VALIDATION_FAILED (422);
-- material/report timestamps use the shared UTC serializer;
-- ``services.materials`` re-exports SYSTEM_PROMPT.
+- material/report timestamps use the shared UTC serializer.
 """
 
 from __future__ import annotations
@@ -415,7 +414,7 @@ def test_explicit_null_focus_is_treated_as_default(client: httpx.Client, live_se
 
 
 # ---------------------------------------------------------------------------
-# 6) shared UTC serializer and SYSTEM_PROMPT re-export
+# 6) shared UTC serializer
 # ---------------------------------------------------------------------------
 
 
@@ -439,10 +438,3 @@ def test_materials_and_report_timestamps_are_utc_z(client: httpx.Client, live_se
     assert restored_report.status_code == 200, restored_report.text
     created_at = restored_report.json()["created_at"]
     assert isinstance(created_at, str) and created_at.endswith("Z"), created_at
-
-
-def test_materials_module_reexports_system_prompt() -> None:
-    from app.llm.gateway import SYSTEM_PROMPT as GATEWAY_SYSTEM_PROMPT
-    from app.services import materials
-
-    assert materials.SYSTEM_PROMPT == GATEWAY_SYSTEM_PROMPT

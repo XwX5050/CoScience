@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session
 
 from ..config import Settings
 from ..db import Database
-from ..llm.gateway import SYSTEM_PROMPT, ModelGateway
+from ..llm.gateway import ModelGateway
 from .materials_reports import artifacts as _artifacts
 from .materials_reports import identity as _identity
 from .materials_reports import materials_generation as _materials_generation
@@ -37,7 +37,6 @@ __all__ = [
     "MATERIALS_LOGIC_VERSION",
     "RELEVANCE_LEVELS",
     "REPORT_LOGIC_VERSION",
-    "SYSTEM_PROMPT",
     "artifact_content",
     "current_materials",
     "current_report",

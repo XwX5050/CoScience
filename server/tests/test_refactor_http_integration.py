@@ -217,7 +217,6 @@ def test_stub_gating_follows_persisted_runtime_mode(tmp_path: pathlib.Path) -> N
         data_dir=tmp_path / "data",
         log_dir=tmp_path / "logs",
         llm_base_url="http://127.0.0.1:9/v1",
-        llm_api_key="test-key",
         llm_model="test-model",
     )
     db = Database(settings)
@@ -253,7 +252,6 @@ def _live_app(tmp_path: pathlib.Path):
         data_dir=tmp_path / "data",
         log_dir=tmp_path / "logs",
         llm_base_url="http://127.0.0.1:9/v1",
-        llm_api_key="test-key",
         llm_model="test-model",
     )
     return create_app(settings, token="disabled-mock-token")

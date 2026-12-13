@@ -156,7 +156,7 @@ def make_env(tmp_path) -> tuple[Settings, Database]:
         data_dir=tmp_path / "data",
         log_dir=tmp_path / "logs",
         llm_model="requested-model",
-        llm_api_key="sk-secret-canary-key",
+        ai_runtime_token="sk-secret-canary-key",
         llm_max_output_tokens=4000,
     ).model_copy(
         update={

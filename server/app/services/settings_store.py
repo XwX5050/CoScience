@@ -1,8 +1,9 @@
 """Persistence for non-sensitive runtime model settings.
 
-Only mode/base_url/model are stored in SQLite. API keys live exclusively in the
-OS keychain (desktop) or the process environment (browser dev); they are never
-written to this table, logs, exports or the WebView.
+Only mode/base_url/model are stored in SQLite. Provider API keys and custom
+authorization headers live exclusively in the OS keychain and the local AI
+runtime process; they are never written to this table, logs, exports or the
+WebView.
 """
 
 from __future__ import annotations
@@ -185,15 +186,18 @@ def ensure_transition_supported(
         if not candidate_model.strip():
             raise CoScienceError("MODEL_AUTH_FAILED", message="未配置模型名称（llm_model），无法启用 live 模式。")
         runtime_url = candidate.ai_runtime_base_url if isinstance(candidate.ai_runtime_base_url, str) else ""
-        if runtime_url.strip():
-            try:
-                normalize_base_url(runtime_url)
-            except CoScienceError as error:
-                raise CoScienceError("MODEL_AUTH_FAILED", message=f"本地 AI runtime 地址不可用：{error.message}") from error
-            if candidate.ai_runtime_is_mock:
-                raise CoScienceError("MODEL_AUTH_FAILED", message="live 模式不能指向本地 Mock runtime。")
-        candidate_key = candidate.llm_api_key if isinstance(candidate.llm_api_key, str) else ""
-        if not candidate.ai_runtime_configured and not candidate_key.strip():
+        if not runtime_url.strip():
+            raise CoScienceError(
+                "MODEL_AUTH_FAILED",
+                message="未配置本地 AI runtime（地址与请求令牌），无法启用 live 模式。",
+            )
+        try:
+            normalize_base_url(runtime_url)
+        except CoScienceError as error:
+            raise CoScienceError("MODEL_AUTH_FAILED", message=f"本地 AI runtime 地址不可用：{error.message}") from error
+        if candidate.ai_runtime_is_mock:
+            raise CoScienceError("MODEL_AUTH_FAILED", message="live 模式不能指向本地 Mock runtime。")
+        if not candidate.ai_runtime_configured:
             raise CoScienceError(
                 "MODEL_AUTH_FAILED",
                 message="未配置本地 AI runtime（地址与请求令牌），无法启用 live 模式。",

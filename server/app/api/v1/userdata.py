@@ -157,10 +157,10 @@ async def _sync_runtime(request: Request) -> None:
 @router.put("/settings")
 async def put_settings(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
     settings = settings_for(request)
-    if any(key in payload for key in ("api_key", "llm_api_key")):
+    if any(key == "api_key" or str(key).endswith("api_key") for key in payload):
         raise CoScienceError(
             "VALIDATION_FAILED",
-            message="API Key 不能通过设置接口保存；桌面版写入系统钥匙串，浏览器开发模式使用环境变量。",
+            message="API Key 不能通过设置接口保存；供应商密钥由桌面系统钥匙串与本地 AI runtime 管理。",
         )
     mode = payload.get("mode")
     base_url = payload.get("llm_base_url")

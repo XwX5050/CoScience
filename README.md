@@ -7,7 +7,7 @@
 - **云端边界**：云端只做模型推理；产品端仅使用用户配置的真实 API 模型，Mock/Replay 仅用于自动化测试。
 - **模型不碰引用**：模型只能返回本次调用白名单内的证据别名（E1…），页码与原文由本地证据库渲染；模型输出的 `quote/page/url` 一律被剥离并记违规。
 
-> 当前验证状态：后端 1134 项、前端 165 项、Rust 30 项、Chromium E2E 29 项通过，onedir 包内工作流通过；**真实供应商成功率仍需现场样本验证（unverified）**，性能数字不能替代真实业务成功率。详见 `docs/HANDOFF.md`。
+> 当前验证状态（2026-12-13 M29）：后端 **2002 passed / 9 skipped**（另有 1 项既有检索验收 `test_regressions_round7` 在本机与干净 main 基线均失败，见 §5）、前端 **245 passed** 且 build 通过、AI runtime **112 passed** 且 typecheck 通过、ruff 0 问题。前端 E2E 与 Rust 未在 M29 复跑；**真实供应商成功率仍需现场样本验证（unverified）**，性能数字不能替代真实业务成功率。详见 `docs/HANDOFF.md`。
 
 ## 1. 目录
 
@@ -31,9 +31,10 @@ server                   FastAPI + SQLAlchemy + SQLite(WAL/FTS5) sidecar
                          chat / chat_scope、tasks / task_verify、templates / validity、
                          evidence、views、events、numeric、merge、tags、userdata、
                          settings_store
-  app/llm                OpenAI 兼容 / OpenAI Responses / Anthropic / Replay 适配器、
-                         ModelGateway、transport 与调用账本；Mock 响应生成见
-                         mock_responses，/mock/v1 stub 在 app/api/mock_stub.py
+  app/llm                ModelGateway（契约委托、并发、期限与调用账本）、smalltalk
+                         路由与 Mock 响应生成；provider HTTP/SSE 由本地 AI runtime
+                         承担，Python 不持有适配器或供应商密钥；/mock/v1 测试 stub
+                         在 app/api/mock_stub.py
   app/parsing            MinerU 本地版面解析 → Page/Block/Evidence、pdf_layout /
                          pdf_geometry / pdf_metadata / pdf_sources、pool.py（受限进程池）
   app/workers            预留包（当前为空）；任务调度在 services/tasks.py
@@ -80,21 +81,27 @@ server/.venv/bin/python scripts/serve.py --port 8765 --mode mock --data-dir .cos
 
 桌面产品只使用真实 API 模型，必须有密钥；没有密钥时仍可用项目、PDF 解析与本地检索，但模型调用会明确报错，不会回退 Mock。浏览器开发模式可使用 Mock 做离线测试。
 
+桌面版由 Tauri 从系统钥匙串读取供应商密钥并启动本地 AI runtime；Python sidecar
+只接收 loopback runtime 地址、请求 token 与非密钥模型元数据：
+
 ```bash
 export COSCIENCE_MODE=live
+export COSCIENCE_AI_BASE_URL=http://127.0.0.1:<runtime-port>
+export COSCIENCE_AI_TOKEN=<runtime-request-token>
+export COSCIENCE_AI_CONFIG_REVISION=<runtime-config-revision>
 export COSCIENCE_LLM_BASE_URL=https://your-endpoint.example/v1
-export COSCIENCE_LLM_API_KEY=...      # 桌面版由系统钥匙串读取并仅注入子进程
 export COSCIENCE_LLM_MODEL=your-model-id
-corepack pnpm dev
 ```
 
-密钥不会写入 SQLite、日志、导出或错误报告（`scripts/verify_logs.py` 会做 canary 扫描）。
+浏览器开发模式仅支持 Mock/Replay（`pnpm dev` 会拒绝 live）。密钥只存在于
+Tauri 钥匙串、Tauri 进程内存与 AI runtime 进程内存，不写入 Python 环境变量、
+SQLite、日志、导出或错误报告（`scripts/verify_logs.py` 会做 canary 扫描）。
 
 ### 桌面多供应商与协议
 
 - 桌面“设置 → 模型供应商”在本地保存多个供应商及模型档案；Kimi 官方 API（`https://api.moonshot.cn/v1`）与 Kimi Coding Plan（`https://api.kimi.com/coding/v1`）是独立配置，不共享计费或模型列表。
 - 支持 `openai-chat`、`openai-responses` 与 `anthropic` 三种协议；激活某个供应商和模型后，Tauri 通过认证 loopback 将完整运行配置热应用到当前 sidecar，只有未就绪或传输失败才回退重启，不再因保存配置而整页刷新。
-- OpenCode `headers` 以字符串值 JSON 对象保存，支持 `{env:VARIABLE_NAME}` 与 `{file:path/to/file}`，由本地运行时解析后通过 `COSCIENCE_LLM_HEADERS` 注入；OpenCode Go 可配置稳定的 `x-opencode-session`。
+- OpenCode `headers` 以字符串值 JSON 对象保存，支持 `{env:VARIABLE_NAME}` 与 `{file:path/to/file}`，由本地 AI runtime 解析并直接附加到 provider 请求；Python 不再接收或转发自定义 header。OpenCode Go 可配置稳定的 `x-opencode-session`。
 - 每个供应商的 API Key 分别存入系统钥匙串，密钥不回显、不进入供应商 JSON、SQLite、日志或导出。非敏感设置文件保持 0600 权限。
 
 ## 3. 验收命令（与设计文档附录 B 对应）
@@ -122,7 +129,7 @@ python3 scripts/run_logged.py --phase A --name backend-tests -- bash -lc "cd ser
 ## 4. 已实现的验收要点
 
 - **对话首页**：`/home` 为唯一入口；输入框自动聚焦；`Enter` 发送、`Shift+Enter` 换行、IME 组合态与 `keyCode 229` 不发送（单测 + E2E）。
-- **六篇精读**：一次任务 6 篇解析 + 6 次单篇调用 + 1 次矩阵调用；每篇严格 5 个 slot；30 条摘要断言；6×8=48 个单元格。
+- **六篇精读（分组口径）**：一次任务 6 篇解析；每篇 5 个契约分组调用（summary 1 + fields 3 + template 1，默认模板无依赖组），共 30 组；矩阵按 6 篇 × 8 维分组为 4 个 cell 组 + 2 个差异组，共 6 组；不存在整卡或一次 48 格矩阵请求。每篇严格 5 个 slot；30 条摘要断言；6×8=48 个单元格。
 - **差异组**：独立对象，双侧必须来自不同论文且各有证据；单边或不可比自动降级为 `insufficient_evidence`。
 - **证据回跳**：Evidence ID 形如 `EV-{proj}-{doc}-{parser}-{page}-{block}-{hash10}`；页码/bbox 由本地记录渲染；未知 ID 显示“引用失效”，不生成假链接。
 - **检索**：FTS5 trigram + 章节加权 + 按论文配额；1–2 字中文与三字无命中时回退受限 `LIKE`（已单测/集成覆盖），DOI/数字/英文缩写走精确匹配路径。
@@ -139,7 +146,7 @@ python3 scripts/run_logged.py --phase A --name backend-tests -- bash -lc "cd ser
 - **矩阵完整性**：每个单元格建立真实 `Claim` + `EvidenceLink`，`views.py` 的 `evidence_ids` 不再恒为空；差异 side 的证据按 `document_id` 过滤，跨论文证据被丢弃并使该组降级为 `insufficient_evidence`；`consistent/complementary` 不再计入真实差异，只有 `genuine_difference/conflict` 满足验收。
 - **完成门槛**：任务 `complete` 需摘要 5 句全部合格、矩阵覆盖全部论文×8 维度、至少 2 组双边真实差异；卡片重跑会使矩阵与 verify 产物失效并强制重算；单篇 analyze 只跑 parse+card，不强制生成矩阵。
 - **桌面可用性**：加入 CORS 与 OPTIONS 预检（允许 `tauri://localhost`、`http://tauri.localhost`），预检不再被握手 token 拦截；Tauri 以 `/ready` 判定就绪，启动前探测端口占用并顺延端口，失败时通过 `get_sidecar_status` 在前端显示可重试横幅。
-- **live/mock 隔离**：删除了 live 模式下静默改写 `/mock/v1` 的逻辑；mock 固定走本地 stub，live 固定使用配置端点与 `Authorization: Bearer`，并拒绝指向 Mock 的 live 配置；`scripts/benchmark.py --mode live` 在检测到 Mock 端点时拒绝执行（exit 2，`real_model_verified=false`，产物 `artifacts/benchmark-live.json`）。
+- **live/mock 隔离**：mock/replay 由 `FakeAiRuntimeClient` 直接调用 Mock 构建器或回放 fixture；live 固定使用 loopback AI runtime，传输失败只呈报错误或 degraded，绝不回退 mock。Python 不保留 provider 适配器/HTTP/SSE 路径，也不再读取供应商密钥。`scripts/benchmark.py --mode live` 在缺少 runtime 配置或指向 Mock 时拒绝执行（exit 2，`real_model_verified=false`，产物 `artifacts/benchmark-live.json`）。
 - **取消与超时**：turn/task 取消会真正中断在途 HTTP（cancellation event 与请求竞速），已取消的 step/message 不会被晚到的成功结果覆盖；deadline 在信号量之后、HTTP 发起前复检，HTTP 超时取剩余预算；启动时把遗留 `streaming` 消息与 `running` turn 标为 `interrupted`。
 
 ## 4.2 第三轮 P0 修复（2026-11-24）
@@ -148,7 +155,7 @@ python3 scripts/run_logged.py --phase A --name backend-tests -- bash -lc "cd ser
 - **旋转页阅读顺序**：不再整行反转/降级，而是按字符矩阵投影重建文本行（`_lines_from_chars`），90/180/270 度的中英文两行文本均可读且顺序正确；bbox 用原始 PDF 的 PDFium 渲染墨迹做数值比对（0/90/180/270 全部通过），高亮坐标对应原始显示空间。
 - **差异验收与完成门槛解耦**：任务 complete 只要求摘要结构、矩阵覆盖、引用归属/完整性；示例包的“≥2 组真实差异”改为 `acceptance.require_genuine_differences` 配置项，未配置时一致性/互补/不可比也可 complete。UI 在真实差异不足 2 组时标注“示例包差异验收未满足”，但不会伪造冲突。单边与跨论文差异仍被降级/丢弃。
 - **会话分支与隔离**：分支接口校验父会话与分支点消息归属，继承项目与 scope，复制到该消息为止的上下文（新消息 ID，共享 Evidence，不复制 PDF）；全局会话不再改绑项目，跨项目 turn 返回 409；新增 `GET /conversations/{id}/turns?status=running`，前端刷新后可恢复当前 running turn 并停止，只有当前 `run_id` 的消息终态才清除运行状态。
-- **桌面模型配置**：设置页可编辑 base_url/model/模式，API Key 仅写系统钥匙串（非敏感配置写入 0600 设置文件），保存后 sidecar 重启并重新注入环境变量；密钥不回显、不进 SQLite/日志/导出。live 无 Key 或指向 Mock 端点会被拒绝；回环请求 `trust_env=False`，不受系统代理影响。
+- **桌面模型配置**：设置页可编辑 base_url/model/模式，API Key 仅写系统钥匙串（非敏感配置写入 0600 设置文件），激活后通过认证 loopback 热应用到本地 AI runtime；sidecar 只接收 runtime 地址、请求 token 与非密钥元数据。密钥不回显、不进 Python 环境变量/SQLite/日志/导出。live 缺少 runtime 配置或指向 Mock 会被拒绝；回环请求 `trust_env=False`，不受系统代理影响。
 - **SSE 断线恢复**：客户端保存最后 `event.seq`（按项目持久化到 sessionStorage），断线后指数退避重连并从 cursor 续传、按 id 去重；重连后重新拉取 bootstrap/任务快照做对账，事件只负责增量，任务状态栏不再靠秒级轮询。
 
 ## 4.3 第四轮 P0 修复（2026-11-24）
@@ -274,6 +281,14 @@ python3 scripts/run_logged.py --phase A --name backend-tests -- bash -lc "cd ser
 - **材料相关度**：高/中/低相关度使用显式枚举；历史未评级材料保持 `unrated`，不会被误当作低相关度参与筛选。
 - **测试审查**：真实 sidecar E2E 先证明生产链路可用，再修正两处测试代码问题——静态 mock 未随保存状态更新反链、旧选择器与当前 aria-label 不一致；未借修复之名改动生产行为或放宽断言。
 
+## 4.15 第十五轮：统一 AI runtime 与旧内核删除（2026-12-13）
+
+- **单一生成内核**：query rewrite、chat/understanding、card、matrix、materials、report 全部经 `GenerationContract`（`tool_v1`/`agent_v1`/`text_v1`）交给本地 AI runtime；Python 只负责检索、契约与 schema、证据/领域校验、任务检查点、账本与持久化。
+- **旧内核删除**：`app/llm/adapters.py`、`transport.py`、provider streaming、旧 `SYSTEM_PROMPT`、旧 JSON 修复与 gateway 的 provider 路由/超时/HTTP 调用全部移除。保留的 `ModelGateway.complete_json/complete_text` 只按契约委托，不再包含任何 JSON 修复或 provider 传输；`ModelGateway` 不 import `adapters`/`transport`/`streaming`。
+- **密钥边界**：删除 `Settings.llm_api_key`、`llm_headers` 与 provider streaming 设置；`live_configured` 只取决于 loopback runtime 地址/请求 token/模型元数据。设置接口继续拒绝 `api_key`/`headers`/`llm_api_key` 类 payload；SQLite、日志、导出与 WebView 不持有供应商密钥。
+- **Mock/Replay 定位**：仅由 `FakeAiRuntimeClient` 直接调用 `mock_responses` 或回放 fixture，供单测、E2E 与基准离线运行；它不是生产回退，live 传输失败不会落到 mock。
+- **测试与验收口径**：provider 协议/SSE/header/timeout 断言迁入 AI runtime 契约测试；Python 侧保留账本、期限/取消、Mock 保真与无旧路径审计。`fixtures/expected/acceptance.json` 增加八阶段固定契约版本与六篇默认模板的分组期望（卡片 30 组、矩阵 6 组），不再使用“一次矩阵调用”的旧口径。
+
 ## 5. 验证结果（本轮实际运行）
 
 | 项目 | 结果 |
@@ -304,6 +319,7 @@ python3 scripts/run_logged.py --phase A --name backend-tests -- bash -lc "cd ser
 | R11 完整导出闸门（2026-11-24 21:26–21:34） | ruff 0 问题、后端 **166 passed**（163+3）、前端 **54 passed**（52+2 组件红测）、build 通过、E2E **21 passed**（20+1）、cargo **7**/check 通过、六问 6/6（关键词+向量）、bundle-verify passed（task complete、vector_ready=true）、manifest 390 条 / **1016 项校验 0 问题**；红基线 `run-20261124T130956-560c9de6`（3 failed） |
 | R12 版本合并/疑问续接/反链闸门（2026-11-24 23:37–23:38） | ruff 0 问题、后端 **178 passed**（含 12 项新回归）、前端 **62 passed**、build 通过、E2E **23 passed**（含合并与续接真实流程）；按本轮约定**未重建发布包**（上一轮 bundle 验证仍有效）；manifest 407 条 / **1052 项校验 0 问题**；红基线 `run-20261124T144945-37674eb0`（6 failed） |
 | R13 模板来源语义闸门（2026-11-24 16:22–16:30） | ruff 0 问题、后端 **193 passed**、前端 **62 passed**/build 通过、E2E **24 passed**（23+1 真实来源流程）；按本轮约定**不重建发布包、不改 Rust**；manifest 423 条 / **1090 项校验 0 问题**；红基线 `run-20261124T154544-bf79e5d0`、`run-20261124T155015-38b3e6bd` |
+| M29 旧内核删除闸门（2026-12-13） | ruff 0 问题、后端 **2002 passed / 9 skipped**（`test_regressions_round7` 的既有检索验收失败在干净 main 基线同样复现；`test_mineru_adapter` 构建用例在补齐 worktree venv 后通过）、前端 **245 passed**/build 通过、AI runtime **112 passed**/typecheck 通过；未重建发布包 |
 | R14 文献筛选与笔记反链闸门（2026-11-25 01:28–01:39） | ruff 0 问题、后端 **204 passed**、前端 **66 passed**/build 通过、真实 sidecar E2E **25 passed**、cargo **7 passed**/check 通过、关键词与向量检索均 **6/6**；当前源码重建 sidecar/.app，bundle-verify 的真实 P2 流程、5 句摘要与 `vector_ready=true` 全部通过，新 `.app` 的 WKWebView 渲染与解析自动刷新 QA 通过；manifest 无缺失/失败里程碑，**444 条原始日志 / 1140 项校验 0 问题**，canary 0 |
 
 `fixtures/papers` 是 reportlab 生成的合成语料（`acceptance.json` 已标注 `synthetic: true`），只用于回归；设计文档 §14.3 要求的授权真实论文不在本仓库内。
