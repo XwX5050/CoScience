@@ -12,8 +12,11 @@ from __future__ import annotations
 import http.client
 import importlib.util
 import json
+import os
 import pathlib
+import signal
 import sqlite3
+import subprocess
 import sys
 
 import pytest
@@ -52,12 +55,29 @@ A_HEADER = "hdr-coscience-canary-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 B_HEADER = "hdr-coscience-canary-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
 
-def _mark_all_clean(run) -> None:
+def _clean_cleanup() -> dict:
+    return {
+        "tracked": [4242, 4243],
+        "groups": {"4242": 4242, "4243": 4243},
+        "remaining": [],
+        "clean": True,
+        "app_pid": 4200,
+        "app_exit_code": 0,
+        "killed_by_harness": False,
+    }
+
+
+def _mark_all_clean(run, *, cleanup: bool = True) -> None:
     for key in canary.LEG_KEYS:
         run.check(key, f"{key}_ok", True, "clean")
+    if cleanup:
+        canary.record_cleanup(run, _clean_cleanup())
 
 
-def _build_report(run, extra: dict | None = None) -> dict:
+def _build_report(run, extra: dict | None = None, *, include_cleanup: bool = True) -> dict:
+    merged: dict = {"process_cleanup": _clean_cleanup()} if include_cleanup else {}
+    if extra:
+        merged.update(extra)
     return run.build_report(
         canary_key=A_KEY,
         header_value=A_HEADER,
@@ -66,7 +86,7 @@ def _build_report(run, extra: dict | None = None) -> dict:
         runtime=_runtime_stub(),
         tauri=_tauri_stub(),
         python=_python_stub(),
-        extra=extra,
+        extra=merged,
     )
 
 
@@ -641,3 +661,429 @@ def test_faux_provider_records_auth_header_and_tool_arguments() -> None:
         assert json.loads(arguments) == {"keywords": ["canary", "audit"]}
     finally:
         provider.stop()
+
+
+def test_tracked_sidecar_pids_accumulate_across_restarts() -> None:
+    tracked: dict[str, set[int]] = {}
+    canary.track_sidecar_pids(tracked, {"pids": {"python": 10, "runtime": 11}})
+    canary.track_sidecar_pids(tracked, {"pids": {"python": 20, "runtime": 21}})
+    canary.track_sidecar_pids(tracked, {"pids": None})
+    canary.track_sidecar_pids(tracked, {"pids": {"python": None, "runtime": "22"}})
+    canary.track_sidecar_pids(tracked, {"pids": {"python": 0, "runtime": 1}})
+    canary.track_sidecar_pids(tracked, None)
+
+    assert tracked == {"python": {10, 20}, "runtime": {11, 21}}
+
+
+def test_descendant_pids_follows_the_parent_chain_only() -> None:
+    table = {
+        1: (0, 1),
+        100: (1, 100),
+        101: (100, 101),
+        102: (100, 102),
+        103: (101, 101),
+        999: (1, 999),
+    }
+
+    assert canary.descendant_pids(100, table) == [101, 102, 103]
+    assert canary.descendant_pids(101, table) == [103]
+    assert canary.descendant_pids(999, table) == []
+
+
+def test_process_state_reports_running_and_gone() -> None:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True
+    )
+    try:
+        assert canary.process_state(process.pid) == "running"
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+
+    assert canary.process_state(process.pid) == "gone"
+
+
+def test_cleanup_sidecars_never_targets_its_own_process() -> None:
+    cleanup = canary.cleanup_sidecars([os.getpid(), 1, 0], wait=0)
+
+    assert cleanup["tracked"] == []
+    assert cleanup["remaining"] == []
+    assert cleanup["clean"] is True
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+def test_cleanup_sidecars_kills_every_tracked_group() -> None:
+    script = (
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "print(child.pid, flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    shell = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        child_pid = int(shell.stdout.readline().strip())
+        assert canary.process_state(shell.pid) == "running"
+        assert canary.process_state(child_pid) == "running"
+        assert child_pid in canary.descendant_pids(shell.pid)
+
+        cleanup = canary.cleanup_sidecars([shell.pid, child_pid], wait=5)
+
+        assert cleanup["clean"] is True
+        assert cleanup["remaining"] == []
+        assert cleanup["tracked"] == sorted([shell.pid, child_pid])
+        # The shell is our direct child: killed, but a zombie until reaped.
+        assert canary.process_state(shell.pid) in {"gone", "zombie"}
+        assert canary.process_state(child_pid) in {"gone", "zombie"}
+        shell.wait(timeout=10)
+        assert canary.process_state(shell.pid) == "gone"
+    finally:
+        for pid in (shell.pid, child_pid):
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        shell.wait(timeout=10)
+
+
+def test_record_cleanup_reports_reaped_children_as_a_check() -> None:
+    run = canary.CanaryRun()
+    _mark_all_clean(run)
+
+    report = _build_report(run)
+    assert report["status"] == "passed"
+    assert any(
+        check["check"] == canary.CLEANUP_CHECK and check["ok"] for check in report["checks"]
+    )
+
+
+def test_record_cleanup_fails_the_report_when_a_child_survives() -> None:
+    run = canary.CanaryRun()
+    _mark_all_clean(run, cleanup=False)
+
+    canary.record_cleanup(
+        run, {"tracked": [4242], "remaining": [4242], "clean": False, "groups": {"4242": 4242}}
+    )
+
+    report = _build_report(
+        run,
+        extra={
+            "process_cleanup": {
+                "tracked": [4242],
+                "groups": {"4242": 4242},
+                "remaining": [4242],
+                "clean": False,
+                "app_pid": 4200,
+                "app_exit_code": 0,
+            }
+        },
+    )
+    assert report["status"] == "failed"
+    assert canary.CLEANUP_LEG in report["failed_legs"]
+    assert any(canary.CLEANUP_CHECK in problem for problem in report["problems"])
+
+
+def test_record_cleanup_flags_leftovers_even_before_the_leg_ran() -> None:
+    run = canary.CanaryRun()
+
+    canary.record_cleanup(run, {"tracked": [4242], "remaining": [4242], "clean": False})
+
+    assert run.legs[canary.CLEANUP_LEG].executed is False
+    assert any(canary.CLEANUP_CHECK in problem for problem in run.problems)
+
+
+class _FailedPsResult:
+    returncode = 1
+    stdout = ""
+    stderr = "ps: cannot query the process table"
+
+
+def _failing_ps(*args, **kwargs) -> _FailedPsResult:
+    return _FailedPsResult()
+
+
+def _empty_ps(*args, **kwargs) -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+
+
+def test_process_state_never_treats_a_failed_ps_query_as_gone(monkeypatch) -> None:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True
+    )
+    try:
+        monkeypatch.setattr(canary.subprocess, "run", _failing_ps)
+        assert canary.process_state(process.pid) == "unknown"
+    finally:
+        monkeypatch.undo()
+        process.kill()
+        process.wait(timeout=10)
+
+
+def test_process_state_revalidates_liveness_before_declaring_a_pid_gone(monkeypatch) -> None:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True
+    )
+    try:
+        monkeypatch.setattr(canary.subprocess, "run", _empty_ps)
+        # ps returned nothing, but os.kill proves this PID still exists.
+        assert canary.process_state(process.pid) == "unknown"
+    finally:
+        monkeypatch.undo()
+        process.kill()
+        process.wait(timeout=10)
+
+
+def test_process_table_failure_is_not_swallowed(monkeypatch) -> None:
+    monkeypatch.setattr(canary.subprocess, "run", _failing_ps)
+
+    with pytest.raises(RuntimeError, match="ps"):
+        canary.process_table()
+    with pytest.raises(RuntimeError, match="ps"):
+        canary.descendant_pids(123)
+
+
+def test_cleanup_sidecars_fails_closed_when_ps_cannot_be_queried(monkeypatch) -> None:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True
+    )
+    try:
+        monkeypatch.setattr(canary.subprocess, "run", _failing_ps)
+        monkeypatch.setattr(canary.os, "killpg", lambda *args: None)
+
+        cleanup = canary.cleanup_sidecars([process.pid], wait=0.3)
+
+        assert cleanup["remaining"] == [process.pid]
+        assert cleanup["clean"] is False
+
+        run = canary.CanaryRun()
+        for key in canary.LEG_KEYS:
+            run.check(key, f"{key}_ok", True, "clean")
+        canary.record_cleanup(run, cleanup)
+        report = _build_report(
+            run,
+            extra={
+                "process_cleanup": {
+                    **cleanup,
+                    "app_pid": 4200,
+                    "app_exit_code": 0,
+                }
+            },
+        )
+        assert report["status"] == "failed"
+        assert canary.report_full_path_verified(report) is False
+    finally:
+        monkeypatch.undo()
+        process.kill()
+        process.wait(timeout=10)
+
+
+def test_report_full_path_verified_requires_a_complete_reaped_cleanup() -> None:
+    report = _passing_report()
+    assert canary.report_full_path_verified(report) is True
+
+    missing = json.loads(json.dumps(report))
+    missing.pop("process_cleanup")
+    assert canary.report_full_path_verified(missing) is False
+    assert canary.report_summary(missing)["full_path_verified"] is False
+
+    leftover = json.loads(json.dumps(report))
+    leftover["process_cleanup"]["remaining"] = [4242]
+    leftover["process_cleanup"]["clean"] = False
+    assert canary.report_full_path_verified(leftover) is False
+    assert canary.report_summary(leftover)["status"] == "failed"
+    assert canary.report_summary(leftover)["full_path_verified"] is False
+
+    inconsistent = json.loads(json.dumps(report))
+    inconsistent["process_cleanup"]["clean"] = False
+    assert canary.report_full_path_verified(inconsistent) is False
+
+    empty_tracked = json.loads(json.dumps(report))
+    empty_tracked["process_cleanup"]["tracked"] = []
+    assert canary.report_full_path_verified(empty_tracked) is False
+
+    incomplete = json.loads(json.dumps(report))
+    del incomplete["process_cleanup"]["app_pid"]
+    assert canary.report_full_path_verified(incomplete) is False
+    assert canary.report_summary(incomplete)["malformed"] is True
+
+    malformed = json.loads(json.dumps(report))
+    malformed["process_cleanup"] = "clean"
+    assert canary.report_full_path_verified(malformed) is False
+    assert canary.report_summary(malformed)["malformed"] is True
+
+    no_check = json.loads(json.dumps(report))
+    no_check["checks"] = [check for check in no_check["checks"] if check["check"] != canary.CLEANUP_CHECK]
+    for leg in no_check["legs"]:
+        leg["checks"] = [check for check in leg["checks"] if check["check"] != canary.CLEANUP_CHECK]
+    assert canary.report_full_path_verified(no_check) is False
+    assert canary.report_summary(no_check)["status"] == "failed"
+
+    failed_check = json.loads(json.dumps(report))
+    for check in failed_check["checks"]:
+        if check["check"] == canary.CLEANUP_CHECK:
+            check["ok"] = False
+    for leg in failed_check["legs"]:
+        for check in leg["checks"]:
+            if check["check"] == canary.CLEANUP_CHECK:
+                check["ok"] = False
+    assert canary.report_full_path_verified(failed_check) is False
+    assert canary.report_summary(failed_check)["status"] == "failed"
+
+
+def test_a_legacy_report_without_cleanup_evidence_is_not_full_path() -> None:
+    report = _passing_report()
+    report["checks"] = [check for check in report["checks"] if check["check"] != canary.CLEANUP_CHECK]
+    for leg in report["legs"]:
+        leg["checks"] = [check for check in leg["checks"] if check["check"] != canary.CLEANUP_CHECK]
+    report.pop("process_cleanup")
+
+    summary = canary.report_summary(report)
+    assert canary.report_full_path_verified(report) is False
+    assert summary["full_path_verified"] is False
+    assert summary["status"] != "passed"
+
+
+def test_build_report_cannot_claim_passed_without_cleanup_evidence() -> None:
+    run = canary.CanaryRun()
+    _mark_all_clean(run, cleanup=False)
+    report = _build_report(run, include_cleanup=False)
+
+    assert report["status"] == "failed"
+    assert report["scope"] == "partial"
+    assert report["full_path_verified"] is False
+    assert report["manifest"]["status"] == "failed"
+
+    # The check alone is not evidence; the cleanup record must be present too.
+    run = canary.CanaryRun()
+    _mark_all_clean(run)
+    report = _build_report(run, include_cleanup=False)
+    assert report["status"] == "failed"
+    assert report["full_path_verified"] is False
+
+
+def test_process_table_rejects_an_empty_successful_response(monkeypatch) -> None:
+    monkeypatch.setattr(canary.subprocess, "run", _empty_ps)
+
+    with pytest.raises(RuntimeError, match="process table"):
+        canary.process_table()
+    with pytest.raises(RuntimeError, match="process table"):
+        canary.descendant_pids(123)
+
+
+def test_process_table_rejects_unparsable_rows(monkeypatch) -> None:
+    def garbled(*args, **kwargs) -> subprocess.CompletedProcess:
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout="\nnot-a-ps-row\n", stderr="")
+
+    monkeypatch.setattr(canary.subprocess, "run", garbled)
+
+    with pytest.raises(RuntimeError, match="process table"):
+        canary.process_table()
+
+
+def test_empty_process_table_cannot_hide_real_live_descendants(monkeypatch) -> None:
+    script = (
+        "import subprocess, sys, time\n"
+        "kids = [\n"
+        "    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)\n"
+        "    for _ in range(2)\n"
+        "]\n"
+        "print(' '.join(str(kid.pid) for kid in kids), flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    app = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    sidecars: list[int] = []
+    try:
+        sidecars = [int(value) for value in app.stdout.readline().split()]
+        assert len(sidecars) == 2
+        assert [os.getpgid(pid) for pid in sidecars] == sidecars  # independent groups
+        assert canary.descendant_pids(app.pid) == sorted(sidecars)
+
+        real_run = subprocess.run
+
+        def empty_process_table(*args, **kwargs):
+            command = args[0] if args else kwargs.get("args")
+            if isinstance(command, list) and command[:2] == ["ps", "-axo"]:
+                return subprocess.CompletedProcess(
+                    args=command, returncode=0, stdout="", stderr=""
+                )
+            return real_run(*args, **kwargs)
+
+        monkeypatch.setattr(canary.subprocess, "run", empty_process_table)
+        with pytest.raises(RuntimeError, match="process table"):
+            canary.descendant_pids(app.pid)
+
+        # Without descendant discovery only the already-reported sidecar is
+        # tracked; the omitted live sidecar survives and must not be certified.
+        cleanup = canary.cleanup_sidecars([sidecars[0]], wait=0.3)
+        assert cleanup["remaining"] == []
+        assert cleanup["clean"] is True
+        assert canary.process_state(sidecars[1]) == "running"
+
+        run = canary.CanaryRun()
+        for key in canary.LEG_KEYS:
+            run.check(key, f"{key}_ok", True, "clean")
+        canary.record_cleanup(
+            run,
+            {
+                **cleanup,
+                "clean": False,
+                "discovery_error": "RuntimeError: ps process table returned no output",
+            },
+        )
+        report = _build_report(
+            run,
+            extra={
+                "process_cleanup": {
+                    **cleanup,
+                    "clean": False,
+                    "discovery_error": "RuntimeError: ps process table returned no output",
+                    "app_pid": 4200,
+                    "app_exit_code": 0,
+                }
+            },
+        )
+        assert report["status"] == "failed"
+        assert not any(
+            check["check"] == canary.CLEANUP_CHECK and check["ok"] for check in report["checks"]
+        )
+    finally:
+        monkeypatch.undo()
+        for pid in sidecars:
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        app.kill()
+        app.wait(timeout=10)
+
+
+def test_report_rejects_an_incomplete_descendant_discovery() -> None:
+    report = _passing_report()
+    discovery = json.loads(json.dumps(report))
+    discovery["process_cleanup"]["discovery_error"] = "RuntimeError: ps process table returned no output"
+    assert canary.report_full_path_verified(discovery) is False
+    assert canary.report_summary(discovery)["status"] == "failed"
+
+    run = canary.CanaryRun()
+    _mark_all_clean(run)
+    built = _build_report(
+        run,
+        extra={
+            "process_cleanup": {
+                **_clean_cleanup(),
+                "clean": False,
+                "discovery_error": "RuntimeError: ps process table returned no output",
+            }
+        },
+    )
+    assert built["status"] == "failed"
+    assert built["full_path_verified"] is False
