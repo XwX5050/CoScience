@@ -157,11 +157,14 @@ A4 单页在现有 E2E 覆盖的 1024/1440 下确实没有全局溢出（`apps/w
 
 #### 3.2.2 保存校验（服务端唯一规则）
 
-`create_annotation` 改为下面的顺序；未列出的行为保持现状：
+HTTP 层保留现有字段类型/形状校验（`server/app/api/v1/documents.py:132-147`）。服务层 `create_annotation` 按下表顺序判定；**显式证据归属硬错误先于空内容校验**，不得把跨项目/跨论文证据的空内容请求变成 `VALIDATION_FAILED`。表中 `quote`/`locator` 的形状由 HTTP 层先行校验，列在此处仅为完整规则；服务层关键是证据归属先于空内容与 `kind/comment` 业务校验：
 
 | 检查 | 结果 |
 | --- | --- |
 | 文档不存在，或 `document.project_id != project_id` | `404 NOT_FOUND`，不保存 |
+| `evidence_id` 是空白字符串 | 按 `null` 处理，继续 |
+| `evidence_id` 存在但 `project_id` 不同 | `422 EVIDENCE_CROSS_PROJECT`，不保存（越权硬错误；先于空内容/kind/comment 业务校验） |
+| `evidence_id` 存在但 `document_id` 不同 | `422 EVIDENCE_OUT_OF_SCOPE`，不保存（越权硬错误；先于空内容/kind/comment 业务校验） |
 | `kind` 不是 `support/refute/question/definition` | `422 VALIDATION_FAILED` |
 | `comment` 不是字符串 | `422 VALIDATION_FAILED` |
 | `quote` 不是字符串 | `422 VALIDATION_FAILED` |
@@ -169,15 +172,12 @@ A4 单页在现有 E2E 覆盖的 1024/1440 下确实没有全局溢出（`apps/w
 | `comment.strip()` 与 `quote.strip()` 都为空 | `422 VALIDATION_FAILED`（“批注内容不能为空”） |
 | `locator` 省略、为空对象或没有 `page_index`，且内容非空 | 201；保存为**文档级批注**（旧客户端/旧数据契约）；不伪造第 0 页，不建立页锚点 |
 | `quote` 为空、`comment` 非空、有 `page_index` | 201；保存为页级批注；UI 的“本页批注”入口要求备注 |
-| `evidence_id` 是空白字符串 | 按 `null` 处理 |
 | `evidence_id` 指向不存在的证据行 | 保存成功，`evidence_id` 存 `null`；响应中的 `evidence_id` 为 `null`，客户端提示“证据链接已失效，批注已保存” |
-| `evidence_id` 存在但 `project_id` 不同 | `422 EVIDENCE_CROSS_PROJECT`，不保存（越权硬错误） |
-| `evidence_id` 存在但 `document_id` 不同 | `422 EVIDENCE_OUT_OF_SCOPE`，不保存（越权硬错误） |
 | `evidence_id` 存在、同项目同论文，且 `page_index` 存在但与证据页不同 | 保存批注，`evidence_id` 存 `null`（丢回链）；避免卡片链接指向该页不可见的证据 |
 | `evidence_id` 存在、同项目同论文，且 `page_index` 省略或与证据页一致 | 保存该 id，作为可选回链；**不比较 `quote` 与 `evidence.quote_raw`**；`page_index` 省略时显示为文档级批注 |
 | 没有 `evidence_id` | 保存 `null`；不调用 `locate_quote`，不因命中多处/零命中报错 |
 
-顺序约束：先做文档/项目归属和 `kind/comment/quote/locator` 基础校验；只要显式 `evidence_id` 存在但跨项目/跨论文，一律 422（即使引文为空）；归属通过后，才因证据行不存在或（`page_index` 存在且与证据页不同）丢弃回链。**`page_index` 省略时不做跨页判定**，保留显式同文档回链并显示为文档级批注。旧客户端省略 `locator`/`page_index` 的 201 契约保持不变（`server/tests/test_round14_library_review.py:29`、`server/tests/test_review_final_http_utc.py:319-323`）。
+顺序约束：服务层先做文档/项目归属；显式 `evidence_id`（非空白）若指向跨项目/跨论文证据，立即 422，**最早于空内容校验**；证据行不存在只丢回链、不阻断后续校验。归属通过后才做 `kind/comment` 业务校验与 `comment/quote` 空内容校验；随后做文档级/页级与回链页判定。**`page_index` 省略时不做跨页判定**，保留显式同文档回链并显示为文档级批注。旧客户端省略 `locator`/`page_index` 的 201 契约保持不变（`server/tests/test_round14_library_review.py:29`、`server/tests/test_review_final_http_utc.py:319-323`）；`server/tests/test_refactor_http_contract.py:243-255` 的“只传跨论文 evidence_id 仍返回 422 `EVIDENCE_OUT_OF_SCOPE`”契约必须保持。
 
 关键点：
 
@@ -491,6 +491,7 @@ fn close_action(label: &str) -> CloseAction
 | 无 `evidence_id`、引文在解析文本中定位不到 | 422 | 201，`evidence_id=null` |
 | 有 `evidence_id`、引文与证据原文不一致 | 422 | 201，保留用户引文与显式回链 |
 | 有 `evidence_id` 但证据行已不存在 | 409 | 201，`evidence_id=null` + 客户端提示 |
+| 跨项目/跨论文证据 + 空 `comment/quote` | 422 归属错误（现状） | 422 归属错误（先于空内容；不得变成 `VALIDATION_FAILED`） |
 | 备注为空、选区非空 | UI 禁用保存 | 201，只存引文 |
 | 省略 `locator` 或无 `page_index` 的文档级批注 | 201（现状） | 201；文档级展示，不伪造第 0 页；不迁移 |
 | `page_index` 缺省 + 显式同文档证据（引文一致时） | 201（现状不校验页） | 201；保留回链；不做跨页判定 |
@@ -507,7 +508,7 @@ fn close_action(label: &str) -> CloseAction
 
 除下列重点外，实施时用 `rg 'reader-side|reflowOpen|onFitWidth|coscience.conversationId'` 全量排查受影响测试；任何依赖旧 dialog、内嵌侧栏或主会话 localStorage 的断言都必须改写为新契约，不得静默删除或只改快照。
 
-- **必须保持、不得改写**：`server/tests/test_round14_library_review.py:29` 与 `server/tests/test_review_final_http_utc.py:319-323` 均断言省略 `locator` 的合法批注返回 201；新契约继续 201（文档级批注）。
+- **必须保持、不得改写**：`server/tests/test_round14_library_review.py:29` 与 `server/tests/test_review_final_http_utc.py:319-323` 均断言省略 `locator` 的合法批注返回 201；新契约继续 201（文档级批注）。`server/tests/test_refactor_http_contract.py:243-255` 只传跨论文 `evidence_id`、无 `comment/quote`，仍必须返回 422 `EVIDENCE_OUT_OF_SCOPE`——显式证据归属硬错误先于空内容，不得改成 `VALIDATION_FAILED`。
 - **新增测试**：省略 `page_index` + 显式同文档 `evidence_id` 返回 201 且保留回链、显示文档级；`page_index` 缺省时跨页判定不执行；有 `page_index` 且与证据页不同才丢回链；文档级批注不出现在第 0 页。
 - **导出/round-trip 契约同步**：`server/tests/test_export07_complete_data.py:185-193` 的 fixture 批注省略 `quote`、显式 `evidence_id`；把 `:446`（JSON）与 `:531`（CSV）的 `quote` 断言从证据原文改为 `""`，并在 Markdown 用例（`:455-472`）断言“正文批注”段落不输出该证据的 `原文：`。`server/tests/test_restore07_export_roundtrip.py:103-107` 增加 `annotation.quote == ""`，保留 `evidence_id`/`comment`/`locator` 断言。新增 A14/A15 往返：JSON/CSV/Markdown 导出、导入后 `quote=""`、`evidence_id` 回链、文档级/页级属性均保持。不得删除或跳过上述测试规避契约。
 - `server/tests/test_userdata_and_exports.py:184-199`：同一测试的前半段从“只传匹配引文会自动得到 `evidence_id`”改为“不传 `evidence_id` 时恒为 `null`（不自动反查）；显式传 `evidence_id` 时才保留回链”；后半段从“改写引文必须 422”改为“改写引文 201、`evidence_id=null`、列表可见”。保留“重解析后仍在”的断言（`:28-44`）。
@@ -541,7 +542,7 @@ fn close_action(label: &str) -> CloseAction
 | A5 | 同一文献重解析前已存在 A1–A4、A13–A15 的批注 | 触发 `POST /documents/{id}/reprocess {stage:"parse"}` 并等待 complete | 所有批注 id/quote/comment/rects/page_index（若有）全部保留；文档级批注仍为文档级；无 `evidence_id` 的批注不被标“基于旧解析”；有旧证据的批注仍显示且可读 |
 | A6 | 批注引文在解析文本中命中多处/零命中 | 不传 `evidence_id` 保存 | 201；`evidence_id=null`；不返回 422；不自动挑一个证据 |
 | A7 | 提交不存在/已删除的 `evidence_id` | 保存 | 201；响应 `evidence_id=null`；UI 提示链接失效；批注正文保留 |
-| A8 | 提交另一个项目/另一篇论文的 `evidence_id` | 保存 | 422 `EVIDENCE_CROSS_PROJECT` 或 `EVIDENCE_OUT_OF_SCOPE`；不写入；草稿保留 |
+| A8 | 只传另一个项目/另一篇论文的 `evidence_id`，`comment/quote` 均为空 | 保存 | 422 `EVIDENCE_CROSS_PROJECT` 或 `EVIDENCE_OUT_OF_SCOPE`，**不是** `VALIDATION_FAILED`；归属硬错误先于空内容；不写入；项目/文档/既有批注/证据行不变（父数据不变）；草稿保留；覆盖 `test_refactor_http_contract.py:243-255` |
 | A9 | 同时保持 AI 引用路径可用 | 让模型输出未知/失效/跨项目证据别名 | `clean_and_validate` 仍剔除；回答不生成引用 chip；与 A1–A8 的“批注可保存”互不影响 |
 | A10 | 跨页选区 | 在原文视图跨两页拖选 | 不创建批注；显示“请在同一页内选择”；不产生半条/错误页批注 |
 | A11 | 选区文字恰好等于某条证据原文 | 不传 `evidence_id` 保存 | 201；`evidence_id=null`（不自动反查）；只有显式传 `evidence_id` 的场景才建立回链（与 A1 对照） |
@@ -666,6 +667,7 @@ fn close_action(label: &str) -> CloseAction
 | 实际容器 fit-width 与窄屏批注下移 | 3.4、3.4.4 | C1–C8、E5 |
 | 独立原生侧聊窗口和独立会话、浏览器标签回退 | 4.1–4.5 | D1–D13、F1–F5 |
 | 项目文档归属与基本数据校验保留 | 3.2.2、4.2 | A8、E2 |
+| 显式证据归属硬错误先于空内容 | 3.2.2、6.2 | A8、E2（`test_refactor_http_contract.py:243-255`） |
 | AI 引用仍用证据白名单 | 1.6、3.1、3.2.5 | A9、E2 |
 | 缺页/OCR 不编造正文 | 5 | B6、B7、E5、F1 |
 | 打开侧聊不调模型 | 4.5 | D1、D3 |
@@ -695,6 +697,7 @@ fn close_action(label: &str) -> CloseAction
 - **浏览器句柄存活时 focus 保草稿** 与“句柄丢失另开 `_blank`、不承诺草稿”不矛盾：同篇复开只在句柄存活时保证不 Reload；句柄丢失按新标签处理，持久历史仍由 `document_id` 恢复。
 - **`409 CONFLICT`** 与 `server/app/errors.py:45` 的全局映射一致；不修改错误目录，也不把侧聊分支写成 422。
 - **空引文保留证据回链** 与“导出/导入 quote 原样”不矛盾：`evidence_id` 是回链字段，`quote` 是用户文本；三个导出格式都只输出 `annotation.quote`，空字符串保持空，`page_number` 可回退到证据页但不得回填 `quote`。
+- **显式证据归属硬错误先于空内容** 与“空内容/文档级批注 201 或 422”不矛盾：跨项目/跨论文是越权硬错误，最早返回 422；只有证据同项目同论文、不存在或未提供时，才进入空内容/文档级判定。A8 与 `test_refactor_http_contract.py:243-255` 覆盖前者。
 
 ### 9.3 范围与术语检查
 
@@ -706,7 +709,7 @@ fn close_action(label: &str) -> CloseAction
 ### 9.4 复审清单（给独立审查者）
 
 - [ ] 逐条核对 9.1 的任务映射，确认每条都有设计落点与可执行验收。
-- [ ] 核对 3.2.2 的保存规则：无证据/不一致/空备注/页级批注可保存；省略 `locator`/`page_index` 的文档级批注仍 201；跨项目/跨论文仍拒绝；没有重新引入 quote 定位。
+- [ ] 核对 3.2.2 的保存规则：无证据/不一致/空备注/页级批注可保存；省略 `locator`/`page_index` 的文档级批注仍 201；跨项目/跨论文仍拒绝且先于空内容（`test_refactor_http_contract.py:243-255` 必须保持），A8 断言父数据不变；没有重新引入 quote 定位。
 - [ ] 核对 3.2.1–3.2.4：`page_index` 缺省不伪造第 0 页；文档级批注有独立展示区；有 `page_index` 才做跨页回链判定；旧 locator 不迁移。
 - [ ] 核对 4.1 浏览器：无 popup/命名 target；句柄存活只 focus、不 Reload、保草稿；句柄丢失 `_blank` 且不承诺草稿；拦截链接 `_blank`+`noopener`。
 - [ ] 核对 1.6/3.1：`clean_and_validate`、检索、引用 chip 未被修改；批注不进入模型上下文。
