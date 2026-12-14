@@ -209,6 +209,7 @@ A4 单页在现有 E2E 覆盖的 1024/1440 下确实没有全局溢出（`apps/w
 - `block_id` 在新解析中不存在时，原文视图仍按 `page_index` 显示卡片（块 `bbox` 回退失效，不画着色）；重排视图进入“本页其他批注”。不自动把批注改挂到同文本的新块，避免错误归属。
 - 合并文献时沿用现有规则：无 `evidence_id` 的批注跟随 master 文档，带 `evidence_id` 的批注留在原版本（`server/app/services/merge.py:353-365`）。本设计不改变该规则；由于不再自动回填 `evidence_id`，普通个人批注默认是“自由批注”，会跟随 master。
 - `locator` 缺失/无 `page_index` 的旧批注不做迁移、不回填页码；保持文档级展示。导出不把缺失 `page_index` 改写成 0：有证据时沿用现有 evidence page 作为 `page_number`，没有则为 `null`；import 原样恢复 `locator`。
+- **导出/导入的 `quote` 保真**：`annotation_entries` 的 `quote` 只取 `annotation.quote`，禁止 `annotation.quote or source.quote_raw`（`server/app/services/export_format.py:545-573`，原回填在 :567）。JSON 的空引文保持 `""`；CSV 的 `quote` 列为空（`:939-955`）；Markdown 的“正文批注”不输出 `原文：` 行（`:1226-1240`）。`import_restore` 按归档 `quote` 原样写回（`server/app/services/import_restore.py:812-823`、`:1284-1296`），空字符串保持空，绝不用证据 `quote_raw` 回填。`page_number` 仍可按证据页回退，但不得影响 `quote`；显式 `evidence_id` 回链照常导出/恢复。
 - 若 `page_index` 存在且超出当前文档页数，原文视图把卡片显示在最后一页并标注“原第 N 页（页数已变化）”；重排视图放入“本页其他批注”。不删除、不静默改页码。
 
 #### 3.2.5 隐私边界
@@ -478,6 +479,7 @@ fn close_action(label: &str) -> CloseAction
 - `0009_side_chat_conversations` 只加 `conversations.document_id`（可空、FK、唯一索引），不回填、不删除。旧版本代码忽略该列；回滚代码不会丢数据，但回滚迁移会丢侧聊绑定，不作为支持路径。
 - 新接口 `POST /documents/{id}/side-conversation`；会话响应新增可空 `document_id`；主列表/主会话查询过滤 `document_id IS NULL`。
 - 批注 API 请求/响应结构不变（`locator` 仍是 JSON 对象）；`locator` 可省略，省略或无 `page_index` 表示文档级批注，不新增 `page_index` 必填。`EVIDENCE_QUOTE_NOT_FOUND` 错误码保留，但不再由批注保存抛出。`server/tests/test_round14_library_review.py:29` 与 `server/tests/test_review_final_http_utc.py:319-323` 的“省略 locator 仍 201”契约必须保持。
+- 导出/导入 `quote` 保真：JSON/CSV/Markdown 的个人批注 `quote` 原样输出，空字符串不得用 `source.quote_raw` 补齐；import 原样写回空字符串。`page_number` 可按证据页回退，但 `quote` 与 `evidence_id` 分离。
 - 侧聊会话分支拒绝固定为 `409 CONFLICT`（与 `server/app/errors.py:45` 一致），不新增/修改全局错误映射。
 - 导出/导入会话条目新增可空 `document_id`；旧归档没有该字段时按主会话恢复（保持旧行为），新归档按文档绑定恢复。
 - 重新生成 OpenAPI 与 `apps/web/src/api/schema.ts`；生成物不手改。
@@ -493,6 +495,7 @@ fn close_action(label: &str) -> CloseAction
 | 省略 `locator` 或无 `page_index` 的文档级批注 | 201（现状） | 201；文档级展示，不伪造第 0 页；不迁移 |
 | `page_index` 缺省 + 显式同文档证据（引文一致时） | 201（现状不校验页） | 201；保留回链；不做跨页判定 |
 | 有 `page_index` 且与证据页不同（引文一致时） | 201（现状不校验页） | 201；`evidence_id=null`（丢回链） |
+| 空引文 + 显式同文档证据的导出/导入 | 导出用 `evidence.quote_raw` 回填 `quote` | 导出/导入 `quote=""` 原样；`evidence_id` 回链保留；不用证据原文补齐 |
 | 侧聊会话分支 | 无（新增） | `409 CONFLICT`；不创建分支；父会话/消息不变 |
 | 选区无 `blockId`/`evidenceIds` | UI 禁用“加批注” | 可保存；页级锚点/rects |
 | 重排 | 模态 dialog，Escape 关闭 | 同级视图，URL `view=reflow`，无焦点陷阱 |
@@ -506,6 +509,7 @@ fn close_action(label: &str) -> CloseAction
 
 - **必须保持、不得改写**：`server/tests/test_round14_library_review.py:29` 与 `server/tests/test_review_final_http_utc.py:319-323` 均断言省略 `locator` 的合法批注返回 201；新契约继续 201（文档级批注）。
 - **新增测试**：省略 `page_index` + 显式同文档 `evidence_id` 返回 201 且保留回链、显示文档级；`page_index` 缺省时跨页判定不执行；有 `page_index` 且与证据页不同才丢回链；文档级批注不出现在第 0 页。
+- **导出/round-trip 契约同步**：`server/tests/test_export07_complete_data.py:185-193` 的 fixture 批注省略 `quote`、显式 `evidence_id`；把 `:446`（JSON）与 `:531`（CSV）的 `quote` 断言从证据原文改为 `""`，并在 Markdown 用例（`:455-472`）断言“正文批注”段落不输出该证据的 `原文：`。`server/tests/test_restore07_export_roundtrip.py:103-107` 增加 `annotation.quote == ""`，保留 `evidence_id`/`comment`/`locator` 断言。新增 A14/A15 往返：JSON/CSV/Markdown 导出、导入后 `quote=""`、`evidence_id` 回链、文档级/页级属性均保持。不得删除或跳过上述测试规避契约。
 - `server/tests/test_userdata_and_exports.py:184-199`：同一测试的前半段从“只传匹配引文会自动得到 `evidence_id`”改为“不传 `evidence_id` 时恒为 `null`（不自动反查）；显式传 `evidence_id` 时才保留回链”；后半段从“改写引文必须 422”改为“改写引文 201、`evidence_id=null`、列表可见”。保留“重解析后仍在”的断言（`:28-44`）。
 - `server/tests/test_regressions_round4.py:170-185`：从“引文不一致 422”改为“不一致仍 201，显式 `evidence_id` 保留，用户引文不被改写”；跨项目/跨论文仍 422。
 - `apps/web/e2e/continuous-reader.spec.ts:132-151`：从 dialog/Escape/焦点归还改为 `aria-pressed` 视图切换、URL、页码保持、无 dialog。
@@ -520,6 +524,7 @@ fn close_action(label: &str) -> CloseAction
 - 检索/RRF/向量/阅读顺序/OCR 策略/保真门禁/golden。
 - 主对话、AgentDrawer、首页、项目侧栏、矩阵、材料、导出检查。
 - 批注 kind 闭集、批注表结构、`locator` 作为 JSON 的存储方式。
+- 除 §3.2.4/§6.1 明列的批注 `quote` 取值外，导出格式的其他字段、`page_number` 的证据页回退与导出检查逻辑不变；空引文不再回填证据原文是本节唯一例外。
 
 ## 7. 可验收场景
 
@@ -533,7 +538,7 @@ fn close_action(label: &str) -> CloseAction
 | A2 | 同上 | 选中一段**没有证据命中**的文字，不传 `evidence_id` | 201；`evidence_id=null`；`locator.rects` 保存；原文页有灰色批注着色/编号；不因无 block 被禁用 |
 | A3 | 同上 | 选中文字、备注留空、保存 | 201；`comment=""`；卡片只显示引文；列表/重解析后仍在 |
 | A4 | 同上 | 在扫描页/无文本层页点击“本页批注”，只写备注 | 201；`quote=""`；`locator.page_index` 正确；卡片显示“本页批注”；不生成假引文 |
-| A5 | 同一文献重解析前已存在 A1–A4、A13、A14 的批注 | 触发 `POST /documents/{id}/reprocess {stage:"parse"}` 并等待 complete | 所有批注 id/quote/comment/rects/page_index（若有）全部保留；文档级批注仍为文档级；无 `evidence_id` 的批注不被标“基于旧解析”；有旧证据的批注仍显示且可读 |
+| A5 | 同一文献重解析前已存在 A1–A4、A13–A15 的批注 | 触发 `POST /documents/{id}/reprocess {stage:"parse"}` 并等待 complete | 所有批注 id/quote/comment/rects/page_index（若有）全部保留；文档级批注仍为文档级；无 `evidence_id` 的批注不被标“基于旧解析”；有旧证据的批注仍显示且可读 |
 | A6 | 批注引文在解析文本中命中多处/零命中 | 不传 `evidence_id` 保存 | 201；`evidence_id=null`；不返回 422；不自动挑一个证据 |
 | A7 | 提交不存在/已删除的 `evidence_id` | 保存 | 201；响应 `evidence_id=null`；UI 提示链接失效；批注正文保留 |
 | A8 | 提交另一个项目/另一篇论文的 `evidence_id` | 保存 | 422 `EVIDENCE_CROSS_PROJECT` 或 `EVIDENCE_OUT_OF_SCOPE`；不写入；草稿保留 |
@@ -542,7 +547,8 @@ fn close_action(label: &str) -> CloseAction
 | A11 | 选区文字恰好等于某条证据原文 | 不传 `evidence_id` 保存 | 201；`evidence_id=null`（不自动反查）；只有显式传 `evidence_id` 的场景才建立回链（与 A1 对照） |
 | A12 | 提交同文档另一页的 `evidence_id`，`locator.page_index` 为当前页 | 保存 | 201；`evidence_id=null`；批注保留在当前页；不把证据错误挂到当前页 |
 | A13 | 旧客户端/旧数据创建不带 `locator` 的批注（`comment` 非空） | `POST /documents/{id}/annotations`，body 不含 `locator` | 201；`locator={}`；显示为“文档级批注”，不在第 0 页；列表/导出/导入保留；与 `test_round14_library_review`/`test_review_final_http_utc` 的 201 契约一致 |
-| A14 | 省略 `page_index`，但显式提交同文档 `evidence_id` | 保存批注 | 201；`evidence_id` 保留；卡片显示“文档级批注”+“关联证据”；点击证据定位到证据页；不做跨页判定；不伪造第 0 页 |
+| A14 | 省略 `page_index`、`quote=""`，但显式提交同文档 `evidence_id` | 保存 → 分别导出 JSON/CSV/Markdown → 导入新工作区 | 201；`evidence_id` 保留；卡片显示“文档级批注”+“关联证据”；导出 `quote=""`（JSON `""`、CSV 空列、Markdown 无 `原文：` 行）；导入后 `quote=""`、`evidence_id` 与文档级 `locator`（无 page）保留；绝不用证据 `quote_raw` 回填 |
+| A15 | `quote=""`、有 `page_index`、显式同页 `evidence_id` | 保存 → 导出/导入 | 201；页级批注；导出/导入 `quote=""`、`evidence_id` 与 `locator.page_index` 保留；Markdown 不输出 `原文：`；回链不因空引文被丢弃或补齐 |
 
 ### 7.2 原文/重排视图（B）
 
@@ -655,7 +661,7 @@ fn close_action(label: &str) -> CloseAction
 
 | 任务要求 | 本设计落点 | 验收 |
 | --- | --- | --- |
-| 个人批注与 AI 证据白名单解耦 | 3.2、6.2 | A1–A14、E2/E3 |
+| 个人批注与 AI 证据白名单解耦 | 3.2、6.2 | A1–A15、E2/E3 |
 | 原文 PDF.js 与结构化重排同级切换 | 3.3、6.2 | B1–B8、E5 |
 | 实际容器 fit-width 与窄屏批注下移 | 3.4、3.4.4 | C1–C8、E5 |
 | 独立原生侧聊窗口和独立会话、浏览器标签回退 | 4.1–4.5 | D1–D13、F1–F5 |
@@ -665,8 +671,9 @@ fn close_action(label: &str) -> CloseAction
 | 打开侧聊不调模型 | 4.5 | D1、D3 |
 | 关闭侧聊不停主程序/sidecar | 4.5、4.6 | D7、F2 |
 | 同篇复开聚焦原窗口并只恢复该文献历史 | 4.1、4.2、4.4 | D2、D5、D6、D13、F3 |
-| 不一致选区/空白备注/无 evidence 可保存且重解析保留 | 3.2.2、3.2.4 | A1–A7、A11–A14 |
-| 旧 locator/缺页码文档级批注兼容 | 3.2.1–3.2.4、6.1–6.3 | A13、A14、E2（保持 `test_round14`/`test_review_final` 201） |
+| 不一致选区/空白备注/无 evidence 可保存且重解析保留 | 3.2.2、3.2.4 | A1–A7、A11–A15 |
+| 旧 locator/缺页码文档级批注兼容 | 3.2.1–3.2.4、6.1–6.3 | A13–A15、E2（保持 `test_round14`/`test_review_final` 201） |
+| 空引文导出/导入保真 | 3.2.4、6.1–6.3 | A14、A15、E2（`test_export07`/`test_restore07` 契约） |
 | 侧聊分支拒绝 409 | 4.2、4.8 | D12、E2 |
 | 1024/1440/宽屏无横向溢出 | 3.4、3.4.4 | C1–C3、C5 |
 | 原文/重排可回退 | 3.3.5 | B2、B3、B6 |
@@ -687,6 +694,7 @@ fn close_action(label: &str) -> CloseAction
 - **`page_index` 可选（文档级/旧数据）** 与“页级批注新建必须页码”不矛盾：API 只在字段存在时校验，省略即文档级；UI 的“本页批注”入口必须带 `page_index`；旧客户端 201 契约保持，不把缺页批注伪造到第 0 页。
 - **浏览器句柄存活时 focus 保草稿** 与“句柄丢失另开 `_blank`、不承诺草稿”不矛盾：同篇复开只在句柄存活时保证不 Reload；句柄丢失按新标签处理，持久历史仍由 `document_id` 恢复。
 - **`409 CONFLICT`** 与 `server/app/errors.py:45` 的全局映射一致；不修改错误目录，也不把侧聊分支写成 422。
+- **空引文保留证据回链** 与“导出/导入 quote 原样”不矛盾：`evidence_id` 是回链字段，`quote` 是用户文本；三个导出格式都只输出 `annotation.quote`，空字符串保持空，`page_number` 可回退到证据页但不得回填 `quote`。
 
 ### 9.3 范围与术语检查
 
@@ -706,6 +714,7 @@ fn close_action(label: &str) -> CloseAction
 - [ ] 核对 4.2/4.4：`document_id` 唯一索引、主列表/主会话过滤、导出导入、分支拒绝 `409 CONFLICT`、同篇聚焦、只恢复该文献历史。
 - [ ] 核对 4.5/4.6：打开不调模型、关闭不 `begin_shutdown`、主窗口关闭有序退出；Rust 单测与安装 QA 覆盖。
 - [ ] 核对 5：缺页/OCR/未解析/页数不一致均不编造正文；错误可见、可重试、可切回原文。
-- [ ] 核对 6.3：旧测试改写而不是删除；`test_round14_library_review`/`test_review_final_http_utc` 的 201 契约保持；新增场景覆盖 A/B/C/D。
+- [ ] 核对 3.2.4/6.1：空引文批注在 JSON/CSV/Markdown 中 `quote` 原样为空，不用 `evidence.quote_raw` 回填；import 保持空字符串；`page_number` 回退不影响 `quote`。
+- [ ] 核对 6.3：旧测试改写而不是删除；`test_round14_library_review`/`test_review_final_http_utc` 的 201 契约保持；`test_export07_complete_data`/`test_restore07_export_roundtrip` 的 quote 断言已更新；A14/A15 往返覆盖；新增场景覆盖 A/B/C/D。
 - [ ] 核对 7.5：全量命令、真实安装、日志/哈希/密钥检查均通过；报告不泄露正文/密钥。
 - [ ] 确认全文没有 TBD、未决问题、含糊的“可选/建议”或超范围功能。
