@@ -353,7 +353,9 @@ def test_summary_numbers_must_be_supported_by_evidence(client, corpus) -> None:
         json={"document_ids": docs, "faults": {docs[0]: "rewrite_numbers"}},
     ).json()
     result = wait_task(client, task["task_id"])
-    assert result["state"] == "partial", result
+    assert result["state"] == "complete", result
+    verify_step = next(step for step in result["steps"] if step["stage"] == "verify")
+    assert verify_step["detail"]["needs_review_count"] >= 1
     detail = client.get(f"/api/v1/documents/{docs[0]}").json()
     assert any(sentence.get("statement_type") == "unverified" for sentence in detail["card"]["summary_sentences"])
     assert any(sentence.get("verification_note") for sentence in detail["card"]["summary_sentences"])
@@ -397,7 +399,9 @@ def test_not_reported_with_search_hits_is_flagged(client, live_server, corpus) -
         json={"document_ids": docs, "faults": {docs[0]: "not_reported_with_hit"}},
     ).json()
     result = wait_task(client, task["task_id"])
-    assert result["state"] == "partial", result
+    assert result["state"] == "complete", result
+    verify_step = next(step for step in result["steps"] if step["stage"] == "verify")
+    assert verify_step["detail"]["needs_review_count"] >= 1
     detail = client.get(f"/api/v1/documents/{docs[0]}").json()
     conflict = [
         sentence

@@ -683,11 +683,11 @@ async def test_not_reported_cell_is_stored_empty(
     assert cell["evidence_count"] == 0
 
 
-async def test_not_reported_cell_with_text_is_a_schema_violation(
+async def test_not_reported_cell_with_text_is_normalized_empty(
     client: httpx.Client, live_server, corpus: list[pathlib.Path]
 ) -> None:
     fields = [*FIELDS, {"key": "unreported_probe", "label": "未测量维度", "source": "body", "depends_on": []}]
-    env = await _prepare(client, live_server, corpus, name="未报告带文本", fields=fields)
+    env = await _prepare(client, live_server, corpus, name="未报告带文本归一化", fields=fields)
 
     def builder(payload: dict[str, Any]) -> dict[str, Any]:
         result = _default_matrix(payload)
@@ -696,13 +696,56 @@ async def test_not_reported_cell_with_text_is_a_schema_violation(
         for cell in result["cells"]:
             if cell["document_id"] == document["document_id"] and cell["dimension_key"] == "unreported_probe":
                 cell["stance"] = "not_reported"
-                cell["text"] = "这段文本不应被保留。"
+                cell["text"] = "这段文本不应导致整张矩阵失败。"
                 cell["evidence_ids"] = [alias]
         return result
 
     env["gateway"].matrix_builder = builder
-    before = _count(env["db"], Matrix)
-    with pytest.raises(CoScienceError) as excinfo:
-        await _generate(client, env)
-    assert excinfo.value.code == "MODEL_SCHEMA_VIOLATION"
-    assert _count(env["db"], Matrix) == before
+    result = await _generate(client, env)
+    cell = next(
+        cell
+        for cell in _matrix_view(client, result["matrix_id"])["cells"]
+        if cell["document_id"] == env["documents"][0] and cell["dimension_key"] == "unreported_probe"
+    )
+    assert cell["stance"] == "not_reported"
+    assert cell["text"] == ""
+    assert cell["evidence_ids"] == []
+    assert cell["evidence_count"] == 0
+
+
+async def test_insufficient_evidence_cell_keeps_explanation_and_blank_reported_downgrades(
+    client: httpx.Client, live_server, corpus: list[pathlib.Path]
+) -> None:
+    fields = [*FIELDS, {"key": "unreported_probe", "label": "证据不足维度", "source": "body", "depends_on": []}]
+    env = await _prepare(client, live_server, corpus, name="证据不足兼容", fields=fields)
+
+    def builder(payload: dict[str, Any]) -> dict[str, Any]:
+        result = _default_matrix(payload)
+        doc0, doc1 = payload["documents"][0], payload["documents"][1]
+        doc0_alias = next(item["alias"] for item in doc0.get("evidence", []) if item.get("alias"))
+        for cell in result["cells"]:
+            if cell["document_id"] == doc0["document_id"] and cell["dimension_key"] == "unreported_probe":
+                cell["stance"] = "insufficient_evidence"
+                cell["text"] = "仅在引言一笔带过，缺少实证依据。"
+                cell["evidence_ids"] = [doc0_alias]
+            if cell["document_id"] == doc1["document_id"] and cell["dimension_key"] == "unreported_probe":
+                cell["stance"] = "reported"
+                cell["text"] = "   "
+                cell["evidence_ids"] = []
+        return result
+
+    env["gateway"].matrix_builder = builder
+    result = await _generate(client, env)
+    view_cells = {
+        (cell["document_id"], cell["dimension_key"]): cell
+        for cell in _matrix_view(client, result["matrix_id"])["cells"]
+    }
+    insufficient_cell = view_cells[(env["documents"][0], "unreported_probe")]
+    assert insufficient_cell["stance"] == "insufficient_evidence"
+    assert insufficient_cell["text"] == "仅在引言一笔带过，缺少实证依据。"
+    assert insufficient_cell["evidence_count"] == 1
+
+    blank_reported_cell = view_cells[(env["documents"][1], "unreported_probe")]
+    assert blank_reported_cell["stance"] == "insufficient_evidence"
+    assert blank_reported_cell["text"] == ""
+    assert blank_reported_cell["evidence_count"] == 0

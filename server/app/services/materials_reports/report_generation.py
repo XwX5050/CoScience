@@ -261,7 +261,7 @@ async def generate_report(
                 project_id=project_id,
                 allowed_document_ids={document_id},
             )
-            if report_result.violations:
+            if not report_result.ok:
                 # violations must be rejected BEFORE writing files or marking
                 # ready; empty evidence references never pass as a report.
                 raise CoScienceError(

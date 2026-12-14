@@ -13,7 +13,7 @@ from sqlalchemy import select
 
 from ...errors import CoScienceError
 from ...ids import new_id
-from ...models import Document, IdempotencyKey, Matrix, MatrixCell, Revision, Tag, Template
+from ...models import Document, IdempotencyKey, Matrix, MatrixCell, PaperCard, Revision, Tag, Template
 from ...services import documents as documents_service
 from ...services import import_restore, views
 from ...services import projects as projects_service
@@ -354,9 +354,22 @@ async def regenerate_matrix(request: Request, project_id: str, payload: dict[str
                     message="模板不存在或不属于当前项目。",
                     scope={"template_id": template_id, "project_id": project_id},
                 )
+        task_kind = "matrix"
+        if len(document_ids) >= 2:
+            existing_card_docs = set(
+                session.execute(
+                    select(PaperCard.document_id).where(
+                        PaperCard.project_id == project_id,
+                        PaperCard.document_id.in_(document_ids),
+                        PaperCard.is_current.is_(True),
+                    )
+                ).scalars()
+            )
+            if len(existing_card_docs) < len(set(document_ids)):
+                task_kind = "literature_review"
     task = request.app.state.runner.enqueue(
         project_id=project_id,
-        kind="matrix",
+        kind=task_kind,
         scope={"document_ids": document_ids, "template_id": template_id, "faults": faults},
     )
     return JSONResponse(status_code=202, content=task_payload(task))

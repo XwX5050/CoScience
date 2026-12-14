@@ -399,7 +399,7 @@ async def extract_materials(
                             )
                             item["evidence_ids"].remove(evidence_id)
             violations = report.violations
-            if violations:
+            if not report.ok:
                 raise CoScienceError(
                     "MODEL_SCHEMA_VIOLATION",
                     message="研究材料引用校验失败。",

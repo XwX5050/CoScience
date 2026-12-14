@@ -134,15 +134,15 @@ def test_export_content_write_failure_maps_storage_error_and_removes_partial_fil
     status: int,
 ) -> None:
     project_id = _project(client)
-    real_write_text = pathlib.Path.write_text
+    real_write_bytes = pathlib.Path.write_bytes
 
-    def failing_write_text(self: pathlib.Path, data: str, *args: Any, **kwargs: Any) -> int:
+    def failing_write_bytes(self: pathlib.Path, data: bytes, *args: Any, **kwargs: Any) -> int:
         if self.name.endswith("_coscience_export.json"):
-            self.write_bytes(b'{"partial": ')
+            real_write_bytes(self, b'{"partial": ')
             raise _error(errno_code)
-        return real_write_text(self, data, *args, **kwargs)
+        return real_write_bytes(self, data, *args, **kwargs)
 
-    monkeypatch.setattr(pathlib.Path, "write_text", failing_write_text)
+    monkeypatch.setattr(pathlib.Path, "write_bytes", failing_write_bytes)
     with pytest.raises(CoScienceError) as raised:
         _create_export(live_server, project_id)
     _assert_export_error(raised, code, status)

@@ -115,6 +115,7 @@ _VERIFICATION_DETAIL_KEYS: tuple[str, ...] = (
     "dimensions",
     "summaries",
     "summaries_ok",
+    "needs_review_count",
     "matrix_id",
     "matrix_status",
     "matrix_cells",

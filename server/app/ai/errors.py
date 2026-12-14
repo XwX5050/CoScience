@@ -305,6 +305,7 @@ _FIELD_RULE_KEYS: frozenset[str] = frozenset(
         "verified",
         "structure_ok",
         "summaries_ok",
+        "needs_review_count",
         "matrix_complete",
         "acceptance_requirement_met",
         "requires_matrix",
@@ -340,6 +341,7 @@ _DETAIL_KEY_PRIORITY: tuple[str, ...] = (
     "matrix_status",
     "matrix_complete",
     "summaries_ok",
+    "needs_review_count",
     "acceptance_requirement_met",
     "requires_matrix",
     "documents",
@@ -628,6 +630,7 @@ def _sanitize_detail_field(key: str, value: Any, *, service_diagnostics: bool = 
         "verified",
         "structure_ok",
         "summaries_ok",
+        "needs_review_count",
         "matrix_complete",
         "acceptance_requirement_met",
         "requires_matrix",
@@ -639,6 +642,7 @@ def _sanitize_detail_field(key: str, value: Any, *, service_diagnostics: bool = 
         "matrix_cells",
         "genuine_difference_groups",
         "required_genuine_differences",
+        "needs_review_count",
     }:
         return _bounded_detail_int(value)
     if key in {"matrix_id", "matrix_status", "required_genuine_differences_source"}:

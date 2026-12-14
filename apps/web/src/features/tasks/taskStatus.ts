@@ -347,6 +347,7 @@ const DETAIL_LABELS = {
   verified: "完整验收通过",
   structure_ok: "结构校验通过",
   summaries_ok: "摘要完整",
+  needs_review_count: "待人工核验数",
   matrix_complete: "矩阵覆盖完整",
   matrix_status: "矩阵状态",
   matrix_cells: "矩阵单元格数",

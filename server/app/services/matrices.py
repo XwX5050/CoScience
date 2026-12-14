@@ -48,7 +48,7 @@ from ..models import (
 )
 from ..parsing.pdf import PARSER_VERSION
 from .analysis_shared import current_card, project_profile_hash, source_kind_for
-from .evidence import AliasMap, clean_and_validate
+from .evidence import FORBIDDEN_MODEL_FIELDS, AliasMap, clean_and_validate
 from .keywords import keywords_for
 from .retrieval import candidates_for_document, filtered_evidence_with_kinds, negative_check
 from .templates import EXTRACTION_SEMANTICS_VERSION, content_hash, field_hash, resolve_template, template_fields
@@ -714,6 +714,9 @@ def _validate_matrix_cell_group(
         )
     collected: dict[tuple[str, str], dict[str, Any]] = {}
     for index, cell in enumerate(cells):
+        if isinstance(cell, dict):
+            for forbidden in FORBIDDEN_MODEL_FIELDS:
+                cell.pop(forbidden, None)
         if not isinstance(cell, dict) or set(cell) != {"document_id", "dimension_key", "text", "stance", "evidence_ids"}:
             raise _matrix_group_violation(
                 "矩阵单元格结构不合法。",
@@ -744,18 +747,17 @@ def _validate_matrix_cell_group(
                 "矩阵单元格 evidence_ids 必须是字符串数组。",
                 [f"cells[{index}] evidence_ids 形状不合法"],
             )
+        if stance == "not_reported":
+            cell["text"] = ""
+            cell["evidence_ids"] = []
+            evidence_ids = []
+        elif stance == "reported" and not text.strip():
+            cell["stance"] = "insufficient_evidence"
+            cell["text"] = ""
+            cell["evidence_ids"] = []
+            evidence_ids = []
         for alias in evidence_ids:
             _require_alias_owner(ctx, alias, str(document_id), path=f"cells[{index}]")
-        if stance == "reported" and not text.strip():
-            raise _matrix_group_violation(
-                "reported 单元格必须有文本。",
-                [f"cells[{index}] reported 但 text 为空"],
-            )
-        if stance != "reported" and (text.strip() or evidence_ids):
-            raise _matrix_group_violation(
-                "未报告单元格必须为空。",
-                [f"cells[{index}] {stance} 却带有文本或证据"],
-            )
         collected[(document_id, dimension)] = cell
     if set(collected) != expected:
         raise _matrix_group_violation(
@@ -1509,10 +1511,10 @@ async def generate_matrix(
                 ]
                 if stance == "reported" and not evidence_list:
                     stance = "insufficient_evidence"
-                if stance == "not_reported":
+                was_not_reported = stance == "not_reported"
+                if was_not_reported:
                     cell_text = ""
                     evidence_list = []
-                if stance in ("not_reported", "insufficient_evidence"):
                     check = negative_check(session, project_id, document.id, keywords_for(dimension))
                     if check["hit_count"] > 0:
                         stance = "insufficient_evidence"
@@ -1533,7 +1535,7 @@ async def generate_matrix(
                 )
                 session.add(cell_claim)
                 session.flush()
-                if stance in ("not_reported", "insufficient_evidence"):
+                if was_not_reported:
                     check = negative_check(session, project_id, document.id, keywords_for(dimension), claim_id=cell_claim.id)
                     if check["hit_count"] > 0:
                         stance = "insufficient_evidence"

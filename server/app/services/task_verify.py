@@ -67,14 +67,15 @@ def build_verification(
         slots = {claim.slot for claim in claims}
         linked_ok = True
         for claim in claims:
-            if claim.statement_type in ("not_reported", "not_reported_conflict"):
-                # "未报告"类句子（含被否定检索标记冲突的）本就没有证据链接，
-                # 不应因缺链接判为不完整。
-                continue
             links = list(session.execute(select(EvidenceLink).where(EvidenceLink.claim_id == claim.id)).scalars())
             if not links:
-                linked_ok = False
-                break
+                if (
+                    claim.statement_type not in ("not_reported", "not_reported_conflict", "unverified")
+                    and claim.status == "ok"
+                ):
+                    linked_ok = False
+                    break
+                continue
             for link in links:
                 evidence = session.get(Evidence, link.evidence_id)
                 if evidence is None or evidence.state != "active" or evidence.document_id != document.id:
@@ -82,7 +83,8 @@ def build_verification(
                     break
             if not linked_ok:
                 break
-        status_ok = all(claim.status in ("ok", "not_reported") for claim in claims)
+        status_ok = all(claim.status in ("ok", "not_reported", "needs_review") for claim in claims)
+        needs_review_claims = sum(1 for claim in claims if claim.status == "needs_review")
         summary_checks.append(
             {
                 "document_id": document.id,
@@ -91,6 +93,7 @@ def build_verification(
                 "slots_ok": slots == set(SUMMARY_SLOTS),
                 "links_ok": linked_ok,
                 "status_ok": status_ok,
+                "needs_review_claims": needs_review_claims,
                 "ok": len(claims) == 5 and slots == set(SUMMARY_SLOTS) and linked_ok and status_ok,
             }
         )
@@ -137,10 +140,12 @@ def build_verification(
     needs_matrix = len(documents) >= 2
     structure_ok = summaries_ok and (not needs_matrix or matrix_ok)
     acceptance_ok = genuine >= required_genuine
+    needs_review_count = sum(int(check.get("needs_review_claims") or 0) for check in summary_checks)
     return {
         "documents": len(documents),
         "summaries": summary_checks,
         "summaries_ok": summaries_ok,
+        "needs_review_count": needs_review_count,
         "matrix_id": matrix.id if matrix else None,
         "matrix_status": matrix.status if matrix else None,
         "matrix_cells": cell_count,

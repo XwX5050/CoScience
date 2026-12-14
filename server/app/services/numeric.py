@@ -112,6 +112,39 @@ _PROTECTED_IDENTIFIER = re.compile(
     re.I,
 )
 
+_EN_NUMBER_VALUES = {
+    "zero": 0.0,
+    "one": 1.0,
+    "two": 2.0,
+    "three": 3.0,
+    "four": 4.0,
+    "five": 5.0,
+    "six": 6.0,
+    "seven": 7.0,
+    "eight": 8.0,
+    "nine": 9.0,
+    "ten": 10.0,
+    "eleven": 11.0,
+    "twelve": 12.0,
+    "thirteen": 13.0,
+    "fourteen": 14.0,
+    "fifteen": 15.0,
+    "sixteen": 16.0,
+    "seventeen": 17.0,
+    "eighteen": 18.0,
+    "nineteen": 19.0,
+    "twenty": 20.0,
+    "thirty": 30.0,
+    "forty": 40.0,
+    "fifty": 50.0,
+    "sixty": 60.0,
+    "seventy": 70.0,
+    "eighty": 80.0,
+    "ninety": 90.0,
+    "hundred": 100.0,
+}
+EN_NUMBER = re.compile(r"\b(" + "|".join(_EN_NUMBER_VALUES) + r")\b", re.I)
+
 # Magnitude suffixes: "110万" and "1.1M" are the same quantity (1,100,000).
 # Normalize them to absolute values so equivalent rewrites are not flagged.
 SCALE = {"万": 1e4, "千": 1e3, "k": 1e3, "m": 1e6, "million": 1e6}
@@ -250,6 +283,9 @@ def _values(text: str, *, evidence_side: bool = False) -> list[tuple[float, str]
             continue
         values.append((value, unit))
     values.extend(_cn_values(text))
+    if evidence_side:
+        for match in EN_NUMBER.finditer(text):
+            values.append((_EN_NUMBER_VALUES[match.group(1).lower()], ""))
     return values
 
 
@@ -304,6 +340,7 @@ def _is_metadata(
     # "96 participants." ends a sentence and is still a measurement.
     if (
         not unit
+        and float(value).is_integer()
         and after.startswith(".")
         and value < 100
         and (start == 0 or text[start - 1].isspace() or text[start - 1] in "。；;")
@@ -320,15 +357,38 @@ def _is_metadata(
     return False
 
 
-def _supported(value: float, unit: str, evidence_values: list[tuple[float, str]]) -> bool:
+def _matches_rounding(value: float, other: float, *, precision_step: float | None) -> bool:
+    if precision_step is None or precision_step <= 0:
+        return False
+    # Allow conservative rounding only when evidence carries extra precision
+    # beyond the claimed step (e.g., 95.6% -> 96%, 0.874 -> 0.87).
+    scaled = other / precision_step
+    if abs(scaled - round(scaled)) <= 1e-6:
+        return False
+    return abs(other - value) <= 0.5 * precision_step + 1e-6
+
+
+def _supported(
+    value: float,
+    unit: str,
+    evidence_values: list[tuple[float, str]],
+    *,
+    precision_step: float | None = None,
+) -> bool:
     for other, other_unit in evidence_values:
         if abs(value - other) < 1e-9:
             return True
-        # 0.42 vs 42% (or 42 vs 0.42) equivalence.
-        if unit in ("%", "％") and other_unit not in ("%", "％") and abs(value - other * 100) < 1e-6:
+        if _matches_rounding(value, other, precision_step=precision_step):
             return True
-        if other_unit in ("%", "％") and unit not in ("%", "％") and abs(other - value * 100) < 1e-6:
-            return True
+        # 0.42 vs 42% (or 42 vs 0.42) equivalence, plus rounded forms (0.956 -> 96%, 95.6% -> 0.96).
+        if unit in ("%", "％") and other_unit not in ("%", "％"):
+            pct = other * 100
+            if abs(value - pct) < 1e-6 or _matches_rounding(value, pct, precision_step=precision_step):
+                return True
+        if other_unit in ("%", "％") and unit not in ("%", "％"):
+            frac = other / 100
+            if abs(other - value * 100) < 1e-6 or _matches_rounding(value, frac, precision_step=precision_step):
+                return True
     return False
 
 
@@ -348,9 +408,12 @@ def verify_numbers(text: str, evidence_texts: list[str]) -> NumericReport:
             continue
         # Normalize magnitude suffixes on the model side too, so "110万" matches
         # an evidence value of "1.1M" (both 1,100,000).
+        raw_decimals = len(raw.split(".", 1)[1]) if "." in raw else 0
+        scale_factor = SCALE.get(unit, 1.0)
         if unit in SCALE:
             value *= SCALE[unit]
             unit = ""
+        precision_step = (10.0 ** (-raw_decimals)) * scale_factor
         before = text[max(0, start - 2) : start]
         after = text[end : end + 2]
         if "第" in before or after.startswith("页"):
@@ -366,7 +429,7 @@ def verify_numbers(text: str, evidence_texts: list[str]) -> NumericReport:
         context = text[max(0, start - 30) : end + 30]
         if not _critical(value, unit, context):
             continue
-        if _supported(value, unit, evidence_values):
+        if _supported(value, unit, evidence_values, precision_step=precision_step):
             continue
         token = f"{raw}{unit}" if unit else raw
         issues.append(NumericIssue(token=token, reason=f"引用原文中未找到可对应的数值 {token}"))
@@ -383,7 +446,7 @@ def verify_numbers(text: str, evidence_texts: list[str]) -> NumericReport:
                 )
             )
             continue
-        if _supported(value, unit, evidence_values):
+        if _supported(value, unit, evidence_values, precision_step=1.0):
             continue
         issues.append(
             NumericIssue(token=match.group(0), reason=f"引用原文中未找到可对应的数值 {match.group(0)}")

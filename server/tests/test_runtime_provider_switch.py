@@ -816,7 +816,7 @@ def test_mock_paper_card_and_matrix_fixtures_use_contract_enums() -> None:
         assert group["relation"] == "genuine_difference"
 
 
-async def test_mock_fake_quote_is_rejected_by_l2(tmp_path) -> None:
+async def test_mock_fake_quote_is_stripped_by_l2(tmp_path) -> None:
     from app.llm.gateway import ModelGateway
 
     settings, db, runtime = _offline_runtime(tmp_path)
@@ -826,21 +826,19 @@ async def test_mock_fake_quote_is_rejected_by_l2(tmp_path) -> None:
         "evidence": [{"alias": "E1", "document_id": "doc1", "text": "证据原文。"}],
     }
     try:
-        with pytest.raises(CoScienceError) as caught:
-            await gateway.run_agent(
-                "chat",
-                payload,
-                alias_map={"E1": "ev1"},
-                project_id="p1",
-                stream=True,
-                fault="fake_quote",
-            )
+        result = await gateway.run_agent(
+            "chat",
+            payload,
+            alias_map={"E1": "ev1"},
+            project_id="p1",
+            stream=True,
+            fault="fake_quote",
+        )
     finally:
         db.dispose()
-    assert caught.value.code == "MODEL_SCHEMA_VIOLATION"
-    violations = caught.value.detail.get("violations") or []
-    rejected = {field for item in violations for field in item.get("fields", [])}
-    assert {"quote", "page"} <= rejected
+    for statement in result.get("statements") or []:
+        assert "quote" not in statement
+        assert "page" not in statement
 
 
 async def test_mock_normal_answer_adapts_harmless_legacy_fields(tmp_path) -> None:

@@ -440,8 +440,36 @@ def test_matrix_stance_rules_and_side_uniqueness() -> None:
     }
     assert get_contract("matrix").validate(payload, ctx)
     payload["cells"][0]["text"] = "却有内容"
-    with pytest.raises(CoScienceError):
-        get_contract("matrix").validate(payload, ctx)
+    payload["cells"][0]["evidence_ids"] = ["E1"]
+    validated = get_contract("matrix").validate(payload, ctx)
+    assert validated["cells"][0]["text"] == ""
+    assert validated["cells"][0]["evidence_ids"] == []
+
+    insufficient_payload = {
+        "cells": [
+            {
+                "document_id": "doc_1",
+                "dimension_key": "research_question",
+                "text": "原文仅提及框架，未充分说明细节。",
+                "stance": "insufficient_evidence",
+                "evidence_ids": ["E1"],
+            }
+        ]
+    }
+    validated_insufficient = get_contract("matrix").validate(insufficient_payload, ctx)
+    assert validated_insufficient["cells"][0]["text"] == "原文仅提及框架，未充分说明细节。"
+
+    summary_ctx = context("paper_card", group_kind="summary", group_keys=SUMMARY_SLOTS)
+    summary_with_forbidden = _valid_card_summary()
+    summary_with_forbidden["summary_sentences"][0].pop("verification_note")
+    summary_with_forbidden["summary_sentences"][1]["verification_note"] = None
+    summary_with_forbidden["summary_sentences"][0]["quote"] = "model quote"
+    summary_with_forbidden["summary_sentences"][0]["page"] = 3
+    cleaned_summary = get_contract("paper_card").validate(summary_with_forbidden, summary_ctx)
+    assert cleaned_summary["summary_sentences"][0]["verification_note"] == ""
+    assert cleaned_summary["summary_sentences"][1]["verification_note"] == ""
+    assert "quote" not in cleaned_summary["summary_sentences"][0]
+    assert "page" not in cleaned_summary["summary_sentences"][0]
 
     diffs_ctx = context(
         "matrix",

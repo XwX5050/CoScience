@@ -21,6 +21,7 @@ from typing import Any, Literal
 
 from ..errors import CoScienceError
 from ..llm.smalltalk import SMALLTALK_SYSTEM_PROMPT
+from ..services.evidence import FORBIDDEN_MODEL_FIELDS
 from .schemas import arr, canonical, enum, evidence_ids, obj, string
 
 ContractMode = Literal["structured", "agent", "text", "json_text"]
@@ -193,6 +194,9 @@ class _Validator:
             self.add(field_path, "object_expected")
             return None
         expected = list(keys)
+        for key in list(value):
+            if key in FORBIDDEN_MODEL_FIELDS and key not in expected:
+                value.pop(key, None)
         missing = [key for key in expected if key not in value]
         if missing and not allow_missing:
             self.add(field_path, "missing_fields", fields=missing[:8])
@@ -271,6 +275,8 @@ def _statement_object(
     aliases: Iterable[str],
     text_max: int = 800,
 ) -> dict[str, Any] | None:
+    if isinstance(item, dict) and ("verification_note" not in item or item.get("verification_note") is None):
+        item["verification_note"] = ""
     value = validator.object(
         item,
         path,
@@ -517,6 +523,8 @@ def _validate_card_summary(data: dict[str, Any], context: ContractContext) -> di
         slots: list[str] = []
         for index, item in enumerate(sentences):
             path = f"summary_sentences[{index}]"
+            if isinstance(item, dict) and ("verification_note" not in item or item.get("verification_note") is None):
+                item["verification_note"] = ""
             entry = validator.object(
                 item,
                 path,
@@ -573,6 +581,8 @@ def _validate_card_template(data: dict[str, Any], context: ContractContext) -> d
         seen: list[str] = []
         for index, item in enumerate(entries):
             path = f"template_fields[{index}]"
+            if isinstance(item, dict) and ("verification_note" not in item or item.get("verification_note") is None):
+                item["verification_note"] = ""
             entry = validator.object(
                 item,
                 path,
@@ -684,11 +694,14 @@ def _validate_matrix_cells(data: dict[str, Any], context: ContractContext) -> di
             dimension = validator.choice(entry.get("dimension_key"), f"{path}.dimension_key", dimensions)
             text = validator.text(entry.get("text"), f"{path}.text", min_length=0, max_length=1200)
             stance = validator.choice(entry.get("stance"), f"{path}.stance", MATRIX_STANCES)
-            aliases = validator.evidence(entry.get("evidence_ids"), f"{path}.evidence_ids")
-            if stance == "reported" and not text.strip():
-                validator.add(f"{path}.text", "reported_requires_text")
-            if stance != "reported" and (text.strip() or aliases):
-                validator.add(path, "not_reported_requires_empty")
+            validator.evidence(entry.get("evidence_ids"), f"{path}.evidence_ids")
+            if stance == "not_reported":
+                entry["text"] = ""
+                entry["evidence_ids"] = []
+            elif stance == "reported" and not text.strip():
+                entry["stance"] = "insufficient_evidence"
+                entry["text"] = ""
+                entry["evidence_ids"] = []
             seen.append((document_id, dimension))
         if len(cells) == len(expected):
             if len(set(seen)) != len(seen):
