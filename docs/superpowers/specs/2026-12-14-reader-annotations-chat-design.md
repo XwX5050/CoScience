@@ -11,10 +11,10 @@
 
 本设计把用户已批准的方案 A 落成四条互相独立、可分别验收的改动：
 
-1. **个人批注与 AI 证据白名单解耦。** 批注是用户写给自己看的本地数据，保存时不再要求引文能在解析文本中唯一定位，也不再把用户选区改写成证据原文。`evidence_id` 只在客户端明确提交时保存为可选的“关联证据”回链；没有 `evidence_id`、引文与证据不一致、备注为空、选区跨块或只有页码，都可以保存。服务端仍校验项目/文档归属、`kind` 白名单、字符串类型、`locator.page_index` 和显式证据的跨项目/跨论文越权。AI 回答的引用仍只来自 `clean_and_validate` 的证据白名单，个人批注从不进入该白名单。
+1. **个人批注与 AI 证据白名单解耦。** 批注是用户写给自己看的本地数据，保存时不再要求引文能在解析文本中唯一定位，也不再把用户选区改写成证据原文。`evidence_id` 只在客户端明确提交时保存为可选的“关联证据”回链；没有 `evidence_id`、引文与证据不一致、备注为空、选区跨块、只有页码，或旧数据省略 `locator`/`page_index`（文档级批注），都可以保存/保留。服务端仍校验项目/文档归属、`kind` 白名单、字符串类型、`locator` 存在时的对象/页码类型，以及显式证据的跨项目/跨论文越权。AI 回答的引用仍只来自 `clean_and_validate` 的证据白名单，个人批注从不进入该白名单。
 2. **原文 PDF.js 与结构化重排成为同级视图。** 两者占据同一个阅读内容区，用工具栏的“原文 / 重排”切换；重排不再是模态 `<dialog>`，不再遮挡原文，也不再需要“关闭重排/焦点归还”。缩略图改为一个可访问的模态对话框（复用现有 `Dialog`），侧聊移出阅读器布局。
 3. **fit-width 按实际容器和每一页计算。** 自动适应宽度不再使用全文档单一缩放，也不再被 `MIN_ZOOM=0.5` 向上钳制；每一页按自己的页面宽高、当前可用内容和该页是否显示批注计算缩放。批注栏只有在“页面仍至少 480px 宽”时才与页面并排，否则下移到页下方。1024、1440、1920 和窄屏浏览器下，适应宽度模式不得出现横向溢出；不允许用 `overflow: hidden` 掩盖。
-4. **侧聊是独立的原生窗口/浏览器标签，拥有按文献绑定的独立会话。** 桌面端用 Tauri 第二窗口，同一篇文献只保留一个窗口，再次打开聚焦原窗口；浏览器端回退为独立标签。侧聊不读写主窗口的 `coscience.conversationId`，不出现在主对话列表，不共用主对话历史；只恢复该文献绑定的会话。打开窗口只解析/创建会话行并读取消息，不创建 turn、不调用模型；关闭侧聊窗口只销毁该窗口，不触发 `begin_shutdown`，不停止 sidecar 或主程序。
+4. **侧聊是独立的原生窗口/浏览器标签，拥有按文献绑定的独立会话。** 桌面端用 Tauri 第二窗口，同一篇文献只保留一个窗口，再次打开聚焦原窗口；浏览器端回退为独立标签，按文献保存窗口句柄，句柄存活时只 `focus()`，句柄丢失时用 `_blank` 新开、不承诺恢复未提交草稿，持久历史仍按 `document_id` 恢复。侧聊不读写主窗口的 `coscience.conversationId`，不出现在主对话列表，不共用主对话历史；只恢复该文献绑定的会话。打开窗口只解析/创建会话行并读取消息，不创建 turn、不调用模型；关闭侧聊窗口只销毁该窗口，不触发 `begin_shutdown`，不停止 sidecar 或主程序。
 
 四条改动共享以下底线（完整不变量见 3.1）：
 
@@ -94,7 +94,7 @@ A4 单页在现有 E2E 覆盖的 1024/1440 下确实没有全局溢出（`apps/w
 
 ### 2.1 目标
 
-1. **个人批注可保存**：不一致选区、空白备注、无 `evidence_id`、跨块、OCR 文本、只有页码的批注都能保存；重解析不删除、不丢页、不静默改写。
+1. **个人批注可保存**：不一致选区、空白备注、无 `evidence_id`、跨块、OCR 文本、只有页码的批注都能保存；省略 `locator`/`page_index` 的旧文档级批注仍可写入/保留并为文档级；重解析不删除、不丢页、不静默改写。
 2. **批注与证据分层**：个人批注显示为“我的批注”，AI 证据仍显示为证据高亮/引用 chip；批注的 `evidence_id` 只是可选回链，不参与引用白名单。
 3. **原文/重排同级**：同一内容区、同一页码、可键盘切换、可回退；重排不再用模态遮住原文。
 4. **适应宽度真的适应**：按实际容器、按每一页、无 0.5 下限；1024/1440/1920/窄屏浏览器无横向溢出；批注在窄容器下移到页下方。
@@ -151,7 +151,7 @@ A4 单页在现有 E2E 覆盖的 1024/1440 下确实没有全局溢出（`apps/w
 ```
 
 - `rects` 是与 `Evidence.bbox` 相同的**页面归一化坐标**：左上角原点，`0 <= x0 < x1 <= 1`、`0 <= y0 < y1 <= 1`，按 PDF.js 页面元素的实际宽高归一化。旋转页以显示后的页面矩形为准；不做第二套坐标变换。
-- `rects` 最多 64 个；客户端只提交面积大于 0 的矩形。服务端把 `locator` 当作不透明白盒存储；现有的 `locator` 必须是对象、`page_index` 必须是非负整数的校验保留（`server/app/api/v1/documents.py:126-154`）。
+- `rects` 最多 64 个；客户端只提交面积大于 0 的矩形。`locator` 可省略或为空对象（旧客户端/旧数据），若提供必须是对象；`page_index` 若提供必须是非负整数（`server/app/api/v1/documents.py:138-145` 只在字段存在时校验）。`page_index` **不是所有批注的必填项**：省略表示**文档级批注**；只有 UI 的“本页批注”新建路径必须带 `page_index`。服务端不得把缺页码的批注强制放到第 0 页。
 - `block_id`、`evidence_ids` 是可选提示；`evidence_id` 顶层字段只在客户端明确提交时保存。**服务端不再从 `quote` 反查证据**，不自动补 `evidence_id`，不改写 `quote`。
 - `quote` 是用户选区原文：只去掉首尾空白用于空值判断与存储，内部换行、连字符、OCR 错字一律不改写、不做规范化；`comment` 是纯文本备注，可以为空。
 
@@ -165,36 +165,38 @@ A4 单页在现有 E2E 覆盖的 1024/1440 下确实没有全局溢出（`apps/w
 | `kind` 不是 `support/refute/question/definition` | `422 VALIDATION_FAILED` |
 | `comment` 不是字符串 | `422 VALIDATION_FAILED` |
 | `quote` 不是字符串 | `422 VALIDATION_FAILED` |
-| `locator` 不是对象；或 `locator.page_index` 不是非负整数 | `422 VALIDATION_FAILED` |
+| `locator` 存在但不是对象；或 `locator.page_index` 存在但不是非负整数 | `422 VALIDATION_FAILED` |
 | `comment.strip()` 与 `quote.strip()` 都为空 | `422 VALIDATION_FAILED`（“批注内容不能为空”） |
-| `quote` 为空、`comment` 非空、但没有 `locator.page_index` | `422 VALIDATION_FAILED`（页级批注必须有页码） |
-| `quote` 为空、`comment` 非空、提供 `evidence_id` | 保存批注，`evidence_id` 存 `null`；页级批注无引文，不建立证据回链，避免导出时用证据 quote 冒充用户引文 |
+| `locator` 省略、为空对象或没有 `page_index`，且内容非空 | 201；保存为**文档级批注**（旧客户端/旧数据契约）；不伪造第 0 页，不建立页锚点 |
+| `quote` 为空、`comment` 非空、有 `page_index` | 201；保存为页级批注；UI 的“本页批注”入口要求备注 |
 | `evidence_id` 是空白字符串 | 按 `null` 处理 |
 | `evidence_id` 指向不存在的证据行 | 保存成功，`evidence_id` 存 `null`；响应中的 `evidence_id` 为 `null`，客户端提示“证据链接已失效，批注已保存” |
 | `evidence_id` 存在但 `project_id` 不同 | `422 EVIDENCE_CROSS_PROJECT`，不保存（越权硬错误） |
 | `evidence_id` 存在但 `document_id` 不同 | `422 EVIDENCE_OUT_OF_SCOPE`，不保存（越权硬错误） |
-| `evidence_id` 存在、同项目同论文，但 `locator.page_index` 与证据页不同 | 保存批注，`evidence_id` 存 `null`（丢回链）；避免卡片链接指向该页不可见的证据 |
-| `evidence_id` 存在且同项目同论文（页一致或未给页码） | 保存该 id，作为可选回链；**不比较 `quote` 与 `evidence.quote_raw`** |
+| `evidence_id` 存在、同项目同论文，且 `page_index` 存在但与证据页不同 | 保存批注，`evidence_id` 存 `null`（丢回链）；避免卡片链接指向该页不可见的证据 |
+| `evidence_id` 存在、同项目同论文，且 `page_index` 省略或与证据页一致 | 保存该 id，作为可选回链；**不比较 `quote` 与 `evidence.quote_raw`**；`page_index` 省略时显示为文档级批注 |
 | 没有 `evidence_id` | 保存 `null`；不调用 `locate_quote`，不因命中多处/零命中报错 |
 
-顺序约束：先做文档/项目归属和 `kind/comment/quote/locator` 基础校验；只要显式 `evidence_id` 存在但跨项目/跨论文，一律 422（即使引文为空）；归属通过后，才因空引文、页不一致或证据行不存在而丢弃回链。
+顺序约束：先做文档/项目归属和 `kind/comment/quote/locator` 基础校验；只要显式 `evidence_id` 存在但跨项目/跨论文，一律 422（即使引文为空）；归属通过后，才因证据行不存在或（`page_index` 存在且与证据页不同）丢弃回链。**`page_index` 省略时不做跨页判定**，保留显式同文档回链并显示为文档级批注。旧客户端省略 `locator`/`page_index` 的 201 契约保持不变（`server/tests/test_round14_library_review.py:29`、`server/tests/test_review_final_http_utc.py:319-323`）。
 
 关键点：
 
 - **不再抛出**批注路径的 `EVIDENCE_QUOTE_NOT_FOUND`。错误码本身保留在 `server/app/errors.py:28`，`locate_quote`/`require_single_hit`（`server/app/services/evidence.py:672-703`）保留给证据定位相关代码；它们不再是批注保存的一部分。
 - 不做“引文与证据规范化后互相包含”的校验（删除 `userdata.py:85-93` 的分支）。
 - `evidence_id` 失效时选择“保存批注、丢掉回链”，而不是“拒绝用户数据”；跨项目/跨论文仍硬拒绝，因为那是数据归属错误，不是正常的解析版本变化。
-- 备注为空但选区非空是合法的“只高亮不写字”批注；页级批注必须有备注，否则没有任何可显示内容。
+- 备注为空但选区非空是合法的“只高亮不写字”批注；页级批注在引文为空时必须有备注，否则没有任何可显示内容。
 
 #### 3.2.3 读取与展示
 
-- **原文视图**：每页右侧（宽容器）或页下方（窄容器）显示该页全部批注卡片；卡片编号按页、纵向位置、创建顺序稳定排序。无 `evidence_id` 的批注不显示“基于旧解析”；有 `evidence_id` 但证据已不在当前 `currentEvidenceIds` 中时保留现有“基于旧解析”标记（`OriginalPdfViewer.tsx:525-560`）。
-- **页面着色**：优先级为 `locator.rects` > 关联证据 `bbox` > 当前页同 `block_id` 的块 `bbox` > 不画着色。个人批注使用现有灰色 `.pdf-annotation-tint`，AI 证据使用现有琥珀色 `.pdf-evidence`；两种颜色不得互换。无任何几何锚点时，批注仍出现在卡片列表，不丢失。
-- **卡片内容**：标签“我的批注”；有引文显示引文；有备注显示备注；有 `evidence_id` 显示“关联证据”按钮（点击定位证据高亮），不显示引用 chip、核验徽标或“已核验/未核验”。证据已失效（不在当前 `currentEvidenceIds`）时，按钮只定位到批注页、不高亮，并显示“基于旧解析”。引文为空时显示“本页批注”。
-- **重排视图**：块内批注保持现有 `MarginNotes` 的行内编号；页末增加“本页其他批注”区，显示 `page_index` 匹配但 `block_id` 已不存在、或引文与当前块不匹配的批注，并标注“原文段落已重排”。该区只展示已有数据，不重新匹配、不改写引文。
-- **计数**：阅读器元信息里的“N 条批注”只统计个人批注；证据数量不出现在这里。
+- **原文视图（页级）**：每页右侧（宽容器）或页下方（窄容器）显示该页的页级批注卡片；卡片编号按页、纵向位置、创建顺序稳定排序。无 `evidence_id` 的批注不显示“基于旧解析”；有 `evidence_id` 但证据已不在当前 `currentEvidenceIds` 中时保留现有“基于旧解析”标记（`OriginalPdfViewer.tsx:525-560`）。
+- **文档级批注**：`locator` 省略、为空或没有 `page_index` 的批注（含旧数据）不得渲染到第 0 页；原文/重排都在阅读器顶部的“文档级批注”区显示，卡片带“文档级”标签。`OriginalPdfViewer` 必须把这类批注从按页分组中分离，不能继续用 `locator.page_index ?? 0`；有显式证据回链时点击定位到证据页，没有则留在文档级区。
+- **页面着色**：优先级为 `locator.rects` > 关联证据 `bbox` > 当前页同 `block_id` 的块 `bbox` > 不画着色。无 `page_index` 的文档级批注不参与页面着色。个人批注使用现有灰色 `.pdf-annotation-tint`，AI 证据使用现有琥珀色 `.pdf-evidence`；两种颜色不得互换。无任何几何锚点时，批注仍出现在卡片列表，不丢失。
+- **卡片内容**：标签“我的批注”；有引文显示引文；有备注显示备注；有 `evidence_id` 显示“关联证据”按钮（点击定位证据高亮），不显示引用 chip、核验徽标或“已核验/未核验”。页级批注可用当前页 `currentEvidenceIds` 快速判断；文档级批注不得因证据不在当前加载页就误标旧，失效状态以证据 `state` 为准。证据已失效时，按钮只定位到批注页/证据页、不高亮，并显示“基于旧解析”。引文为空时，页级显示“本页批注”，无 `page_index` 显示“文档级批注”。
+- **重排视图**：块内批注保持现有 `MarginNotes` 的行内编号；页末增加“本页其他批注”区，显示 `page_index` 匹配但 `block_id` 已不存在、或引文与当前块不匹配的批注，并标注“原文段落已重排”。顶部另有“文档级批注”区。两区都只展示已有数据，不重新匹配、不改写引文。
+- **计数**：阅读器元信息里的“N 条批注”统计个人批注总数，包含文档级批注；证据数量不出现在这里。
+- **定位**：文档级批注有证据回链时定位到证据所在页；无回链时滚动到文档级区；不跳第 0 页。证据不在当前已加载页时，按 `evidence_id` 读取 `GET /api/v1/evidence/{id}` 取 `page_index`/`state` 再导航；读取失败或已失效时只显示“关联证据”标签，不高亮、不跳第 0 页。
 - **选择菜单**：原文视图的“加批注”不再以 `blockId/evidenceIds` 为禁用条件；只要有非空选区就可打开。跨页选区不创建批注（无法用单页锚点表达），显示一次非阻塞提示“请在同一页内选择”；同页跨块选区允许，保存多个 `rects`。
-- **页级批注入口**：每页页眉/页标签提供“本页批注”按钮，打开同一个编辑卡片，`quote=""`、`locator={page_index}`，备注必填。这样扫描页/无文本层页/OCR 页也能批注，且不需要编造引文。
+- **页级批注入口**：每页页眉/页标签提供“本页批注”按钮，打开同一个编辑卡片，必须带 `page_index`，`quote=""` 时备注必填。这样扫描页/无文本层页/OCR 页也能批注，且不需要编造引文。本设计不提供新建文档级批注的 UI；文档级批注只用于旧数据/API 客户端兼容。
 - **以服务端响应为准**：批注保存成功后，本地卡片与列表必须使用响应里的 `quote/comment/locator/evidence_id` 回填；不得用请求体覆盖响应，尤其是服务端丢弃失效 `evidence_id` 时。若请求带非空 `evidence_id` 而响应为 `null`，提示“证据链接已失效，批注已保存”。
 - **窄屏编辑卡片**：卡片 `max-width: min(304px, calc(100vw - 24px))`，位置同时受左右 12px 约束；在 360/430px 宽度下不得超出视口。
 - **键盘**：重排视图保留 F10 / Ctrl+Shift+N 在块上打开批注菜单；原文视图的页级批注按钮可 Tab 到达；编辑卡片打开后焦点进入备注框，Escape 关闭并把焦点还给触发元素。它不是模态，不设焦点陷阱。
@@ -206,7 +208,8 @@ A4 单页在现有 E2E 覆盖的 1024/1440 下确实没有全局溢出（`apps/w
 - 没有 `evidence_id` 的批注永远不因解析版本变化而被标记失效；这正是“个人批注与证据解耦”的可观察结果。
 - `block_id` 在新解析中不存在时，原文视图仍按 `page_index` 显示卡片（块 `bbox` 回退失效，不画着色）；重排视图进入“本页其他批注”。不自动把批注改挂到同文本的新块，避免错误归属。
 - 合并文献时沿用现有规则：无 `evidence_id` 的批注跟随 master 文档，带 `evidence_id` 的批注留在原版本（`server/app/services/merge.py:353-365`）。本设计不改变该规则；由于不再自动回填 `evidence_id`，普通个人批注默认是“自由批注”，会跟随 master。
-- 若 `page_index` 超出当前文档页数，原文视图把卡片显示在最后一页并标注“原第 N 页（页数已变化）”；重排视图放入“本页其他批注”。不删除、不静默改页码。
+- `locator` 缺失/无 `page_index` 的旧批注不做迁移、不回填页码；保持文档级展示。导出不把缺失 `page_index` 改写成 0：有证据时沿用现有 evidence page 作为 `page_number`，没有则为 `null`；import 原样恢复 `locator`。
+- 若 `page_index` 存在且超出当前文档页数，原文视图把卡片显示在最后一页并标注“原第 N 页（页数已变化）”；重排视图放入“本页其他批注”。不删除、不静默改页码。
 
 #### 3.2.5 隐私边界
 
@@ -307,14 +310,16 @@ A4 单页在现有 E2E 覆盖的 1024/1440 下确实没有全局溢出（`apps/w
 - **桌面端**：`hasTauriBridge()` 为真时调用新命令 `open_side_chat_window(document_id)`。命令同步执行在主线程：
   - 校验 `document_id` 匹配 `^[A-Za-z0-9_-]{1,64}$`，否则拒绝；
   - label 固定为 `side-chat-{document_id}`；
-  - 已存在同 label 窗口则 `show()` + `set_focus()` + `unminimize()`，不重建、不重载；
+  - 已存在同 label 窗口则 `show()` + `set_focus()` + `unminimize()`，不重建、不重载；WebView 内存中的未提交草稿保留。新建窗口不承诺未提交草稿，持久历史按 `document_id` 恢复。
   - 否则用 `WebviewWindowBuilder` 创建 420×760（最小 360×480）窗口，加载 `WebviewUrl::App("index.html")`，通过 `initialization_script` 注入 `window.__COSCIENCE_SIDE_CHAT__ = { documentId }`，标题“CoScience 侧聊”。
   - 用 `serde_json` 编码注入值；不把 `document_id` 直接拼进脚本字符串。
-- **浏览器端**：`window.open(url, "coscience-side-chat-" + documentId, "popup,width=440,height=780")`，其中
-  `url = location.origin + "/?side-chat=1&document=" + encodeURIComponent(documentId)`。同名窗口已存在时浏览器聚焦原标签；URL 不含引文、备注、token 或会话 id。
-  - `window.open` 返回 `null`（弹窗被拦截）时，显示可点击的“在新标签打开侧聊”链接和说明；不退回主对话内嵌侧聊。
+- **浏览器端**：不使用 `popup/width/height` features，也不使用命名 target 作为复用机制；每次需要新开时用 `window.open(url, "_blank")` 打开独立标签。命名 target 会在已有命名上下文时把该上下文导航到非空 URL，可能重载并覆盖未提交草稿，因此禁用。`url = location.origin + "/?side-chat=1&document=" + encodeURIComponent(documentId)`，URL 不含引文、备注、token 或会话 id。
+  - 主阅读器维护应用级/模块级 `Map<documentId, Window>` 句柄（放在 `PdfPage` 卸载后仍存活的单例，不放在组件局部 state）。点击“侧聊”时：句柄存在且 `!handle.closed` → 只调用 `handle.focus()`，不再调用 `window.open`、不导航/不重载；侧标签内存里的未提交草稿保留。句柄不存在或 `closed` → 用 `window.open(url, "_blank")` 新开标签并保存返回的句柄。
+  - 句柄丢失（主窗口刷新/关闭后重开、浏览器未返回句柄）时按 `_blank` 新开；**不承诺恢复未提交草稿**；持久历史仍按 `document_id` 从服务端恢复。句柄存活时不因“同篇复开”而 Reload。
+  - 若浏览器拒绝或忽略 `handle.focus()`，不重新调用 `window.open` 非空 URL；保持现有标签不变，提示用户手动切换到已打开的侧聊标签。
+  - `window.open` 返回 `null`（被拦截）时，显示可点击的“在新标签打开侧聊”链接：`target="_blank" rel="noopener noreferrer"`。该链接不保存句柄，后续点击可能再开新标签；同样不承诺未提交草稿；不退回主对话内嵌侧聊。
   - 工具栏“侧聊”是同步打开，不经过 await；主窗口“问 AI”在 POST turn 之后打开，浏览器可能因用户手势已过期而拦截，此时按 D10 显示链接。问题已持久化到侧聊会话，链接打开后仍能看到，不丢。
-  - 打开后设置 `win.opener = null`，避免反向 tabnabbing。
+  - 成功拿到 `win` 后设置 `win.opener = null`，避免反向 tabnabbing；这不会使父窗口保存的句柄失效，`win.closed`/`win.focus()` 仍可用。
 - 侧聊窗口不渲染 `AppShell`、主侧栏、项目导航或阅读器；只渲染标题栏（文献标题 + 关闭）、Thread、Composer、Toast。窗口关闭使用 Tauri `getCurrentWindow().close()`（桌面）或 `window.close()`（浏览器）。
 - 窗口/标签尺寸变化不改变主窗口布局；主窗口侧栏展开/收起也不影响已打开的侧聊窗口。
 
@@ -331,7 +336,7 @@ conversations.document_id  VARCHAR(40) NULL
 - 迁移 `server/alembic/versions/0009_side_chat_conversations.py`（`down_revision = "0008_add_block_type"`）：只加列、加 FK、加唯一索引，不回填。SQLite 允许多个 NULL，所以所有既有主会话保持 `document_id=NULL`。
 - 既有主会话、分支、消息、导出全部不受影响；`document_id=NULL` 即“主对话”。
 - `get_or_create_conversation` 和 `GET /conversations` 都必须过滤 `document_id IS NULL`：主对话列表和主会话恢复永远看不到侧聊（`chat.py:43-59`；`conversations.py:30-48`）。
-- `create_branch` 继承 `document_id` 会违反唯一索引；因此对 `document_id != NULL` 的父会话拒绝分支（`422 CONFLICT`）。侧聊窗口不提供分支入口。
+- `create_branch` 继承 `document_id` 会违反唯一索引；因此对 `document_id != NULL` 的父会话拒绝分支，返回 `409 CONFLICT`（`CONFLICT` 在 `server/app/errors.py:45` 固定映射 409，不得改成 422）。侧聊窗口不提供分支入口；直接调用 `POST /conversations` 带侧聊 `parent_id` 也在 API 层拒绝，不创建分支、不改父会话/消息。
 - 合并文献沿用软删除：被合并文档的侧聊仍指向原文档，不迁移到 master；原文档恢复后侧聊仍可打开。这是“侧聊随文档版本”的明确规则，不把多个版本的侧聊拼成一条。
 - 导出/导入保留侧聊：`conversations_entries` 增加可空 `document_id`（`export_format.py:409-420`），`import_restore` 校验它属于归档文档集合后恢复（`import_restore.py:530-556`、`:1250-1263`）。未知文档 id、或同一归档内同一 `document_id` 出现两条侧聊，都使归档校验失败，不静默降级成主对话，避免恢复后污染主列表或违反唯一索引。
 - 导出只包含 `document_id` 属于本次归档 active `document_ids` 的侧聊；该会话及其消息/消息证据链接一并排除，被合并/软删除文档的侧聊留在本地 DB，不进入归档，避免归档出现“会话引用了未导出文档”或孤儿消息的失败。这与现有导出只带 active 文档（`export_collect.py:630-637`）一致；隐藏文档的侧聊不因导出被删除，恢复文档后仍可打开。
@@ -439,6 +444,7 @@ fn close_action(label: &str) -> CloseAction
 | 侧聊入口缺少 `document_id`，或原生初始化脚本未注入 | 显示“侧聊配置缺少文献”+ 关闭；不回退主界面/主对话（原生可通过窗口 label `side-chat-*` 检测） |
 | 侧聊接口 404（文档不存在/已删除） | 侧聊窗口显示“无法打开该文献侧聊”+ 关闭；不回退主对话 |
 | 侧聊接口 422/500 | 显示错误与重试；不创建主会话、不调用模型 |
+| 直接 API 对侧聊会话做分支 | `409 CONFLICT`；不创建分支；父会话与消息不变 |
 | 本地服务未就绪 | 复用 `SidecarBanner` 的启动/重试提示；侧聊接口在 ready 前不调用 |
 | 侧聊没有消息 | 显示空状态与文献级 starters（总结这篇文献、研究方法、对照项目其他论文）；不自动发送 |
 | 侧聊 turn 失败/取消 | 复用现有 Thread 错误/取消展示；不生成替代答案 |
@@ -471,7 +477,8 @@ fn close_action(label: &str) -> CloseAction
 
 - `0009_side_chat_conversations` 只加 `conversations.document_id`（可空、FK、唯一索引），不回填、不删除。旧版本代码忽略该列；回滚代码不会丢数据，但回滚迁移会丢侧聊绑定，不作为支持路径。
 - 新接口 `POST /documents/{id}/side-conversation`；会话响应新增可空 `document_id`；主列表/主会话查询过滤 `document_id IS NULL`。
-- 批注 API 请求/响应结构不变（`locator` 仍是 JSON 对象）；行为变化见 6.2。`EVIDENCE_QUOTE_NOT_FOUND` 错误码保留，但不再由批注保存抛出。
+- 批注 API 请求/响应结构不变（`locator` 仍是 JSON 对象）；`locator` 可省略，省略或无 `page_index` 表示文档级批注，不新增 `page_index` 必填。`EVIDENCE_QUOTE_NOT_FOUND` 错误码保留，但不再由批注保存抛出。`server/tests/test_round14_library_review.py:29` 与 `server/tests/test_review_final_http_utc.py:319-323` 的“省略 locator 仍 201”契约必须保持。
+- 侧聊会话分支拒绝固定为 `409 CONFLICT`（与 `server/app/errors.py:45` 一致），不新增/修改全局错误映射。
 - 导出/导入会话条目新增可空 `document_id`；旧归档没有该字段时按主会话恢复（保持旧行为），新归档按文档绑定恢复。
 - 重新生成 OpenAPI 与 `apps/web/src/api/schema.ts`；生成物不手改。
 
@@ -483,6 +490,10 @@ fn close_action(label: &str) -> CloseAction
 | 有 `evidence_id`、引文与证据原文不一致 | 422 | 201，保留用户引文与显式回链 |
 | 有 `evidence_id` 但证据行已不存在 | 409 | 201，`evidence_id=null` + 客户端提示 |
 | 备注为空、选区非空 | UI 禁用保存 | 201，只存引文 |
+| 省略 `locator` 或无 `page_index` 的文档级批注 | 201（现状） | 201；文档级展示，不伪造第 0 页；不迁移 |
+| `page_index` 缺省 + 显式同文档证据（引文一致时） | 201（现状不校验页） | 201；保留回链；不做跨页判定 |
+| 有 `page_index` 且与证据页不同（引文一致时） | 201（现状不校验页） | 201；`evidence_id=null`（丢回链） |
+| 侧聊会话分支 | 无（新增） | `409 CONFLICT`；不创建分支；父会话/消息不变 |
 | 选区无 `blockId`/`evidenceIds` | UI 禁用“加批注” | 可保存；页级锚点/rects |
 | 重排 | 模态 dialog，Escape 关闭 | 同级视图，URL `view=reflow`，无焦点陷阱 |
 | 阅读器侧聊 | 内嵌，复用主会话/localStorage | 独立窗口/标签，独立会话，不碰主会话 |
@@ -493,6 +504,8 @@ fn close_action(label: &str) -> CloseAction
 
 除下列重点外，实施时用 `rg 'reader-side|reflowOpen|onFitWidth|coscience.conversationId'` 全量排查受影响测试；任何依赖旧 dialog、内嵌侧栏或主会话 localStorage 的断言都必须改写为新契约，不得静默删除或只改快照。
 
+- **必须保持、不得改写**：`server/tests/test_round14_library_review.py:29` 与 `server/tests/test_review_final_http_utc.py:319-323` 均断言省略 `locator` 的合法批注返回 201；新契约继续 201（文档级批注）。
+- **新增测试**：省略 `page_index` + 显式同文档 `evidence_id` 返回 201 且保留回链、显示文档级；`page_index` 缺省时跨页判定不执行；有 `page_index` 且与证据页不同才丢回链；文档级批注不出现在第 0 页。
 - `server/tests/test_userdata_and_exports.py:184-199`：同一测试的前半段从“只传匹配引文会自动得到 `evidence_id`”改为“不传 `evidence_id` 时恒为 `null`（不自动反查）；显式传 `evidence_id` 时才保留回链”；后半段从“改写引文必须 422”改为“改写引文 201、`evidence_id=null`、列表可见”。保留“重解析后仍在”的断言（`:28-44`）。
 - `server/tests/test_regressions_round4.py:170-185`：从“引文不一致 422”改为“不一致仍 201，显式 `evidence_id` 保留，用户引文不被改写”；跨项目/跨论文仍 422。
 - `apps/web/e2e/continuous-reader.spec.ts:132-151`：从 dialog/Escape/焦点归还改为 `aria-pressed` 视图切换、URL、页码保持、无 dialog。
@@ -520,7 +533,7 @@ fn close_action(label: &str) -> CloseAction
 | A2 | 同上 | 选中一段**没有证据命中**的文字，不传 `evidence_id` | 201；`evidence_id=null`；`locator.rects` 保存；原文页有灰色批注着色/编号；不因无 block 被禁用 |
 | A3 | 同上 | 选中文字、备注留空、保存 | 201；`comment=""`；卡片只显示引文；列表/重解析后仍在 |
 | A4 | 同上 | 在扫描页/无文本层页点击“本页批注”，只写备注 | 201；`quote=""`；`locator.page_index` 正确；卡片显示“本页批注”；不生成假引文 |
-| A5 | 同一文献重解析前已存在 A1–A4 的批注 | 触发 `POST /documents/{id}/reprocess {stage:"parse"}` 并等待 complete | 四条批注 id/quote/comment/rects/page_index 全部保留；无 `evidence_id` 的批注不被标“基于旧解析”；有旧证据的批注仍显示且可读 |
+| A5 | 同一文献重解析前已存在 A1–A4、A13、A14 的批注 | 触发 `POST /documents/{id}/reprocess {stage:"parse"}` 并等待 complete | 所有批注 id/quote/comment/rects/page_index（若有）全部保留；文档级批注仍为文档级；无 `evidence_id` 的批注不被标“基于旧解析”；有旧证据的批注仍显示且可读 |
 | A6 | 批注引文在解析文本中命中多处/零命中 | 不传 `evidence_id` 保存 | 201；`evidence_id=null`；不返回 422；不自动挑一个证据 |
 | A7 | 提交不存在/已删除的 `evidence_id` | 保存 | 201；响应 `evidence_id=null`；UI 提示链接失效；批注正文保留 |
 | A8 | 提交另一个项目/另一篇论文的 `evidence_id` | 保存 | 422 `EVIDENCE_CROSS_PROJECT` 或 `EVIDENCE_OUT_OF_SCOPE`；不写入；草稿保留 |
@@ -528,6 +541,8 @@ fn close_action(label: &str) -> CloseAction
 | A10 | 跨页选区 | 在原文视图跨两页拖选 | 不创建批注；显示“请在同一页内选择”；不产生半条/错误页批注 |
 | A11 | 选区文字恰好等于某条证据原文 | 不传 `evidence_id` 保存 | 201；`evidence_id=null`（不自动反查）；只有显式传 `evidence_id` 的场景才建立回链（与 A1 对照） |
 | A12 | 提交同文档另一页的 `evidence_id`，`locator.page_index` 为当前页 | 保存 | 201；`evidence_id=null`；批注保留在当前页；不把证据错误挂到当前页 |
+| A13 | 旧客户端/旧数据创建不带 `locator` 的批注（`comment` 非空） | `POST /documents/{id}/annotations`，body 不含 `locator` | 201；`locator={}`；显示为“文档级批注”，不在第 0 页；列表/导出/导入保留；与 `test_round14_library_review`/`test_review_final_http_utc` 的 201 契约一致 |
+| A14 | 省略 `page_index`，但显式提交同文档 `evidence_id` | 保存批注 | 201；`evidence_id` 保留；卡片显示“文档级批注”+“关联证据”；点击证据定位到证据页；不做跨页判定；不伪造第 0 页 |
 
 ### 7.2 原文/重排视图（B）
 
@@ -562,16 +577,18 @@ fn close_action(label: &str) -> CloseAction
 | ID | Given | When | Then |
 | --- | --- | --- | --- |
 | D1 | 桌面端已就绪 | 点“侧聊” | 打开 label `side-chat-{docId}` 的窗口；标题含文献；主窗口仍在；无 `POST /turns`（用 QA/网络记录断言） |
-| D2 | 同一文献侧聊已打开 | 再点“侧聊” | 窗口数不增加；原窗口聚焦/取消最小化；不重载；不覆盖草稿 |
-| D3 | 浏览器端 | 点“侧聊” | 打开独立标签；URL 只含 `side-chat=1&document=...`；主标签 localStorage `coscience.conversationId` 不变；主标签消息不变 |
+| D2 | 同一文献侧聊已打开（浏览器句柄存活 / 原生窗口存在；含主阅读器切走再回来） | 再点“侧聊” | 标签/窗口数不增加；浏览器只 `handle.focus()`，不调用 `window.open` 非空 URL、不导航/不重载、未提交草稿保留（focus 被拒也不 reload）；原生 `show`+focus+`unminimize`，不重载 |
+| D3 | 浏览器端 | 点“侧聊” | 用 `_blank` 打开独立标签（无 `popup/width/height` features、无命名 target）；URL 只含 `side-chat=1&document=...`；主标签 localStorage `coscience.conversationId` 不变；主标签消息不变 |
 | D4 | 主对话有历史 | 在侧聊发送一个问题 | 侧聊消息只出现在侧聊会话；主对话消息/当前会话不变；主侧栏列表不出现该侧聊会话 |
 | D5 | 侧聊有历史 | 关闭侧聊窗口，重开同文献 | 恢复同一会话 id 与消息；不出现另一篇文献的历史 |
 | D6 | 打开文献 A 与 B 的侧聊 | 分别提问 | 两个会话 id 不同；A 只恢复 A 的历史；B 只恢复 B 的历史 |
 | D7 | 侧聊窗口关闭 | 检查主窗口与 sidecar | 主窗口可继续翻页/提问；`get_sidecar_status().ready=true`；`GET /health` 200；不出现 `begin_shutdown` |
 | D8 | 主窗口关闭且侧聊窗口打开 | 关闭主窗口 | 所有 `side-chat-*` 先关闭，再停止 sidecar/AI runtime；应用退出；无孤儿进程 |
 | D9 | 侧聊正在生成回答 | 关闭侧聊窗口后重开 | turn 未被取消；重开后可看到完成的回答或运行状态；停止按钮仍可取消 |
-| D10 | 浏览器弹窗被拦截（stub `window.open` 返回 null） | 点“侧聊” | 显示“在新标签打开侧聊”链接；不把侧聊退回主对话；不覆盖主会话 |
+| D10 | 浏览器弹窗被拦截（stub `window.open` 返回 null） | 点“侧聊” | 显示 `target="_blank" rel="noopener noreferrer"` 的“在新标签打开侧聊”链接；不把侧聊退回主对话；不覆盖主会话 |
 | D11 | 360×640 侧聊窗口 | 显示含长引文/长 URL 的消息并输入 | 无横向溢出；长文本换行；Composer 与发送按钮可见可操作 |
+| D12 | 侧聊会话已存在 | 直接 `POST /conversations`，`parent_id` 指向侧聊会话 | `409 CONFLICT`；不创建分支；父会话及消息不变；侧聊接口仍返回同一会话 |
+| D13 | 浏览器侧聊标签已关闭，或主窗口刷新导致句柄丢失 | 再点“侧聊” | 用 `_blank` 新开标签；不冒充恢复未提交草稿；持久历史按 `document_id` 恢复；不新增主会话 |
 
 ### 7.5 全量门禁与真实安装（E/F）
 
@@ -614,7 +631,7 @@ fn close_action(label: &str) -> CloseAction
 | --- | --- |
 | Tauri 第二窗口创建线程/asset 路径问题 | `open_side_chat_window` 用同步命令在主线程创建；`WebviewUrl::App("index.html")` 与 `initialization_script` 在 dev 与安装包各验一次；原生窗口不在 URL 拼 query，浏览器回退的 query 只含 `side-chat=1&document=<id>` |
 | 侧聊窗口已打开时主窗口“问 AI”看不到新消息 | 侧聊消息查询开启 `refetchOnWindowFocus`；主窗口发 turn 后聚焦侧聊；首次打开时正常加载；E2E 用 focus 事件验证 |
-| 浏览器弹窗被拦截 | `window.open` 返回 null 时显示可点击链接；问题已持久化；不退回主对话 |
+| 浏览器弹窗被拦截 | `window.open` 返回 null 时显示 `target="_blank" rel="noopener noreferrer"` 链接；不保存句柄；问题已持久化；不退回主对话 |
 | 导出/恢复把侧聊变主对话 | 会话条目带 `document_id` 并在导入时校验；未知文档 id 使归档失败；round-trip 测试 |
 | 合并/软删除导致侧聊悬空 | 侧聊随原文档保留；主列表不显示；恢复文档后可继续；不迁移、不拼接历史 |
 | 横版页/混合尺寸 fixture 解析不稳定 | 用 reportlab 生成确定性 PDF（A4+A3+文本层）；后端与 E2E 共用；只断言几何/布局，不依赖模型 |
@@ -638,17 +655,19 @@ fn close_action(label: &str) -> CloseAction
 
 | 任务要求 | 本设计落点 | 验收 |
 | --- | --- | --- |
-| 个人批注与 AI 证据白名单解耦 | 3.2、6.2 | A1–A12、E2/E3 |
+| 个人批注与 AI 证据白名单解耦 | 3.2、6.2 | A1–A14、E2/E3 |
 | 原文 PDF.js 与结构化重排同级切换 | 3.3、6.2 | B1–B8、E5 |
 | 实际容器 fit-width 与窄屏批注下移 | 3.4、3.4.4 | C1–C8、E5 |
-| 独立原生侧聊窗口和独立会话、浏览器标签回退 | 4.1–4.5 | D1–D11、F1–F5 |
+| 独立原生侧聊窗口和独立会话、浏览器标签回退 | 4.1–4.5 | D1–D13、F1–F5 |
 | 项目文档归属与基本数据校验保留 | 3.2.2、4.2 | A8、E2 |
 | AI 引用仍用证据白名单 | 1.6、3.1、3.2.5 | A9、E2 |
 | 缺页/OCR 不编造正文 | 5 | B6、B7、E5、F1 |
 | 打开侧聊不调模型 | 4.5 | D1、D3 |
 | 关闭侧聊不停主程序/sidecar | 4.5、4.6 | D7、F2 |
-| 同篇复开聚焦原窗口并只恢复该文献历史 | 4.1、4.2、4.4 | D2、D5、D6、F3 |
-| 不一致选区/空白备注/无 evidence 可保存且重解析保留 | 3.2.2、3.2.4 | A1–A7、A11 |
+| 同篇复开聚焦原窗口并只恢复该文献历史 | 4.1、4.2、4.4 | D2、D5、D6、D13、F3 |
+| 不一致选区/空白备注/无 evidence 可保存且重解析保留 | 3.2.2、3.2.4 | A1–A7、A11–A14 |
+| 旧 locator/缺页码文档级批注兼容 | 3.2.1–3.2.4、6.1–6.3 | A13、A14、E2（保持 `test_round14`/`test_review_final` 201） |
+| 侧聊分支拒绝 409 | 4.2、4.8 | D12、E2 |
 | 1024/1440/宽屏无横向溢出 | 3.4、3.4.4 | C1–C3、C5 |
 | 原文/重排可回退 | 3.3.5 | B2、B3、B6 |
 | 原生窗口与主对话隔离且关闭安全 | 4.4、4.6 | D4、D7、F2–F4 |
@@ -657,7 +676,7 @@ fn close_action(label: &str) -> CloseAction
 
 ### 9.2 无 TBD、无矛盾
 
-- 所有行为都写成“必须/禁止/201/422/低于 480px 下移”等可判断的条件；没有“视情况/后续再定/可考虑”。
+- 所有行为都写成“必须/禁止/201/409/422/低于 480px 下移”等可判断的条件；没有“视情况/后续再定/可考虑”。
 - **重排不是 dialog** 与“保留可访问 dialog 行为”不矛盾：重排改为同级视图，不再需要 dialog 的焦点陷阱；缩略图仍是 `Dialog`（`showModal`、Escape、焦点归还），这是可访问 dialog 行为的保留点。
 - **侧聊历史按文献绑定** 与“对照项目内其他论文”不矛盾：绑定的是会话历史与窗口，不是检索范围；检索仍是项目级，文档范围不缩小。
 - **关闭侧聊不停服务** 与“关闭侧聊时正在回答”不矛盾：关闭只销毁窗口，turn 继续并持久化；用户可用停止按钮显式取消，重开可恢复。
@@ -665,6 +684,9 @@ fn close_action(label: &str) -> CloseAction
 - **原文是保真基准** 与“原文/重排同级”不矛盾：同级指交互层级与内容区，不指证据权威；重排页始终显示来源徽标与“非原文”的文本语义。
 - **手动缩放可横向滚动** 与“无横向溢出”不矛盾：验收明确只在 fit 模式要求页面落在容器内；manual 是用户主动放大，允许滚动但禁止裁剪/隐藏。
 - **一个文献一个侧聊** 与“独立会话”不矛盾：独立于主对话，不要求一个文献多个侧聊；这是本轮明确边界。
+- **`page_index` 可选（文档级/旧数据）** 与“页级批注新建必须页码”不矛盾：API 只在字段存在时校验，省略即文档级；UI 的“本页批注”入口必须带 `page_index`；旧客户端 201 契约保持，不把缺页批注伪造到第 0 页。
+- **浏览器句柄存活时 focus 保草稿** 与“句柄丢失另开 `_blank`、不承诺草稿”不矛盾：同篇复开只在句柄存活时保证不 Reload；句柄丢失按新标签处理，持久历史仍由 `document_id` 恢复。
+- **`409 CONFLICT`** 与 `server/app/errors.py:45` 的全局映射一致；不修改错误目录，也不把侧聊分支写成 422。
 
 ### 9.3 范围与术语检查
 
@@ -676,12 +698,14 @@ fn close_action(label: &str) -> CloseAction
 ### 9.4 复审清单（给独立审查者）
 
 - [ ] 逐条核对 9.1 的任务映射，确认每条都有设计落点与可执行验收。
-- [ ] 核对 3.2.2 的保存规则：无证据/不一致/空备注/页级批注可保存；跨项目/跨论文仍拒绝；没有重新引入 quote 定位。
+- [ ] 核对 3.2.2 的保存规则：无证据/不一致/空备注/页级批注可保存；省略 `locator`/`page_index` 的文档级批注仍 201；跨项目/跨论文仍拒绝；没有重新引入 quote 定位。
+- [ ] 核对 3.2.1–3.2.4：`page_index` 缺省不伪造第 0 页；文档级批注有独立展示区；有 `page_index` 才做跨页回链判定；旧 locator 不迁移。
+- [ ] 核对 4.1 浏览器：无 popup/命名 target；句柄存活只 focus、不 Reload、保草稿；句柄丢失 `_blank` 且不承诺草稿；拦截链接 `_blank`+`noopener`。
 - [ ] 核对 1.6/3.1：`clean_and_validate`、检索、引用 chip 未被修改；批注不进入模型上下文。
 - [ ] 核对 3.4：fit 按每页/实际容器/无 0.5 下限；批注 480px 规则；无 `overflow:hidden` 掩盖；1024/1440/1920/窄屏均有断言。
-- [ ] 核对 4.2/4.4：`document_id` 唯一索引、主列表/主会话过滤、导出导入、分支拒绝、同篇聚焦、只恢复该文献历史。
+- [ ] 核对 4.2/4.4：`document_id` 唯一索引、主列表/主会话过滤、导出导入、分支拒绝 `409 CONFLICT`、同篇聚焦、只恢复该文献历史。
 - [ ] 核对 4.5/4.6：打开不调模型、关闭不 `begin_shutdown`、主窗口关闭有序退出；Rust 单测与安装 QA 覆盖。
 - [ ] 核对 5：缺页/OCR/未解析/页数不一致均不编造正文；错误可见、可重试、可切回原文。
-- [ ] 核对 6.3：旧测试改写而不是删除；新增场景覆盖 A/B/C/D。
+- [ ] 核对 6.3：旧测试改写而不是删除；`test_round14_library_review`/`test_review_final_http_utc` 的 201 契约保持；新增场景覆盖 A/B/C/D。
 - [ ] 核对 7.5：全量命令、真实安装、日志/哈希/密钥检查均通过；报告不泄露正文/密钥。
 - [ ] 确认全文没有 TBD、未决问题、含糊的“可选/建议”或超范围功能。
