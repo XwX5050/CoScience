@@ -55,12 +55,29 @@ A_HEADER = "hdr-coscience-canary-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 B_HEADER = "hdr-coscience-canary-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
 
-def _mark_all_clean(run) -> None:
+def _clean_cleanup() -> dict:
+    return {
+        "tracked": [4242, 4243],
+        "groups": {"4242": 4242, "4243": 4243},
+        "remaining": [],
+        "clean": True,
+        "app_pid": 4200,
+        "app_exit_code": 0,
+        "killed_by_harness": False,
+    }
+
+
+def _mark_all_clean(run, *, cleanup: bool = True) -> None:
     for key in canary.LEG_KEYS:
         run.check(key, f"{key}_ok", True, "clean")
+    if cleanup:
+        canary.record_cleanup(run, _clean_cleanup())
 
 
-def _build_report(run, extra: dict | None = None) -> dict:
+def _build_report(run, extra: dict | None = None, *, include_cleanup: bool = True) -> dict:
+    merged: dict = {"process_cleanup": _clean_cleanup()} if include_cleanup else {}
+    if extra:
+        merged.update(extra)
     return run.build_report(
         canary_key=A_KEY,
         header_value=A_HEADER,
@@ -69,7 +86,7 @@ def _build_report(run, extra: dict | None = None) -> dict:
         runtime=_runtime_stub(),
         tauri=_tauri_stub(),
         python=_python_stub(),
-        extra=extra,
+        extra=merged,
     )
 
 
@@ -737,9 +754,7 @@ def test_record_cleanup_reports_reaped_children_as_a_check() -> None:
     run = canary.CanaryRun()
     _mark_all_clean(run)
 
-    canary.record_cleanup(run, {"tracked": [4242], "remaining": [], "clean": True})
-
-    report = _build_report(run, extra={"process_cleanup": {"tracked": [4242], "remaining": []}})
+    report = _build_report(run)
     assert report["status"] == "passed"
     assert any(
         check["check"] == canary.CLEANUP_CHECK and check["ok"] for check in report["checks"]
@@ -748,14 +763,24 @@ def test_record_cleanup_reports_reaped_children_as_a_check() -> None:
 
 def test_record_cleanup_fails_the_report_when_a_child_survives() -> None:
     run = canary.CanaryRun()
-    _mark_all_clean(run)
+    _mark_all_clean(run, cleanup=False)
 
     canary.record_cleanup(
         run, {"tracked": [4242], "remaining": [4242], "clean": False, "groups": {"4242": 4242}}
     )
 
     report = _build_report(
-        run, extra={"process_cleanup": {"tracked": [4242], "remaining": [4242]}}
+        run,
+        extra={
+            "process_cleanup": {
+                "tracked": [4242],
+                "groups": {"4242": 4242},
+                "remaining": [4242],
+                "clean": False,
+                "app_pid": 4200,
+                "app_exit_code": 0,
+            }
+        },
     )
     assert report["status"] == "failed"
     assert canary.CLEANUP_LEG in report["failed_legs"]
@@ -769,3 +794,172 @@ def test_record_cleanup_flags_leftovers_even_before_the_leg_ran() -> None:
 
     assert run.legs[canary.CLEANUP_LEG].executed is False
     assert any(canary.CLEANUP_CHECK in problem for problem in run.problems)
+
+
+class _FailedPsResult:
+    returncode = 1
+    stdout = ""
+    stderr = "ps: cannot query the process table"
+
+
+def _failing_ps(*args, **kwargs) -> _FailedPsResult:
+    return _FailedPsResult()
+
+
+def _empty_ps(*args, **kwargs) -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+
+
+def test_process_state_never_treats_a_failed_ps_query_as_gone(monkeypatch) -> None:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True
+    )
+    try:
+        monkeypatch.setattr(canary.subprocess, "run", _failing_ps)
+        assert canary.process_state(process.pid) == "unknown"
+    finally:
+        monkeypatch.undo()
+        process.kill()
+        process.wait(timeout=10)
+
+
+def test_process_state_revalidates_liveness_before_declaring_a_pid_gone(monkeypatch) -> None:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True
+    )
+    try:
+        monkeypatch.setattr(canary.subprocess, "run", _empty_ps)
+        # ps returned nothing, but os.kill proves this PID still exists.
+        assert canary.process_state(process.pid) == "unknown"
+    finally:
+        monkeypatch.undo()
+        process.kill()
+        process.wait(timeout=10)
+
+
+def test_process_table_failure_is_not_swallowed(monkeypatch) -> None:
+    monkeypatch.setattr(canary.subprocess, "run", _failing_ps)
+
+    with pytest.raises(RuntimeError, match="ps"):
+        canary.process_table()
+    with pytest.raises(RuntimeError, match="ps"):
+        canary.descendant_pids(123)
+
+
+def test_cleanup_sidecars_fails_closed_when_ps_cannot_be_queried(monkeypatch) -> None:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True
+    )
+    try:
+        monkeypatch.setattr(canary.subprocess, "run", _failing_ps)
+        monkeypatch.setattr(canary.os, "killpg", lambda *args: None)
+
+        cleanup = canary.cleanup_sidecars([process.pid], wait=0.3)
+
+        assert cleanup["remaining"] == [process.pid]
+        assert cleanup["clean"] is False
+
+        run = canary.CanaryRun()
+        for key in canary.LEG_KEYS:
+            run.check(key, f"{key}_ok", True, "clean")
+        canary.record_cleanup(run, cleanup)
+        report = _build_report(
+            run,
+            extra={
+                "process_cleanup": {
+                    **cleanup,
+                    "app_pid": 4200,
+                    "app_exit_code": 0,
+                }
+            },
+        )
+        assert report["status"] == "failed"
+        assert canary.report_full_path_verified(report) is False
+    finally:
+        monkeypatch.undo()
+        process.kill()
+        process.wait(timeout=10)
+
+
+def test_report_full_path_verified_requires_a_complete_reaped_cleanup() -> None:
+    report = _passing_report()
+    assert canary.report_full_path_verified(report) is True
+
+    missing = json.loads(json.dumps(report))
+    missing.pop("process_cleanup")
+    assert canary.report_full_path_verified(missing) is False
+    assert canary.report_summary(missing)["full_path_verified"] is False
+
+    leftover = json.loads(json.dumps(report))
+    leftover["process_cleanup"]["remaining"] = [4242]
+    leftover["process_cleanup"]["clean"] = False
+    assert canary.report_full_path_verified(leftover) is False
+    assert canary.report_summary(leftover)["status"] == "failed"
+    assert canary.report_summary(leftover)["full_path_verified"] is False
+
+    inconsistent = json.loads(json.dumps(report))
+    inconsistent["process_cleanup"]["clean"] = False
+    assert canary.report_full_path_verified(inconsistent) is False
+
+    empty_tracked = json.loads(json.dumps(report))
+    empty_tracked["process_cleanup"]["tracked"] = []
+    assert canary.report_full_path_verified(empty_tracked) is False
+
+    incomplete = json.loads(json.dumps(report))
+    del incomplete["process_cleanup"]["app_pid"]
+    assert canary.report_full_path_verified(incomplete) is False
+    assert canary.report_summary(incomplete)["malformed"] is True
+
+    malformed = json.loads(json.dumps(report))
+    malformed["process_cleanup"] = "clean"
+    assert canary.report_full_path_verified(malformed) is False
+    assert canary.report_summary(malformed)["malformed"] is True
+
+    no_check = json.loads(json.dumps(report))
+    no_check["checks"] = [check for check in no_check["checks"] if check["check"] != canary.CLEANUP_CHECK]
+    for leg in no_check["legs"]:
+        leg["checks"] = [check for check in leg["checks"] if check["check"] != canary.CLEANUP_CHECK]
+    assert canary.report_full_path_verified(no_check) is False
+    assert canary.report_summary(no_check)["status"] == "failed"
+
+    failed_check = json.loads(json.dumps(report))
+    for check in failed_check["checks"]:
+        if check["check"] == canary.CLEANUP_CHECK:
+            check["ok"] = False
+    for leg in failed_check["legs"]:
+        for check in leg["checks"]:
+            if check["check"] == canary.CLEANUP_CHECK:
+                check["ok"] = False
+    assert canary.report_full_path_verified(failed_check) is False
+    assert canary.report_summary(failed_check)["status"] == "failed"
+
+
+def test_a_legacy_report_without_cleanup_evidence_is_not_full_path() -> None:
+    report = _passing_report()
+    report["checks"] = [check for check in report["checks"] if check["check"] != canary.CLEANUP_CHECK]
+    for leg in report["legs"]:
+        leg["checks"] = [check for check in leg["checks"] if check["check"] != canary.CLEANUP_CHECK]
+    report.pop("process_cleanup")
+
+    summary = canary.report_summary(report)
+    assert canary.report_full_path_verified(report) is False
+    assert summary["full_path_verified"] is False
+    assert summary["status"] != "passed"
+
+
+def test_build_report_cannot_claim_passed_without_cleanup_evidence() -> None:
+    run = canary.CanaryRun()
+    _mark_all_clean(run, cleanup=False)
+    report = _build_report(run, include_cleanup=False)
+
+    assert report["status"] == "failed"
+    assert report["scope"] == "partial"
+    assert report["full_path_verified"] is False
+    assert report["manifest"]["status"] == "failed"
+
+    # The check alone is not evidence; the cleanup record must be present too.
+    run = canary.CanaryRun()
+    _mark_all_clean(run)
+    report = _build_report(run, include_cleanup=False)
+    assert report["status"] == "failed"
+    assert report["full_path_verified"] is False

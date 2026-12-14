@@ -188,6 +188,19 @@ class CanaryRun:
         ]
         failed = [leg.key for leg in self.legs.values() if leg.executed and not leg.ok]
         full = self.all_required_ok and not self.problems
+        cleanup = (extra or {}).get("process_cleanup") if isinstance(extra, dict) else None
+        cleanup_checks = [
+            check for check in self.legs[CLEANUP_LEG].checks if check["check"] == CLEANUP_CHECK
+        ]
+        cleanup_ok = _cleanup_full_ok(cleanup)
+        cleanup_check_ok = bool(cleanup_checks) and all(check["ok"] for check in cleanup_checks)
+        if full and not (cleanup_ok and cleanup_check_ok):
+            # A report cannot claim a full pass without reaping evidence.
+            if not cleanup_ok:
+                self.problems.append("process_cleanup: 缺少完整且 remaining 为空的子进程回收记录")
+            if not cleanup_check_ok:
+                self.problems.append(f"{CLEANUP_LEG}/{CLEANUP_CHECK}: 缺少成功的子进程回收断言")
+            full = False
         status = "passed" if full else "failed"
         hashes = {
             "provider_a": {
@@ -359,6 +372,52 @@ def _string_list(value: object) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) and item for item in value)
 
 
+def _pid_list(value: object) -> bool:
+    return isinstance(value, list) and all(
+        isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 for pid in value
+    )
+
+
+def _process_cleanup_valid(value: object) -> bool:
+    """Shape of the reaping evidence; ``None`` app fields fit aborted runs."""
+    if not isinstance(value, dict):
+        return False
+    if not _pid_list(value.get("tracked")) or not _pid_list(value.get("remaining")):
+        return False
+    if not isinstance(value.get("clean"), bool):
+        return False
+    for field in ("app_pid", "app_exit_code"):
+        if field not in value:
+            return False
+        item = value[field]
+        if item is not None and (not isinstance(item, int) or isinstance(item, bool)):
+            return False
+    groups = value.get("groups")
+    if groups is not None and (
+        not isinstance(groups, dict)
+        or not all(
+            isinstance(key, str)
+            and (group is None or (isinstance(group, int) and not isinstance(group, bool)))
+            for key, group in groups.items()
+        )
+    ):
+        return False
+    return True
+
+
+def _cleanup_full_ok(value: object) -> bool:
+    """A complete, reaped cleanup record with a real app exit."""
+    if not _process_cleanup_valid(value):
+        return False
+    if not value["tracked"] or value["remaining"] or value["clean"] is not True:
+        return False
+    for field in ("app_pid", "app_exit_code"):
+        item = value[field]
+        if not isinstance(item, int) or isinstance(item, bool):
+            return False
+    return True
+
+
 def _leg_list(value: object) -> bool:
     if not isinstance(value, list):
         return False
@@ -427,6 +486,8 @@ def report_shape_errors(report: object) -> list[str]:
     legs = report.get("legs")
     if not isinstance(legs, list) or not all(_leg_valid(leg) for leg in legs):
         errors.append("legs: leg list expected")
+    if not _process_cleanup_valid(report.get("process_cleanup")):
+        errors.append("process_cleanup: tracked/remaining/clean/app fields expected")
     manifest = report.get("manifest")
     if not isinstance(manifest, dict):
         errors.append("manifest: object expected")
@@ -496,8 +557,10 @@ def report_full_path_verified(report: dict | None) -> bool:
     True only when the report is structurally valid, claims ``passed/full``,
     has no top-level problems, every canonical leg executed cleanly, the
     flattened checks equal the per-leg checks, the A/B canary fields are
-    complete/distinct, and the embedded manifest agrees on status, scope,
-    required and executed legs.
+    complete/distinct, the embedded manifest agrees on status, scope, required
+    and executed legs, and the child-reaping evidence is complete: a successful
+    ``tracked_sidecars_reaped`` check plus a ``process_cleanup`` record with
+    tracked PIDs, no remaining PIDs and a clean app exit.
     """
     if not isinstance(report, dict):
         return False
@@ -526,6 +589,13 @@ def report_full_path_verified(report: dict | None) -> bool:
             return False
         per_leg_checks.extend(leg["checks"])
     if report["checks"] != per_leg_checks:
+        return False
+    if not _cleanup_full_ok(report["process_cleanup"]):
+        return False
+    cleanup_evidence = [
+        check for check in by_key[CLEANUP_LEG]["checks"] if check["check"] == CLEANUP_CHECK
+    ]
+    if not cleanup_evidence or not all(check["ok"] is True for check in cleanup_evidence):
         return False
     manifest = report["manifest"]
     if manifest.get("status") != "passed" or manifest.get("scope") != "full":
@@ -1070,13 +1140,23 @@ CLEANUP_CHECK = "tracked_sidecars_reaped"
 
 
 def process_table() -> dict[int, tuple[int, int]]:
-    """Visible pids mapped to (ppid, pgid); empty when ``ps`` is unavailable."""
+    """Visible pids mapped to (ppid, pgid).
+
+    Raises ``RuntimeError`` when ``ps`` cannot be queried: an empty table would
+    silently hide every descendant and let cleanup miss live children.
+    """
     try:
         result = subprocess.run(
             ["ps", "-axo", "pid=,ppid=,pgid="], capture_output=True, text=True, timeout=10
         )
-    except (OSError, subprocess.SubprocessError):
-        return {}
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(
+            f"ps process table unavailable: {type(error).__name__}: {error}"
+        ) from error
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"ps process table failed (exit {result.returncode}): {result.stderr.strip()[:200]}"
+        )
     table: dict[int, tuple[int, int]] = {}
     for line in result.stdout.splitlines():
         fields = line.split()
@@ -1109,8 +1189,23 @@ def descendant_pids(root: int, table: dict[int, tuple[int, int]] | None = None) 
     return sorted(found)
 
 
+def _pid_missing(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
 def process_state(pid: int) -> str:
-    """``running``, ``zombie`` or ``gone`` for one PID from this process' view."""
+    """``running``, ``zombie``, ``gone`` or ``unknown`` for one PID.
+
+    Only ``os.kill`` or a successful ``ps`` query can prove a PID is gone. A
+    failed or empty ``ps`` answer is ``unknown`` so cleanup stays fail-closed
+    instead of certifying a live child as reaped.
+    """
     if pid <= 1:
         return "gone"
     try:
@@ -1124,10 +1219,14 @@ def process_state(pid: int) -> str:
             ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=5
         )
     except (OSError, subprocess.SubprocessError):
-        return "running"
+        return "unknown"
+    if result.returncode != 0:
+        # ps can lose a race with an exiting process; only the liveness check
+        # that follows may declare it gone.
+        return "gone" if _pid_missing(pid) else "unknown"
     state = result.stdout.strip()
     if not state:
-        return "gone"
+        return "gone" if _pid_missing(pid) else "unknown"
     return "zombie" if state.startswith("Z") else "running"
 
 
@@ -1163,7 +1262,8 @@ def stop_process_groups(pids: list[int], wait: float = 10.0) -> list[int]:
             pass
 
     def leftovers() -> list[int]:
-        return [pid for pid in targets if process_state(pid) == "running"]
+        # Unknown includes a failed ps query: never treat it as reaped.
+        return [pid for pid in targets if process_state(pid) not in {"gone", "zombie"}]
 
     remaining = leftovers()
     deadline = time.time() + wait
@@ -1182,6 +1282,7 @@ def cleanup_sidecars(pids: list[int], *, wait: float = 10.0) -> dict:
         "tracked": targets,
         "groups": groups,
         "remaining": remaining,
+        "remaining_states": {str(pid): process_state(pid) for pid in remaining},
         "clean": not remaining,
     }
 
