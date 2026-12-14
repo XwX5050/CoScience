@@ -475,6 +475,16 @@ def _canary_report(canary) -> dict:
     run = canary.CanaryRun()
     for key in canary.LEG_KEYS:
         run.check(key, f"{key}_ok", True, "clean")
+    cleanup = {
+        "tracked": [4242, 4243],
+        "groups": {"4242": 4242, "4243": 4243},
+        "remaining": [],
+        "clean": True,
+        "app_pid": 4200,
+        "app_exit_code": 0,
+        "killed_by_harness": False,
+    }
+    canary.record_cleanup(run, cleanup)
     return run.build_report(
         canary_key="sk-build-test-a",
         header_value="header-build-test-a",
@@ -483,6 +493,7 @@ def _canary_report(canary) -> dict:
         runtime={"version": "0.2.0"},
         tauri={"binary": "/tmp/coscience-desktop"},
         python={"mode": "source-venv"},
+        extra={"process_cleanup": cleanup},
     )
 
 
