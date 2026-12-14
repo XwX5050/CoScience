@@ -1055,6 +1055,177 @@ def wait_for(predicate, timeout: float, interval: float = 0.2):
 
 
 # ---------------------------------------------------------------------------
+# child process lifecycle
+# ---------------------------------------------------------------------------
+#
+# The desktop app places Python and the AI runtime in their own process groups
+# so a normal shutdown can terminate each group. That also means they survive a
+# SIGKILLed desktop process: the canary must track every child PID it sees,
+# trace any not-yet-reported descendants while the desktop is still alive, and
+# then prove each PID is gone. A run that cannot stop a tracked child fails the
+# report instead of passing with an orphan.
+
+CLEANUP_LEG = "child-environment-scan"
+CLEANUP_CHECK = "tracked_sidecars_reaped"
+
+
+def process_table() -> dict[int, tuple[int, int]]:
+    """Visible pids mapped to (ppid, pgid); empty when ``ps`` is unavailable."""
+    try:
+        result = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,pgid="], capture_output=True, text=True, timeout=10
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    table: dict[int, tuple[int, int]] = {}
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) != 3:
+            continue
+        try:
+            pid, ppid, pgid = (int(field) for field in fields)
+        except ValueError:
+            continue
+        table[pid] = (ppid, pgid)
+    return table
+
+
+def descendant_pids(root: int, table: dict[int, tuple[int, int]] | None = None) -> list[int]:
+    """PIDs whose parent chain reaches ``root``; never matched by process name."""
+    processes = process_table() if table is None else table
+    children: dict[int, list[int]] = {}
+    for pid, (ppid, _) in processes.items():
+        children.setdefault(ppid, []).append(pid)
+    found: list[int] = []
+    seen: set[int] = set()
+    pending = list(children.get(root, []))
+    while pending:
+        pid = pending.pop()
+        if pid in seen or pid <= 1:
+            continue
+        seen.add(pid)
+        found.append(pid)
+        pending.extend(children.get(pid, []))
+    return sorted(found)
+
+
+def process_state(pid: int) -> str:
+    """``running``, ``zombie`` or ``gone`` for one PID from this process' view."""
+    if pid <= 1:
+        return "gone"
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return "gone"
+    except PermissionError:
+        return "running"
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=5
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "running"
+    state = result.stdout.strip()
+    if not state:
+        return "gone"
+    return "zombie" if state.startswith("Z") else "running"
+
+
+def process_groups(pids: list[int]) -> dict[str, int | None]:
+    groups: dict[str, int | None] = {}
+    for pid in pids:
+        try:
+            groups[str(pid)] = os.getpgid(pid)
+        except (ProcessLookupError, PermissionError):
+            groups[str(pid)] = None
+    return groups
+
+
+def stop_process_groups(pids: list[int], wait: float = 10.0) -> list[int]:
+    """SIGKILL each tracked group and return the PIDs still running afterwards."""
+    own_pid = os.getpid()
+    own_group = os.getpgrp()
+    targets = sorted({int(pid) for pid in pids if int(pid) > 1 and int(pid) != own_pid})
+    for pid in targets:
+        try:
+            group = os.getpgid(pid)
+        except (ProcessLookupError, PermissionError):
+            group = None
+        if group is not None and group > 1 and group != own_group:
+            try:
+                os.killpg(group, signal.SIGKILL)
+                continue
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def leftovers() -> list[int]:
+        return [pid for pid in targets if process_state(pid) == "running"]
+
+    remaining = leftovers()
+    deadline = time.time() + wait
+    while remaining and time.time() < deadline:
+        time.sleep(0.1)
+        remaining = leftovers()
+    return remaining
+
+
+def cleanup_sidecars(pids: list[int], *, wait: float = 10.0) -> dict:
+    """Stop every tracked sidecar and report which PIDs refused to die."""
+    targets = sorted({int(pid) for pid in pids if int(pid) > 1 and int(pid) != os.getpid()})
+    groups = process_groups(targets)
+    remaining = stop_process_groups(targets, wait=wait)
+    return {
+        "tracked": targets,
+        "groups": groups,
+        "remaining": remaining,
+        "clean": not remaining,
+    }
+
+
+def read_live_pids(path: pathlib.Path) -> dict:
+    """The harness' last live.json, used as one more PID source on abort."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def track_sidecar_pids(tracked: dict[str, set[int]], payload: dict | None) -> dict[str, set[int]]:
+    """Accumulate Python/runtime PIDs from a harness status or restart payload.
+
+    ``latest_pids`` alone loses the children of an earlier launch when a
+    restart replaces them; every PID ever reported must stay tracked.
+    """
+    pids = (payload or {}).get("pids") if isinstance(payload, dict) else None
+    if isinstance(pids, dict):
+        for role in ("python", "runtime"):
+            value = pids.get(role)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 1:
+                tracked.setdefault(role, set()).add(value)
+    return tracked
+
+
+def record_cleanup(run: CanaryRun, cleanup: dict) -> None:
+    remaining = cleanup.get("remaining") or []
+    if run.legs[CLEANUP_LEG].executed:
+        run.check(
+            CLEANUP_LEG,
+            CLEANUP_CHECK,
+            not remaining,
+            json.dumps(cleanup, ensure_ascii=False)[:400],
+        )
+    elif remaining:
+        run.problem(
+            f"{CLEANUP_LEG}/{CLEANUP_CHECK}: 子进程未被回收 {json.dumps(cleanup, ensure_ascii=False)[:400]}"
+        )
+
+
+# ---------------------------------------------------------------------------
 # scanning helpers
 # ---------------------------------------------------------------------------
 
@@ -1521,6 +1692,8 @@ def main() -> int:
     python_info: dict = {}
     status_ready: dict = {}
     latest_pids: dict = {}
+    tracked_pids: dict[str, set[int]] = {}
+    process_cleanup: dict = {}
     python_env_scan: dict = {}
     runtime_env_scan: dict = {}
     events_info: dict = {}
@@ -1672,6 +1845,7 @@ def main() -> int:
         status_b = wait_status(control, {"switched_b"}, args.timeout, app_process)
         apply_harness_checks(run, status_b)
         latest_pids = status_b.get("pids") or {}
+        track_sidecar_pids(tracked_pids, status_b)
         handshake = wait_for(lambda: read_handshake(data_dir), 60)
         if not handshake:
             raise RuntimeError("Python handshake missing after Tauri startup")
@@ -1735,6 +1909,7 @@ def main() -> int:
         status_ready = wait_status(control, {"ready"}, args.timeout, app_process)
         apply_harness_checks(run, status_ready)
         latest_pids = status_ready.get("pids") or latest_pids
+        track_sidecar_pids(tracked_pids, status_ready)
         handshake = wait_for(lambda: read_handshake(data_dir), 60)
         if not handshake:
             raise RuntimeError("Python handshake missing after hot switch back to A")
@@ -1958,6 +2133,7 @@ def main() -> int:
             json.dumps(restart.get("status"), ensure_ascii=False)[:400],
         )
         latest_pids = restart.get("pids") or latest_pids
+        track_sidecar_pids(tracked_pids, restart)
         handshake = wait_for(lambda: read_handshake(data_dir), 60)
         if not handshake:
             raise RuntimeError("Python handshake missing after Python crash restart")
@@ -2019,6 +2195,7 @@ def main() -> int:
             json.dumps(restart.get("status"), ensure_ascii=False)[:400],
         )
         latest_pids = restart.get("pids") or latest_pids
+        track_sidecar_pids(tracked_pids, restart)
         handshake = wait_for(lambda: read_handshake(data_dir), 60)
         if not handshake:
             raise RuntimeError("Python handshake missing after runtime crash restart")
@@ -2089,6 +2266,7 @@ def main() -> int:
         write_control(control, "shutdown.json", {"at": time.time()})
         stopped = wait_status(control, {"stopped"}, 60)
         apply_harness_checks(run, stopped)
+        track_sidecar_pids(tracked_pids, stopped)
         try:
             app_process.wait(timeout=30)
         except subprocess.TimeoutExpired:
@@ -2190,26 +2368,50 @@ def main() -> int:
     finally:
         if provider_started:
             provider.stop()
-        # An abnormal exit can bypass the desktop shutdown hook; kill the real
-        # child process groups too so a failed run leaves no sidecars behind.
-        for child_pid in (latest_pids.get("python"), latest_pids.get("runtime")):
-            if not child_pid:
-                continue
+        # An abnormal exit can bypass the desktop shutdown hook. Freeze the
+        # desktop, trace its still-live descendants, and only then kill it:
+        # the children run in their own process groups, so after the desktop
+        # dies they are reparented to launchd and can no longer be found from
+        # its PID. Stopping first closes the spawn window between trace and kill.
+        tracked_cleanup: set[int] = set()
+        killed_by_harness = False
+        if app_process is not None and app_process.poll() is None:
             try:
-                os.killpg(os.getpgid(int(child_pid)), signal.SIGKILL)
+                os.killpg(os.getpgid(app_process.pid), signal.SIGSTOP)
             except (ProcessLookupError, PermissionError):
                 pass
-        killed_by_harness = False
+            try:
+                tracked_cleanup.update(descendant_pids(app_process.pid))
+            except Exception as error:  # noqa: BLE001
+                run.problem(f"无法枚举 Tauri 子进程: {type(error).__name__}: {error}")
+        track_sidecar_pids(tracked_pids, read_live_pids(control / "live.json"))
+        for role_pids in tracked_pids.values():
+            tracked_cleanup.update(role_pids)
         if app_process is not None and app_process.poll() is None:
             killed_by_harness = True
             try:
                 os.killpg(os.getpgid(app_process.pid), signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             try:
                 app_process.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                pass
+                run.problem(f"Tauri canary 进程 {app_process.pid} 在清理后仍未退出")
+        try:
+            process_cleanup.update(cleanup_sidecars(sorted(tracked_cleanup)))
+        except Exception as error:  # noqa: BLE001
+            process_cleanup.update(
+                {
+                    "tracked": sorted(tracked_cleanup),
+                    "remaining": sorted(tracked_cleanup),
+                    "clean": False,
+                    "error": f"{type(error).__name__}: {error}",
+                }
+            )
+        process_cleanup["app_pid"] = app_process.pid if app_process is not None else None
+        process_cleanup["app_exit_code"] = app_process.returncode if app_process is not None else None
+        process_cleanup["killed_by_harness"] = killed_by_harness
+        record_cleanup(run, process_cleanup)
         # Never leave the canary credentials behind, even when the harness
         # could not run its ordered shutdown.
         for account in canary_accounts:
@@ -2249,6 +2451,7 @@ def main() -> int:
                 "runtime": runtime_env_scan,
             },
             "keychain_cleanup_cli": keychain_cleanup_cli,
+            "process_cleanup": process_cleanup,
         },
     )
     report_path = pathlib.Path(args.report)

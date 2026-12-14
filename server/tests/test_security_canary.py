@@ -12,8 +12,11 @@ from __future__ import annotations
 import http.client
 import importlib.util
 import json
+import os
 import pathlib
+import signal
 import sqlite3
+import subprocess
 import sys
 
 import pytest
@@ -641,3 +644,128 @@ def test_faux_provider_records_auth_header_and_tool_arguments() -> None:
         assert json.loads(arguments) == {"keywords": ["canary", "audit"]}
     finally:
         provider.stop()
+
+
+def test_tracked_sidecar_pids_accumulate_across_restarts() -> None:
+    tracked: dict[str, set[int]] = {}
+    canary.track_sidecar_pids(tracked, {"pids": {"python": 10, "runtime": 11}})
+    canary.track_sidecar_pids(tracked, {"pids": {"python": 20, "runtime": 21}})
+    canary.track_sidecar_pids(tracked, {"pids": None})
+    canary.track_sidecar_pids(tracked, {"pids": {"python": None, "runtime": "22"}})
+    canary.track_sidecar_pids(tracked, {"pids": {"python": 0, "runtime": 1}})
+    canary.track_sidecar_pids(tracked, None)
+
+    assert tracked == {"python": {10, 20}, "runtime": {11, 21}}
+
+
+def test_descendant_pids_follows_the_parent_chain_only() -> None:
+    table = {
+        1: (0, 1),
+        100: (1, 100),
+        101: (100, 101),
+        102: (100, 102),
+        103: (101, 101),
+        999: (1, 999),
+    }
+
+    assert canary.descendant_pids(100, table) == [101, 102, 103]
+    assert canary.descendant_pids(101, table) == [103]
+    assert canary.descendant_pids(999, table) == []
+
+
+def test_process_state_reports_running_and_gone() -> None:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True
+    )
+    try:
+        assert canary.process_state(process.pid) == "running"
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+
+    assert canary.process_state(process.pid) == "gone"
+
+
+def test_cleanup_sidecars_never_targets_its_own_process() -> None:
+    cleanup = canary.cleanup_sidecars([os.getpid(), 1, 0], wait=0)
+
+    assert cleanup["tracked"] == []
+    assert cleanup["remaining"] == []
+    assert cleanup["clean"] is True
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+def test_cleanup_sidecars_kills_every_tracked_group() -> None:
+    script = (
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "print(child.pid, flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    shell = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        child_pid = int(shell.stdout.readline().strip())
+        assert canary.process_state(shell.pid) == "running"
+        assert canary.process_state(child_pid) == "running"
+        assert child_pid in canary.descendant_pids(shell.pid)
+
+        cleanup = canary.cleanup_sidecars([shell.pid, child_pid], wait=5)
+
+        assert cleanup["clean"] is True
+        assert cleanup["remaining"] == []
+        assert cleanup["tracked"] == sorted([shell.pid, child_pid])
+        # The shell is our direct child: killed, but a zombie until reaped.
+        assert canary.process_state(shell.pid) in {"gone", "zombie"}
+        assert canary.process_state(child_pid) in {"gone", "zombie"}
+        shell.wait(timeout=10)
+        assert canary.process_state(shell.pid) == "gone"
+    finally:
+        for pid in (shell.pid, child_pid):
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        shell.wait(timeout=10)
+
+
+def test_record_cleanup_reports_reaped_children_as_a_check() -> None:
+    run = canary.CanaryRun()
+    _mark_all_clean(run)
+
+    canary.record_cleanup(run, {"tracked": [4242], "remaining": [], "clean": True})
+
+    report = _build_report(run, extra={"process_cleanup": {"tracked": [4242], "remaining": []}})
+    assert report["status"] == "passed"
+    assert any(
+        check["check"] == canary.CLEANUP_CHECK and check["ok"] for check in report["checks"]
+    )
+
+
+def test_record_cleanup_fails_the_report_when_a_child_survives() -> None:
+    run = canary.CanaryRun()
+    _mark_all_clean(run)
+
+    canary.record_cleanup(
+        run, {"tracked": [4242], "remaining": [4242], "clean": False, "groups": {"4242": 4242}}
+    )
+
+    report = _build_report(
+        run, extra={"process_cleanup": {"tracked": [4242], "remaining": [4242]}}
+    )
+    assert report["status"] == "failed"
+    assert canary.CLEANUP_LEG in report["failed_legs"]
+    assert any(canary.CLEANUP_CHECK in problem for problem in report["problems"])
+
+
+def test_record_cleanup_flags_leftovers_even_before_the_leg_ran() -> None:
+    run = canary.CanaryRun()
+
+    canary.record_cleanup(run, {"tracked": [4242], "remaining": [4242], "clean": False})
+
+    assert run.legs[canary.CLEANUP_LEG].executed is False
+    assert any(canary.CLEANUP_CHECK in problem for problem in run.problems)

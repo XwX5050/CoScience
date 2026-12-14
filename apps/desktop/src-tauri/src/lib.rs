@@ -640,8 +640,26 @@ fn http_json_request(
     Ok(HttpResponse { status, body })
 }
 
-/// A real readiness probe: HTTP 200 from `/ready`, which checks DB, migrations
-/// and data-directory writability.
+/// `/ready` is a structured JSON contract, not a phrase: only a body with
+/// `database=ok` and a writable data directory is usable. `degraded` is
+/// accepted because a runtime outage (for example a keychain read that timed
+/// out, leaving `key_configured=false`) must not hide the local library and PDF
+/// reader that work offline.
+fn ready_payload_is_usable(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    matches!(
+        value.get("status").and_then(|item| item.as_str()),
+        Some("ready") | Some("degraded")
+    ) && value.get("database").and_then(|item| item.as_str()) == Some("ok")
+        && value
+            .get("data_dir_writable")
+            .and_then(|item| item.as_bool())
+            == Some(true)
+}
+
+/// A real readiness probe: HTTP 200 from `/ready` plus a usable payload.
 fn probe_ready(port: u16) -> bool {
     let address: SocketAddr = match format!("127.0.0.1:{port}").parse() {
         Ok(address) => address,
@@ -661,8 +679,20 @@ fn probe_ready(port: u16) -> bool {
     if stream.read_to_string(&mut response).is_err() {
         return false;
     }
-    (response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.0 200"))
-        && response.contains("\"status\":\"ready\"")
+    let Some((head, body)) = response.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let status_is_200 = head
+        .lines()
+        .next()
+        .map(|line| {
+            let mut fields = line.split_whitespace();
+            let protocol = fields.next().unwrap_or_default();
+            let code = fields.next().unwrap_or_default();
+            protocol.starts_with("HTTP/1.") && code == "200"
+        })
+        .unwrap_or(false);
+    status_is_200 && ready_payload_is_usable(body)
 }
 
 fn parse_ai_health(body: &str) -> Option<AiHealth> {
@@ -2755,25 +2785,93 @@ mod tests {
         assert_ne!(chosen, occupied);
     }
 
+    fn probe_once(status_line: &str, body: &str) -> bool {
+        let response = format!(
+            "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (port, handle) = serve_once(response);
+        std::thread::sleep(Duration::from_millis(50));
+        let ready = probe_ready(port);
+        let _ = handle.join();
+        ready
+    }
+
     #[test]
     fn probe_ready_accepts_a_ready_response() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral");
-        let port = listener.local_addr().expect("addr").port();
-        std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buffer = [0u8; 512];
-                let _ = stream.read(&mut buffer);
-                let body = "{\"status\":\"ready\"}";
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(response.as_bytes());
-            }
-        });
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(probe_ready(port));
+        let body = concat!(
+            "{\"status\":\"ready\",\"mode\":\"live\",\"live_configured\":true,",
+            "\"database\":\"ok\",\"data_dir_writable\":true,\"schema_version\":13,",
+            "\"ai_runtime\":{\"status\":\"ready\",\"key_configured\":true}}"
+        );
+        assert!(probe_once("HTTP/1.1 200 OK", body));
+    }
+
+    #[test]
+    fn probe_ready_accepts_the_installed_degraded_response() {
+        // Observed on /Applications/CoScience.app: the model key read timed
+        // out, so the runtime is degraded while local data stayed usable.
+        let body = concat!(
+            "{\"status\":\"degraded\",\"mode\":\"live\",\"live_configured\":true,",
+            "\"database\":\"ok\",\"data_dir_writable\":true,\"schema_version\":13,",
+            "\"ai_runtime\":{\"status\":\"degraded\",\"revision\":\"cfg_1_13a5\",",
+            "\"key_configured\":false,\"tools\":true}}"
+        );
+        assert!(probe_once("HTTP/1.1 200 OK", body));
+    }
+
+    #[test]
+    fn probe_ready_rejects_a_degraded_response_with_a_broken_database() {
+        for database in ["\"error\"", "\"missing\"", "null"] {
+            let body = format!(
+                "{{\"status\":\"degraded\",\"database\":{database},\"data_dir_writable\":true}}"
+            );
+            assert!(
+                !probe_once("HTTP/1.1 200 OK", &body),
+                "database={database} must be rejected"
+            );
+        }
+        let body = "{\"status\":\"ready\",\"data_dir_writable\":true}";
+        assert!(!probe_once("HTTP/1.1 200 OK", body));
+    }
+
+    #[test]
+    fn probe_ready_rejects_an_unwritable_data_dir() {
+        let body = "{\"status\":\"degraded\",\"database\":\"ok\",\"data_dir_writable\":false}";
+        assert!(!probe_once("HTTP/1.1 200 OK", body));
+        let body = "{\"status\":\"ready\",\"database\":\"ok\",\"data_dir_writable\":\"true\"}";
+        assert!(!probe_once("HTTP/1.1 200 OK", body));
+        let body = "{\"status\":\"ready\",\"database\":\"ok\"}";
+        assert!(!probe_once("HTTP/1.1 200 OK", body));
+    }
+
+    #[test]
+    fn probe_ready_rejects_a_non_200_response_with_a_valid_body() {
+        let body = "{\"status\":\"ready\",\"database\":\"ok\",\"data_dir_writable\":true}";
+        assert!(!probe_once("HTTP/1.1 503 Service Unavailable", body));
+        assert!(!probe_once("HTTP/1.1 401 Unauthorized", body));
+    }
+
+    #[test]
+    fn probe_ready_rejects_a_forged_or_unrelated_body() {
+        // A substring match on `"status":"ready"` used to pass these.
+        let body = "{\"error\":\"down\",\"echo\":\"\\\"status\\\":\\\"ready\\\"\"}";
+        assert!(!probe_once("HTTP/1.1 200 OK", body));
+        assert!(!probe_once("HTTP/1.1 200 OK", "{\"status\":\"ready\"}"));
+        assert!(!probe_once(
+            "HTTP/1.1 200 OK",
+            "{\"status\":\"starting\",\"database\":\"ok\",\"data_dir_writable\":true}"
+        ));
+        assert!(!probe_once(
+            "HTTP/1.1 200 OK",
+            "<html>\"status\":\"ready\"</html>"
+        ));
+        assert!(!probe_once(
+            "HTTP/1.1 200 OK",
+            "{\"status\":\"ready\",\"database\":\"ok\",\"data_dir_writable\":true"
+        ));
+        assert!(!probe_once("HTTP/1.1 200 OK", ""));
     }
 
     #[test]
