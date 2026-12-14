@@ -402,6 +402,9 @@ def _process_cleanup_valid(value: object) -> bool:
         )
     ):
         return False
+    discovery_error = value.get("discovery_error")
+    if discovery_error is not None and not (isinstance(discovery_error, str) and discovery_error):
+        return False
     return True
 
 
@@ -409,7 +412,9 @@ def _cleanup_full_ok(value: object) -> bool:
     """A complete, reaped cleanup record with a real app exit."""
     if not _process_cleanup_valid(value):
         return False
-    if not value["tracked"] or value["remaining"] or value["clean"] is not True:
+    if value.get("discovery_error") or value["remaining"] or value["clean"] is not True:
+        return False
+    if not value["tracked"]:
         return False
     for field in ("app_pid", "app_exit_code"):
         item = value[field]
@@ -1157,16 +1162,24 @@ def process_table() -> dict[int, tuple[int, int]]:
         raise RuntimeError(
             f"ps process table failed (exit {result.returncode}): {result.stderr.strip()[:200]}"
         )
+    if not result.stdout.strip():
+        raise RuntimeError("ps process table returned no output")
     table: dict[int, tuple[int, int]] = {}
+    malformed = 0
     for line in result.stdout.splitlines():
         fields = line.split()
-        if len(fields) != 3:
+        if not fields:
             continue
         try:
             pid, ppid, pgid = (int(field) for field in fields)
         except ValueError:
+            malformed += 1
             continue
         table[pid] = (ppid, pgid)
+    if malformed:
+        raise RuntimeError(f"ps process table had {malformed} unparsable rows")
+    if not table:
+        raise RuntimeError("ps process table parsed no processes")
     return table
 
 
@@ -1313,17 +1326,12 @@ def track_sidecar_pids(tracked: dict[str, set[int]], payload: dict | None) -> di
 
 def record_cleanup(run: CanaryRun, cleanup: dict) -> None:
     remaining = cleanup.get("remaining") or []
+    incomplete = bool(cleanup.get("discovery_error"))
+    detail = json.dumps(cleanup, ensure_ascii=False)[:400]
     if run.legs[CLEANUP_LEG].executed:
-        run.check(
-            CLEANUP_LEG,
-            CLEANUP_CHECK,
-            not remaining,
-            json.dumps(cleanup, ensure_ascii=False)[:400],
-        )
-    elif remaining:
-        run.problem(
-            f"{CLEANUP_LEG}/{CLEANUP_CHECK}: 子进程未被回收 {json.dumps(cleanup, ensure_ascii=False)[:400]}"
-        )
+        run.check(CLEANUP_LEG, CLEANUP_CHECK, not remaining and not incomplete, detail)
+    elif remaining or incomplete:
+        run.problem(f"{CLEANUP_LEG}/{CLEANUP_CHECK}: 子进程回收不完整 {detail}")
 
 
 # ---------------------------------------------------------------------------
@@ -2475,6 +2483,7 @@ def main() -> int:
         # dies they are reparented to launchd and can no longer be found from
         # its PID. Stopping first closes the spawn window between trace and kill.
         tracked_cleanup: set[int] = set()
+        discovery_error: str | None = None
         killed_by_harness = False
         if app_process is not None and app_process.poll() is None:
             try:
@@ -2484,7 +2493,8 @@ def main() -> int:
             try:
                 tracked_cleanup.update(descendant_pids(app_process.pid))
             except Exception as error:  # noqa: BLE001
-                run.problem(f"无法枚举 Tauri 子进程: {type(error).__name__}: {error}")
+                discovery_error = f"{type(error).__name__}: {error}"
+                run.problem(f"无法枚举 Tauri 子进程: {discovery_error}")
         track_sidecar_pids(tracked_pids, read_live_pids(control / "live.json"))
         for role_pids in tracked_pids.values():
             tracked_cleanup.update(role_pids)
@@ -2512,6 +2522,11 @@ def main() -> int:
         process_cleanup["app_pid"] = app_process.pid if app_process is not None else None
         process_cleanup["app_exit_code"] = app_process.returncode if app_process is not None else None
         process_cleanup["killed_by_harness"] = killed_by_harness
+        if discovery_error:
+            # An unreadable process table cannot certify that no descendant was
+            # missed, even when every already-tracked PID is gone.
+            process_cleanup["discovery_error"] = discovery_error
+            process_cleanup["clean"] = False
         record_cleanup(run, process_cleanup)
         # Never leave the canary credentials behind, even when the harness
         # could not run its ordered shutdown.
