@@ -155,7 +155,7 @@ export function TemplatePanel({ matrixTemplateId }: { matrixTemplateId?: string 
     <section className="template-panel stack" aria-label="提取模板编辑">
       <div className="row-between">
         <div>
-          <h3 style={{ fontSize: 15, margin: 0 }}>提取模板（驱动卡片字段与矩阵列）</h3>
+          <h3 style={{ fontSize: 15, margin: 0 }}>提取模板</h3>
           <p className="tiny muted" style={{ margin: 0 }}>
             {selected ? `${selected.name} v${selected.version} · ${fields.length} 个字段 · 顺序即矩阵列顺序` : "加载中…"}
           </p>
@@ -270,9 +270,6 @@ export function TemplatePanel({ matrixTemplateId }: { matrixTemplateId?: string 
         </button>
       </div>
       {error ? <div className="error-block" role="alert">{"保存被拒绝：" + error}</div> : null}
-      <p className="tiny muted" style={{ margin: 0 }}>
-        保存模板不会自动调用模型，也不会重新解析 PDF；只有点击“重跑受影响部分”才重新提取受影响字段并重建矩阵列。
-      </p>
     </section>
   );
 }

@@ -106,8 +106,7 @@ export function TaskOutcomePanel({
               只复用仍有效的检查点。解析器、模型或研究画像变化、显式 reprocess、检查点失效或依赖阶段变化时，相关阶段会重新运行，并可能产生模型调用。
             </span>
           </div>
-          <div className="row-between" style={{ gap: 12, flexWrap: "wrap" }}>
-            <span className="tiny muted">恢复前会校验检查点是否仍有效。</span>
+          <div className="row" style={{ justifyContent: "flex-end" }}>
             <button type="button" className="btn btn-sm" onClick={onResume} disabled={resuming}>
               <Icon name="refresh" size={12} />
               <span>{resuming ? "恢复中…" : "从检查点恢复（复用仍有效的检查点）"}</span>

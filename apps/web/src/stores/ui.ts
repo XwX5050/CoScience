@@ -13,6 +13,8 @@ interface Toast {
 }
 
 interface UiState {
+  activeProjectId: string | null;
+  setActiveProjectId: (projectId: string | null) => void;
   drawerOpen: boolean;
   setDrawerOpen: (open: boolean) => void;
   draft: string;
@@ -36,6 +38,8 @@ interface UiState {
 let toastSeed = 0;
 
 export const useUiStore = create<UiState>((set) => ({
+  activeProjectId: null,
+  setActiveProjectId: (activeProjectId) => set({ activeProjectId }),
   drawerOpen: false,
   setDrawerOpen: (drawerOpen) => set({ drawerOpen }),
   draft: "",
@@ -56,6 +60,9 @@ export const useUiStore = create<UiState>((set) => ({
   clearMatrixFilter: () => set({ matrixFilter: [] }),
   toasts: [],
   pushToast: (message, kind = "info") =>
-    set((state) => ({ toasts: [...state.toasts, { id: ++toastSeed, message, kind }] })),
+    set((state) => {
+      const next = [...state.toasts.filter((toast) => toast.message !== message), { id: ++toastSeed, message, kind }];
+      return { toasts: next.slice(-3) };
+    }),
   dismissToast: (id) => set((state) => ({ toasts: state.toasts.filter((toast) => toast.id !== id) })),
 }));

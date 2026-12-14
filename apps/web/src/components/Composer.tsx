@@ -83,9 +83,9 @@ export function Composer({
       <div className="composer-bar">
         <div className="composer-tools">
           {leadingTools}
-          <span className="composer-hint">{hint ?? "Enter 发送 · Shift+Enter 换行 · 仅在本地解析与检索"}</span>
+          {hint ? <span className="composer-hint">{hint}</span> : null}
         </div>
-        <div className="row" style={{ gap: 6 }}>
+        <div className="composer-actions">
           {modelSelector}
           {running && onStop ? (
             <button type="button" className="btn btn-sm" onClick={onStop}>

@@ -216,7 +216,7 @@ export function Thread({
   pagination?: ThreadPagination;
 }) {
   return (
-    <div className="stack" style={{ gap: 20 }} aria-live="polite" aria-label="对话记录">
+    <div className="stack" style={{ gap: 26 }} aria-live="polite" aria-label="对话记录">
       {pagination && (pagination.hasMore || pagination.loading) ? (
         <div className="row" style={{ justifyContent: "center" }}>
           <button

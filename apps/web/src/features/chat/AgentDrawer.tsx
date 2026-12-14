@@ -58,7 +58,7 @@ export function AgentDrawer({ projectId }: { projectId: string }) {
           />
         ) : (
           <div className="empty-state" style={{ marginTop: 16 }}>
-            对话与首页共用同一会话与消息序列，可直接针对当前项目文献提问。
+            针对当前项目文献提问
           </div>
         )}
       </div>
@@ -79,7 +79,6 @@ export function AgentDrawer({ projectId }: { projectId: string }) {
           running={chat.running}
           disabled={degraded}
           sendIconOnly
-          hint="当前项目 · Enter 发送"
         />
       </div>
     </aside>

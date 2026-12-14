@@ -3,9 +3,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ProjectListPage } from "../src/features/projects/ProjectListPage";
-
-vi.mock("../src/features/projects/ImportDialog", () => ({ ImportDialog: () => null }));
+import { SettingsPage } from "../src/features/settings/SettingsPage";
 
 const RAW_ARCHIVE = `{
   "schema_version": 2,
@@ -92,7 +90,7 @@ function renderPage() {
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter>
-        <ProjectListPage />
+        <SettingsPage initialCategory="archive" />
       </MemoryRouter>
     </QueryClientProvider>,
   );

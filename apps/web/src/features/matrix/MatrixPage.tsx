@@ -85,7 +85,7 @@ export function MatrixPage() {
       <div className="stack">
         <TemplatePanel matrixTemplateId={null} />
         <div className="empty-state stack" style={{ alignItems: "center" }}>
-          <p style={{ margin: 0 }}>尚未生成观点矩阵。矩阵只汇总已完成的论文卡片。</p>
+          <p style={{ margin: 0 }}>尚未生成观点矩阵</p>
           <button type="button" className="btn btn-primary" onClick={() => build.mutate()} disabled={build.isPending}>
             <Icon name="grid" size={14} />
             <span>{build.isPending ? "启动中…" : "生成观点矩阵"}</span>
@@ -103,14 +103,14 @@ export function MatrixPage() {
   const inspectorDocument = matrix.documents.find((document) => document.id === inspectorCell?.document_id);
 
   return (
-    <div className="stack" style={{ gap: 16 }}>
+    <div className="stack" style={{ gap: 24 }}>
       <div className="row-between" style={{ flexWrap: "wrap" }}>
         <div className="stack" style={{ gap: 3 }}>
           <h2 style={{ fontSize: 16 }}>跨文献观点矩阵</h2>
           <p className="tiny muted" style={{ margin: 0 }}>
-            {matrix.documents.length} 篇 × {matrix.dimensions.length} 维度 · 状态：
+            {matrix.documents.length} 篇 · {matrix.dimensions.length} 维度 ·{" "}
             {matrix.status === "complete" ? "完整" : "部分（未通过完整验收）"} · 产物版本 v{matrix.artifact_version}
-            {matrix.template_name ? ` · 模板：${matrix.template_name} v${matrix.template_version}` : ""}
+            {matrix.template_name ? ` · ${matrix.template_name} v${matrix.template_version}` : ""}
           </p>
         </div>
         <div className="row" style={{ flexWrap: "wrap" }}>
@@ -153,7 +153,10 @@ export function MatrixPage() {
               <th scope="col">比较维度</th>
               {matrix.documents.map((document) => (
                 <th key={document.id} scope="col" title={document.title}>
-                  <span className="paper-no">{document.paper_no}</span>
+                  <div className="matrix-col-head">
+                    <span className="paper-no">{document.paper_no}</span>
+                    {document.title ? <span className="matrix-col-title">{document.title}</span> : null}
+                  </div>
                 </th>
               ))}
             </tr>
@@ -303,7 +306,7 @@ export function MatrixPage() {
             ))}
           </div>
         ) : (
-          <div className="empty-state">当前没有通过双边证据校验的差异组。不可比或单边证据会被自动降级。</div>
+          <div className="empty-state">暂无观点差异组</div>
         )}
       </section>
     </div>

@@ -1,10 +1,24 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { PagePayload } from "../src/api/types";
+import type { Annotation, PagePayload } from "../src/api/types";
 import { OriginalPdfViewer } from "../src/features/pdf/OriginalPdfViewer";
 
-Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, value: 900 });
+let clientWidth = 900;
+Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+  configurable: true,
+  get: () => clientWidth,
+});
+
+const resizeCallbacks: ResizeObserverCallback[] = [];
+class MockResizeObserver {
+  constructor(callback: ResizeObserverCallback) {
+    resizeCallbacks.push(callback);
+  }
+  observe() {}
+  disconnect() {}
+  unobserve() {}
+}
 
 const renderTask = { promise: Promise.resolve(), cancel: vi.fn() };
 const textLayer = { render: vi.fn().mockResolvedValue(undefined), cancel: vi.fn() };
@@ -36,6 +50,18 @@ const PAGES = new Map<number, PagePayload>([
   ],
 ]);
 
+const ANNOTATION: Annotation = {
+  id: "note_0",
+  project_id: "prj",
+  document_id: "doc",
+  evidence_id: "ev_0",
+  kind: "support",
+  comment: "Check the sample.",
+  quote: "Participants",
+  created_at: null,
+  locator: { page_index: 0, block_id: "blk_0", evidence_ids: ["ev_0"] },
+};
+
 function renderViewer(overrides: Partial<ComponentProps<typeof OriginalPdfViewer>> = {}) {
   return render(
     <OriginalPdfViewer
@@ -55,6 +81,9 @@ function renderViewer(overrides: Partial<ComponentProps<typeof OriginalPdfViewer
 }
 
 beforeEach(() => {
+  clientWidth = 900;
+  resizeCallbacks.length = 0;
+  vi.stubGlobal("ResizeObserver", MockResizeObserver);
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => ({}) as never);
 });
 
@@ -65,6 +94,32 @@ describe("OriginalPdfViewer", () => {
     await waitFor(() => expect(onFitWidth).toHaveBeenCalled());
     expect(onFitWidth.mock.calls[0][0]).toBeGreaterThan(1);
     expect(onFitWidth).toHaveBeenCalledTimes(1);
+  });
+
+  it("recomputes fit-width when the viewer narrows", async () => {
+    const onFitWidth = vi.fn();
+    renderViewer({ onFitWidth });
+    await waitFor(() => expect(onFitWidth).toHaveBeenCalledTimes(1));
+    const initialFit = onFitWidth.mock.calls[0][0];
+
+    clientWidth = 700;
+    act(() => {
+      for (const callback of resizeCallbacks) {
+        callback([], {} as ResizeObserver);
+      }
+    });
+
+    await waitFor(() => expect(onFitWidth).toHaveBeenCalledTimes(2));
+    expect(onFitWidth.mock.calls[1][0]).toBeLessThan(initialFit);
+  });
+
+  it("stacks the margin gutter when side-by-side fit is too small", async () => {
+    clientWidth = 650;
+    renderViewer({ annotations: [ANNOTATION] });
+    await waitFor(() => {
+      expect(document.querySelector(".pdf-page-row.is-gutter-stacked")).not.toBeNull();
+    });
+    expect(screen.getByText("Check the sample.")).toBeInTheDocument();
   });
 
   it("shows a visible metric error and keeps a retry action", async () => {

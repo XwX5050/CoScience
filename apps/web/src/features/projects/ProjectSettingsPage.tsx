@@ -69,7 +69,7 @@ export function ProjectSettingsPage() {
   const deleted = (archived.data?.items ?? []).filter((item) => item.deleted);
 
   return (
-    <div className="surface stack" style={{ gap: 18 }}>
+    <div className="surface stack" style={{ gap: 24 }}>
       <div className="row-between">
         <h2 style={{ fontSize: 16 }}>项目设置</h2>
         <Link className="btn btn-sm" to={`/p/${project.id}/overview`}>
@@ -79,19 +79,19 @@ export function ProjectSettingsPage() {
       </div>
       {message ? <div className="notice" role="status">{message}</div> : null}
       <section className="card stack" aria-label="项目信息">
-        <label className="stack" style={{ gap: 5 }}>
+        <label className="stack" style={{ gap: 7 }}>
           <span className="small">项目名称</span>
           <input className="input" aria-label="项目名称" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} />
         </label>
-        <label className="stack" style={{ gap: 5 }}>
+        <label className="stack" style={{ gap: 7 }}>
           <span className="small">研究方向</span>
           <input className="input" aria-label="研究方向" value={form.research_direction} onChange={(event) => setForm({ ...form, research_direction: event.target.value })} />
         </label>
-        <label className="stack" style={{ gap: 5 }}>
+        <label className="stack" style={{ gap: 7 }}>
           <span className="small">研究问题</span>
           <input className="input" aria-label="研究问题" value={form.research_question} onChange={(event) => setForm({ ...form, research_question: event.target.value })} />
         </label>
-        <label className="stack" style={{ gap: 5 }}>
+        <label className="stack" style={{ gap: 7 }}>
           <span className="small">用途</span>
           <textarea className="textarea" aria-label="用途" rows={2} value={form.purpose} onChange={(event) => setForm({ ...form, purpose: event.target.value })} />
         </label>
@@ -99,7 +99,6 @@ export function ProjectSettingsPage() {
           <button type="button" className="btn btn-primary" onClick={() => save.mutate()} disabled={save.isPending || !form.name.trim()}>
             {save.isPending ? "保存中…" : "保存项目信息"}
           </button>
-          <span className="tiny muted">研究方向/问题/用途变化会使卡片、矩阵和材料失效，但不会删除历史或重新解析 PDF。</span>
         </div>
       </section>
 
@@ -116,7 +115,7 @@ export function ProjectSettingsPage() {
             </div>
           ))
         ) : (
-          <p className="small muted" style={{ margin: 0 }}>没有已归档文献。</p>
+          <p className="small muted" style={{ margin: 0 }}>暂无已归档文献</p>
         )}
       </section>
     </div>
