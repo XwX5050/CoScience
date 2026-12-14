@@ -334,7 +334,7 @@ conversations.document_id  VARCHAR(40) NULL
 - `create_branch` 继承 `document_id` 会违反唯一索引；因此对 `document_id != NULL` 的父会话拒绝分支（`422 CONFLICT`）。侧聊窗口不提供分支入口。
 - 合并文献沿用软删除：被合并文档的侧聊仍指向原文档，不迁移到 master；原文档恢复后侧聊仍可打开。这是“侧聊随文档版本”的明确规则，不把多个版本的侧聊拼成一条。
 - 导出/导入保留侧聊：`conversations_entries` 增加可空 `document_id`（`export_format.py:409-420`），`import_restore` 校验它属于归档文档集合后恢复（`import_restore.py:530-556`、`:1250-1263`）。未知文档 id、或同一归档内同一 `document_id` 出现两条侧聊，都使归档校验失败，不静默降级成主对话，避免恢复后污染主列表或违反唯一索引。
-- 导出只包含 `document_id` 属于本次归档 active `document_ids` 的侧聊；被合并/软删除文档的侧聊留在本地 DB，不进入归档，避免归档出现“会话引用了未导出文档”的失败。这与现有导出只带 active 文档（`export_collect.py:630-637`）一致；隐藏文档的侧聊不因导出被删除，恢复文档后仍可打开。
+- 导出只包含 `document_id` 属于本次归档 active `document_ids` 的侧聊；该会话及其消息/消息证据链接一并排除，被合并/软删除文档的侧聊留在本地 DB，不进入归档，避免归档出现“会话引用了未导出文档”或孤儿消息的失败。这与现有导出只带 active 文档（`export_collect.py:630-637`）一致；隐藏文档的侧聊不因导出被删除，恢复文档后仍可打开。
 - OpenAPI 与前端类型重新生成（`python3 scripts/gen_openapi.py`、`corepack pnpm --dir apps/web gen:api`），不手改 `apps/web/src/api/schema.ts`。
 
 ### 4.3 会话解析接口
