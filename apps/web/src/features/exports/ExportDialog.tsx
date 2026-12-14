@@ -376,13 +376,7 @@ export function ExportDialog({ projectId, open, onClose }: { projectId: string; 
           </p>
         ) : null}
         <p className="tiny muted" style={{ margin: 0 }}>
-          导出仅读取本地已有结果（摘要、观点矩阵、研究材料、精读报告、研究笔记、我的疑问、项目对话与分支、正文批注及证据），不调用模型、不重新解析 PDF，也不自动生成缺失的报告或材料。
-        </p>
-        <p className="tiny muted" style={{ margin: 0 }}>
-          项目内疑问、会话分支（parent/fork）、消息顺序与消息—证据关联随导出保留；已归档论文关联的缺失会列在导出警告中。导出不包含模型/服务设置或密钥，也不代表项目已在其他工作区恢复。
-        </p>
-        <p className="tiny muted" style={{ margin: 0 }}>
-          导出的 JSON 可在“文献项目”页通过“从项目归档恢复”导入空工作区；归档不含 PDF 原文，恢复后需重新导入 PDF 才能阅读原文，对比矩阵、材料卡和精读报告等 AI 产物不在恢复范围。
+          包含摘要、矩阵、材料、报告、笔记、我的疑问、项目对话与分支及正文批注（不含 PDF 原文与密钥）。
         </p>
       </div>
     </Dialog>

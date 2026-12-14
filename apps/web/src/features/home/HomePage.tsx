@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { api } from "../../api/client";
 import type { Bootstrap } from "../../api/types";
 import { Composer } from "../../components/Composer";
@@ -9,34 +9,33 @@ import { useChat } from "../chat/ChatContext";
 import { Thread } from "../chat/Thread";
 import { useThreadScrollAnchor } from "../chat/useThreadScrollAnchor";
 import { useProjectEvents } from "../workspace/useProjectEvents";
+import { CreateProjectDialog } from "../projects/CreateProjectDialog";
 import { ImportDialog } from "../projects/ImportDialog";
 import { useUiStore } from "../../stores/ui";
 import { detectWorkflowIntent } from "../../lib/intent";
 import { useHealthStore } from "../../stores/health";
 import { ModelSelector } from "../models/ModelSelector";
 
-const QUICK_STARTERS: Array<{ icon: IconName; label: string; hint: string; prompt: string }> = [
+const QUICK_STARTERS: Array<{ icon: IconName; label: string; prompt: string }> = [
   {
     icon: "book",
     label: "精读并总结文献包",
-    hint: "提取每篇研究问题、方法与主要发现",
     prompt: "请精读当前文献包，给出每篇的核心研究问题、方法与主要发现。",
   },
   {
     icon: "compare",
     label: "比较跨论文关键差异",
-    hint: "对照研究设计与结论分歧并附页码",
     prompt: "对比当前文献包中各篇论文在研究方法与样本设计上的核心差异，并标注原文页码。",
   },
   {
     icon: "target",
     label: "定位关键数据与样本量",
-    hint: "汇总样本规模、研究对象与效应量",
     prompt: "汇总当前项目中各篇论文的样本量、研究对象与关键效应量。",
   },
 ];
 
 export function HomePage() {
+  const location = useLocation();
   const navigate = useNavigate();
   const chat = useChat();
   const threadAnchor = useThreadScrollAnchor<HTMLElement>(chat.messages);
@@ -45,11 +44,15 @@ export function HomePage() {
   useProjectEvents(chat.projectId);
   const draft = useUiStore((state) => state.draft);
   const setDraft = useUiStore((state) => state.setDraft);
+  const activeProjectId = useUiStore((state) => state.activeProjectId);
+  const setActiveProjectId = useUiStore((state) => state.setActiveProjectId);
   const [importOpen, setImportOpen] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [activePrompt, setActivePrompt] = useState("");
   const toolsRef = useRef<HTMLSpanElement>(null);
+  const projectMenuRef = useRef<HTMLDivElement>(null);
 
   const bootstrap = useQuery({ queryKey: ["bootstrap"], queryFn: () => api.get<Bootstrap>("/api/v1/bootstrap") });
   const projects = useQuery({ queryKey: ["projects"], queryFn: () => api.get<{ items: Bootstrap["recent_project"][] }>("/api/v1/projects") });
@@ -58,20 +61,25 @@ export function HomePage() {
     [projects.data],
   );
   const project = useMemo(
-    () => projectList.find((item) => item.id === selectedProjectId) ?? bootstrap.data?.recent_project ?? projectList[0] ?? null,
-    [projectList, selectedProjectId, bootstrap.data],
+    () => projectList.find((item) => item.id === activeProjectId) ?? bootstrap.data?.recent_project ?? projectList[0] ?? null,
+    [projectList, activeProjectId, bootstrap.data],
   );
   const pushToast = useUiStore((state) => state.pushToast);
   const degraded = useHealthStore((state) => state.degraded);
   const chatting = chat.messages.length > 0;
 
   useEffect(() => {
-    if (!toolsOpen) return;
+    if (!toolsOpen && !projectMenuOpen) return;
     const onPointerDown = (event: PointerEvent) => {
-      if (toolsRef.current && !toolsRef.current.contains(event.target as Node)) setToolsOpen(false);
+      const target = event.target as Node;
+      if (toolsOpen && toolsRef.current && !toolsRef.current.contains(target)) setToolsOpen(false);
+      if (projectMenuOpen && projectMenuRef.current && !projectMenuRef.current.contains(target)) setProjectMenuOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setToolsOpen(false);
+      if (event.key === "Escape") {
+        setToolsOpen(false);
+        setProjectMenuOpen(false);
+      }
     };
     document.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
@@ -79,7 +87,7 @@ export function HomePage() {
       document.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [toolsOpen]);
+  }, [toolsOpen, projectMenuOpen]);
 
   const send = async (value: string) => {
     try {
@@ -139,7 +147,6 @@ export function HomePage() {
     <div className={`home-stage${chatting ? " is-chatting" : ""}`}>
       <header className="home-hello">
         <h1>今天想读懂什么？</h1>
-        <p>本地文献研究工作台 · 所有提问与引用均锚定项目原文与页码。</p>
       </header>
 
       {chatting ? (
@@ -176,23 +183,87 @@ export function HomePage() {
         <div className="composer-dock">
           <div className="composer-context-strip">
             <div className="composer-strip-actions">
-              <div className="workspace-pill">
-                <Icon name="folder" size={13} />
-                <select
-                  className="workspace-switcher"
+              <div className="workspace-picker-wrap" ref={projectMenuRef}>
+                <button
+                  type="button"
+                  className={`workspace-pill${projectMenuOpen ? " is-open" : ""}`}
                   aria-label="切换项目空间"
-                  value={project?.id ?? ""}
-                  onChange={(event) => setSelectedProjectId(event.target.value)}
+                  aria-haspopup="menu"
+                  aria-expanded={projectMenuOpen}
+                  onClick={() => setProjectMenuOpen((value) => !value)}
                 >
-                  {projectList.length === 0 ? <option value="">暂未创建项目</option> : null}
-                  {projectList.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.name}
-                    </option>
-                  ))}
-                </select>
-                <Icon name="chevrons-up-down" size={11} />
+                  <Icon name="folder" size={13} />
+                  <span className="workspace-pill-name">{project?.name ?? "暂未创建项目"}</span>
+                  <Icon name="chevrons-up-down" size={11} />
+                </button>
+                {projectMenuOpen ? (
+                  <div className="codex-popover project-popover" role="menu" aria-label="切换项目空间">
+                    <div className="codex-popover-head">
+                      <span>切换项目空间</span>
+                    </div>
+                    <div className="codex-popover-list">
+                      {projectList.length === 0 ? (
+                        <div className="codex-popover-empty">暂无项目</div>
+                      ) : (
+                        projectList.map((item) => {
+                          const isActive = item.id === project?.id;
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={isActive}
+                              className={`codex-menu-item${isActive ? " is-active" : ""}`}
+                              onClick={() => {
+                                setActiveProjectId(item.id);
+                                setProjectMenuOpen(false);
+                              }}
+                            >
+                              <span className="codex-menu-leading">
+                                <Icon name="folder" size={13} />
+                                <span className="codex-menu-title">{item.name}</span>
+                              </span>
+                              {isActive ? <Icon name="check" size={14} className="codex-menu-check" /> : null}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                    <div className="codex-popover-footer">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="codex-menu-item"
+                        onClick={() => {
+                          setProjectMenuOpen(false);
+                          setCreateOpen(true);
+                        }}
+                      >
+                        <span className="codex-menu-leading">
+                          <Icon name="plus" size={13} />
+                          <span>新建项目</span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="codex-menu-item"
+                        onClick={() => {
+                          setProjectMenuOpen(false);
+                          navigate("/projects");
+                        }}
+                      >
+                        <span className="codex-menu-leading">
+                          <Icon name="sliders" size={13} />
+                          <span>管理全部项目</span>
+                        </span>
+                        <Icon name="arrow-right" size={12} className="codex-menu-arrow" />
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
               </div>
+              <span className="composer-strip-divider" aria-hidden="true" />
               <button
                 type="button"
                 className="strip-ghost-btn"
@@ -225,7 +296,6 @@ export function HomePage() {
             allowEmpty={Boolean(activePrompt)}
             autoFocus
             sendIconOnly
-            hint="Enter 发送 · Shift+Enter 换行"
             placeholder="在当前项目中提问，或描述要完成的文献任务…"
             topSlot={
               activePrompt ? (
@@ -245,18 +315,20 @@ export function HomePage() {
               <span className="composer-tool-wrap" ref={toolsRef}>
                 <button
                   type="button"
-                  className="tool-button"
+                  className={`tool-button${toolsOpen ? " is-open" : ""}`}
                   aria-label="更多功能"
+                  aria-haspopup="menu"
                   aria-expanded={toolsOpen}
                   onClick={() => setToolsOpen((value) => !value)}
                 >
                   <Icon name="plus" size={15} />
                 </button>
                 {toolsOpen ? (
-                  <span className="composer-tool-menu" role="menu">
+                  <div className="codex-popover composer-tool-menu" role="menu" aria-label="更多功能">
                     <button
                       type="button"
                       role="menuitem"
+                      className="codex-menu-item"
                       onClick={() => {
                         const current = project;
                         setActivePrompt(
@@ -265,25 +337,30 @@ export function HomePage() {
                         setToolsOpen(false);
                       }}
                     >
-                      <Icon name="sparkles" size={14} />
-                      <span>提炼研究材料</span>
+                      <span className="codex-menu-leading">
+                        <Icon name="sparkles" size={14} />
+                        <span className="codex-menu-title">提炼研究材料</span>
+                      </span>
                     </button>
                     <button
                       type="button"
                       role="menuitem"
+                      className="codex-menu-item"
                       onClick={() => {
                         setToolsOpen(false);
                         setImportOpen(true);
                       }}
                     >
-                      <Icon name="upload" size={14} />
-                      <span>上传 PDF</span>
+                      <span className="codex-menu-leading">
+                        <Icon name="upload" size={14} />
+                        <span className="codex-menu-title">上传 PDF</span>
+                      </span>
                     </button>
-                  </span>
+                  </div>
                 ) : null}
               </span>
             }
-            modelSelector={<ModelSelector />}
+            modelSelector={<ModelSelector onManageProviders={() => navigate("/settings", { state: { from: location } })} />}
           />
         </div>
       </div>
@@ -300,10 +377,8 @@ export function HomePage() {
                 document.getElementById("composer-input")?.focus();
               }}
             >
-              <Icon name={item.icon} size={14} />
+              <Icon name={item.icon} size={14} className="home-starter-icon" />
               <span className="home-starter-title">{item.label}</span>
-              <span className="home-starter-hint">{item.hint}</span>
-              <Icon name="arrow-right" size={13} className="home-starter-arrow" />
             </button>
           ))}
         </div>
@@ -316,11 +391,23 @@ export function HomePage() {
         projects={projectList}
         onImported={(projectId) => {
           setImportOpen(false);
-          setSelectedProjectId(projectId);
+          setActiveProjectId(projectId);
           void bootstrap.refetch();
           navigate(`/p/${projectId}/overview`);
         }}
       />
+
+      {createOpen ? (
+        <CreateProjectDialog
+          open={createOpen}
+          onClose={() => setCreateOpen(false)}
+          onCreated={(created) => {
+            setCreateOpen(false);
+            setActiveProjectId(created.id);
+            navigate(`/p/${created.id}/overview`);
+          }}
+        />
+      ) : null}
     </div>
   );
 }

@@ -160,13 +160,12 @@ export function ProviderDetail({ provider, activeModelId, isNew = false, saving 
           <span>思考强度</span>
           <select
             className="select"
-            value={draft.reasoning_effort}
+            value={draft.reasoning_effort || "low"}
             disabled={isMock}
             onChange={(event) => update("reasoning_effort", event.target.value as ProviderProfile["reasoning_effort"])}
           >
-            <option value="">服务端默认</option>
-            <option value="low">低</option>
-            <option value="high">高</option>
+            <option value="low">Low</option>
+            <option value="high">High</option>
             <option value="max">Max</option>
           </select>
         </label>

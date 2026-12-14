@@ -142,7 +142,6 @@ describe("用户疑问的原会话续接", () => {
     renderQuestions();
     expect(screen.queryByLabelText("新疑问")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^添加$/ })).not.toBeInTheDocument();
-    expect(screen.getByText("无需手动录入；对话中的论文问题会自动出现在这里。")).toBeInTheDocument();
     expect(apiMock.post).not.toHaveBeenCalled();
   });
 

@@ -10,17 +10,19 @@ test.describe.serial("项目生命周期", () => {
     await page.goto("/projects");
     await expect(page.getByRole("heading", { name: "文献项目" })).toBeVisible();
 
-    const createForm = page.getByRole("region", { name: "新建项目" });
-    await createForm.getByLabel("项目名称", { exact: true }).fill("第四轮项目交互");
-    await createForm.getByLabel("研究方向", { exact: true }).fill("反馈与学习");
-    await createForm.getByLabel("研究问题", { exact: true }).fill("反馈层级如何影响学习？");
-    await createForm.getByLabel("用途", { exact: true }).fill("课程论文");
-    await page.getByRole("button", { name: "创建并打开" }).click();
+    await page.getByRole("button", { name: "新建项目" }).click();
+    const createDialog = page.getByRole("dialog", { name: "新建项目" });
+    await createDialog.getByLabel("项目名称", { exact: true }).fill("第四轮项目交互");
+    await createDialog.getByLabel("研究方向", { exact: true }).fill("反馈与学习");
+    await createDialog.getByLabel("研究问题", { exact: true }).fill("反馈层级如何影响学习？");
+    await createDialog.getByLabel("用途", { exact: true }).fill("课程论文");
+    await createDialog.getByRole("button", { name: "下一步：导入 PDF" }).click();
+    await createDialog.getByRole("button", { name: "创建并打开" }).click();
     await expect(page).toHaveURL(/\/p\/[^/]+\/overview/);
     await expect(page.getByRole("heading", { name: "反馈层级如何影响学习？" })).toBeVisible();
 
-    await page.getByText("更多研究工具", { exact: true }).click();
-    await page.getByRole("link", { name: "项目设置" }).click();
+    await page.getByRole("button", { name: "更多研究工具" }).click();
+    await page.getByRole("menuitem", { name: "项目设置" }).click();
     await expect(page.getByRole("heading", { name: "项目设置" })).toBeVisible();
     await page.getByRole("region", { name: "项目信息" }).getByLabel("研究方向", { exact: true }).fill("反馈时机与迁移");
     await page.getByRole("button", { name: "保存项目信息" }).click();

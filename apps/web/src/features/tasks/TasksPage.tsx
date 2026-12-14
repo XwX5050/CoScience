@@ -57,7 +57,7 @@ export function TasksPage() {
   });
 
   return (
-    <div className="stack" style={{ gap: 16 }}>
+    <div className="stack" style={{ gap: 22 }}>
       <div className="row-between">
         <h2 style={{ fontSize: 16 }}>任务中心</h2>
         <button type="button" className="btn btn-sm" onClick={() => void tasks.refetch()}>
@@ -140,7 +140,7 @@ export function TasksPage() {
           </table>
         </div>
       ) : (
-        <div className="empty-state">还没有任务。回到概览开始首轮精读。</div>
+        <div className="empty-state">暂无任务</div>
       )}
 
       {detail.data ? (

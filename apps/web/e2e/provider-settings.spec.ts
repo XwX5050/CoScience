@@ -1,19 +1,19 @@
 import { test, expect } from "@playwright/test";
 
-test("设置使用原生弹窗且只保留现有分类", async ({ page }) => {
+test("设置使用原生弹窗且只保留精简分类", async ({ page }) => {
   await page.goto("/settings");
   const dialog = page.getByRole("dialog", { name: "设置" });
   await expect(dialog).toBeVisible();
   await expect(dialog.locator(".settings-nav-item")).toHaveCount(5);
   await expect(dialog.getByText("浏览器开发模式不提供密钥输入")).toBeVisible();
-  await dialog.getByRole("button", { name: "账户" }).click();
-  await expect(dialog.getByText("无在线账户或 OAuth 登录")).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "归档与恢复" })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "账户" })).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(dialog).not.toBeVisible();
   await expect(page).toHaveURL(/\/home$/);
 });
 
-test("操作反馈使用内联状态区而不是黑色底部浮层", async ({ page }) => {
+test("操作反馈使用顶部悬浮 HUD 提示而不是底部黑条", async ({ page }) => {
   await page.goto("/home");
   const composer = page.getByLabel("向 CoScience 提问或粘贴研究任务");
   await composer.fill("请精读当前文献包，给出每篇的 5 句摘要和完整观点矩阵。");
@@ -21,9 +21,7 @@ test("操作反馈使用内联状态区而不是黑色底部浮层", async ({ pa
   const toast = page.locator(".toast").first();
   await expect(toast).toBeVisible();
   const stackStyle = await page.locator(".toast-stack").evaluate((node) => getComputedStyle(node).position);
-  const toastBackground = await toast.evaluate((node) => getComputedStyle(node).backgroundColor);
-  expect(stackStyle).not.toBe("fixed");
-  expect(toastBackground).not.toBe("rgb(20, 23, 26)");
+  expect(stackStyle).toBe("fixed");
 });
 
 test("确认版侧边栏和项目对话树替代旧顶栏", async ({ page, request }) => {

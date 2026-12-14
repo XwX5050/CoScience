@@ -95,10 +95,20 @@ describe("桌面模型供应商设置", () => {
     expect(screen.queryByText("Kimi 订阅")).not.toBeInTheDocument();
     expect(screen.queryByText("自定义供应商")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "通用" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "账户" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "账户" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "快捷键" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "关于" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "浏览器" })).not.toBeInTheDocument();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "通用" }));
+    expect(screen.getByRole("group", { name: "外观主题" })).toBeInTheDocument();
+    expect(screen.queryByText("PDF 解析器")).not.toBeInTheDocument();
+    expect(screen.queryByText("模型并发上限")).not.toBeInTheDocument();
+    expect(screen.queryByText("传输范围")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "关于" }));
+    expect(screen.queryByText("错误码与恢复动作")).not.toBeInTheDocument();
   });
 
   it("打开 OpenCode Go 显示真实地址、模型和会话请求头", async () => {

@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { api } from "../../api/client";
+import { useQueryClient } from "@tanstack/react-query";
 import { getRuntimeStatus, reloadRuntime } from "../../api/runtime";
 import { Icon } from "../../components/Icon";
 import { useThemeStore, type ThemeMode } from "../../stores/theme";
+import { ArchiveRestorePanel } from "./ArchiveRestorePanel";
 import { ProviderDetail } from "./ProviderDetail";
 import { SettingsDialog, type SettingsCategory } from "./SettingsDialog";
 import {
@@ -14,20 +14,6 @@ import {
   type ProviderView,
   type SidecarStatus,
 } from "./providerCatalog";
-
-interface SettingsView {
-  mode: string;
-  live_configured: boolean;
-  key_configured: boolean;
-  model_id: string;
-  llm_model: string;
-  llm_base_url: string;
-  base_url_host: string;
-  max_concurrency: number;
-  data_dir: string;
-  parser: string;
-  transmission: string;
-}
 
 async function invokeTauri<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   const { invoke } = await import("@tauri-apps/api/core");
@@ -40,17 +26,18 @@ const THEME_OPTIONS: Array<{ value: ThemeMode; label: string; icon: "sun" | "moo
   { value: "system", label: "跟随系统", icon: "monitor" },
 ];
 
-export function SettingsPage({ onClose }: { onClose?: () => void }) {
+export function SettingsPage({
+  onClose,
+  initialCategory = "model",
+}: {
+  onClose?: () => void;
+  initialCategory?: SettingsCategory;
+}) {
   const runtime = getRuntimeStatus();
   const queryClient = useQueryClient();
   const theme = useThemeStore((state) => state.theme);
   const setTheme = useThemeStore((state) => state.setTheme);
-  const settings = useQuery({ queryKey: ["settings"], queryFn: () => api.get<SettingsView>("/api/v1/settings") });
-  const bootstrap = useQuery({
-    queryKey: ["bootstrap"],
-    queryFn: () => api.get<{ errors: Record<string, { message: string }> }>("/api/v1/bootstrap"),
-  });
-  const [category, setCategory] = useState<SettingsCategory>("model");
+  const [category, setCategory] = useState<SettingsCategory>(initialCategory);
   const [providers, setProviders] = useState<ProviderView[]>([]);
   const [activeModelId, setActiveModelId] = useState("");
   const [selected, setSelected] = useState<{ provider: ProviderProfile | ProviderView; isNew: boolean } | null>(null);
@@ -134,7 +121,6 @@ export function SettingsPage({ onClose }: { onClose?: () => void }) {
   const generalPanel = (
     <div className="settings-section">
       <h2>通用</h2>
-      <p className="settings-intro">外观主题、本地解析、推理并发与传输边界。</p>
       <div className="setting-card">
         <div className="setting-row">
           <span>外观主题</span>
@@ -153,39 +139,6 @@ export function SettingsPage({ onClose }: { onClose?: () => void }) {
             ))}
           </div>
         </div>
-        <div className="setting-row">
-          <span>PDF 解析器</span>
-          <strong>{settings.data?.parser ?? "…"}</strong>
-        </div>
-        <div className="setting-row">
-          <span>模型并发上限</span>
-          <strong className="mono">{settings.data?.max_concurrency ?? "…"}</strong>
-        </div>
-        <div className="setting-row">
-          <span>传输范围</span>
-          <span>{settings.data?.transmission ?? "…"}</span>
-        </div>
-      </div>
-    </div>
-  );
-
-  const accountPanel = (
-    <div className="settings-section">
-      <h2>账户</h2>
-      <p className="settings-intro">单用户本地工作区，无在线账户或 OAuth 登录。</p>
-      <div className="setting-card">
-        <div className="setting-row">
-          <span>本地用户</span>
-          <span className="badge badge-ok">本地账户</span>
-        </div>
-        <div className="setting-row">
-          <span>数据目录</span>
-          <code>{settings.data?.data_dir ?? "…"}</code>
-        </div>
-        <div className="setting-row">
-          <span>密钥保护</span>
-          <span>系统钥匙串，按供应商独立保存</span>
-        </div>
       </div>
     </div>
   );
@@ -193,7 +146,6 @@ export function SettingsPage({ onClose }: { onClose?: () => void }) {
   const shortcutsPanel = (
     <div className="settings-section">
       <h2>快捷键</h2>
-      <p className="settings-intro">常用输入与导航操作。</p>
       <div className="table-wrap">
         <table className="table">
           <tbody>
@@ -218,77 +170,21 @@ export function SettingsPage({ onClose }: { onClose?: () => void }) {
   const aboutPanel = (
     <div className="settings-section">
       <h2>关于</h2>
-      <p className="settings-intro">本地优先的文献研究 Agent。</p>
       <div className="setting-card">
         <div className="setting-row">
           <span>CoScience</span>
           <span>桌面研究工作台</span>
         </div>
-        <div className="setting-row">
-          <span>运行平台</span>
-          <span>React · FastAPI · Tauri</span>
-        </div>
       </div>
-      <details className="card">
-        <summary className="small" style={{ cursor: "pointer", fontWeight: 550 }}>错误码与恢复动作</summary>
-        <div className="table-wrap" style={{ marginTop: 12 }}>
-          <table className="table">
-            <tbody>
-              {Object.entries(bootstrap.data?.errors ?? {}).map(([code, info]) => (
-                <tr key={code}>
-                  <td className="mono">{code}</td>
-                  <td>{info.message}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </details>
     </div>
   );
 
   const browserModelPanel = (
     <div className="settings-section">
       <h2>模型供应商</h2>
-      <p className="settings-intro">浏览器开发模式只读；请在桌面应用中管理供应商和密钥。</p>
       <div className="card-quiet">
-        浏览器开发模式不提供密钥输入；Mock/Replay 不需要密钥。真实模型由桌面版通过系统钥匙串启动本地 AI
-        runtime，并只向 sidecar 注入 runtime 地址与请求令牌；密钥不会进入浏览器、SQLite 或 Python 环境变量。
-        桌面安装包内可在本页直接保存到系统钥匙串。
+        浏览器开发模式不提供密钥输入，请在桌面应用中管理供应商。
       </div>
-      <div className="setting-card">
-        <div className="setting-row">
-          <span>运行模式</span>
-          <span className="badge badge-accent">{settings.data?.mode ?? "…"}</span>
-        </div>
-        <div className="setting-row">
-          <span>模型</span>
-          <code>{settings.data?.llm_model ?? ""}</code>
-        </div>
-        <div className="setting-row">
-          <span>端点</span>
-          <code>{settings.data?.llm_base_url ?? ""}</code>
-        </div>
-        <div className="setting-row">
-          <span>传输范围</span>
-          <span>{settings.data?.transmission ?? ""}</span>
-        </div>
-      </div>
-      <details className="card">
-        <summary className="small" style={{ cursor: "pointer", fontWeight: 550 }}>错误码与恢复动作</summary>
-        <div className="table-wrap" style={{ marginTop: 12 }}>
-          <table className="table">
-            <tbody>
-              {Object.entries(bootstrap.data?.errors ?? {}).map(([code, info]) => (
-                <tr key={code}>
-                  <td className="mono">{code}</td>
-                  <td>{info.message}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </details>
     </div>
   );
 
@@ -349,12 +245,12 @@ export function SettingsPage({ onClose }: { onClose?: () => void }) {
   const content =
     category === "general"
       ? generalPanel
-      : category === "account"
-        ? accountPanel
-        : category === "shortcuts"
-          ? shortcutsPanel
-          : category === "about"
-            ? aboutPanel
+      : category === "shortcuts"
+        ? shortcutsPanel
+        : category === "about"
+          ? aboutPanel
+          : category === "archive"
+            ? <ArchiveRestorePanel onOpenProject={onClose} />
             : runtime.desktop
               ? desktopModelPanel
               : browserModelPanel;

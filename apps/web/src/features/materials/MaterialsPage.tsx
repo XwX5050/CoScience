@@ -79,15 +79,14 @@ export function MaterialsPage() {
   const restored = Boolean(currentQuery.data && result?.artifact_id === currentQuery.data.artifact_id);
 
   return (
-    <div className="stack" style={{ gap: 18 }}>
+    <div className="stack" style={{ gap: 24 }}>
       <div className="row-between" style={{ flexWrap: "wrap" }}>
         <div>
           <h2 style={{ fontSize: 16 }}>研究导向提炼</h2>
           <p className="tiny muted" style={{ margin: "4px 0 0" }}>
-            需要研究方向：{project.research_direction || "（未填写）"}{" "}
-            <Link to={`/p/${project.id}/settings`}>编辑项目信息</Link>
-            {" · "}输出单篇可用内容与跨文献汇总
-            {restored ? " · 已从本地恢复（相同输入自动复用，未重新调用模型）" : ""}
+            研究方向：{project.research_direction || "未填写"}{" "}
+            <Link to={`/p/${project.id}/settings`}>编辑</Link>
+            {restored ? " · 已从本地恢复" : ""}
           </p>
         </div>
         <button type="button" className="btn btn-primary btn-sm" onClick={() => generate.mutate()} disabled={degraded || generate.isPending}>
@@ -100,7 +99,7 @@ export function MaterialsPage() {
       {currentError ? <div className="error-block" role="alert">{currentError instanceof Error ? currentError.message : "本地材料读取失败"}</div> : null}
 
       {result ? (
-        <div className="stack" style={{ gap: 16 }}>
+        <div className="stack" style={{ gap: 20 }}>
           <div className="card stack" style={{ gap: 10 }}>
             <div className="row-between" style={{ flexWrap: "wrap" }}>
               <strong className="small">跨文献汇总</strong>
@@ -160,7 +159,7 @@ export function MaterialsPage() {
             ? "正在读取本地研究材料…"
             : currentError
               ? "暂时无法读取本地研究材料，请稍后重试。"
-              : "研究材料尚未生成。点击上方按钮后，会同时给出相关度等级与理由、可用内容、用途、原文证据与使用边界。"}
+              : "研究材料尚未生成"}
         </div>
       )}
     </div>

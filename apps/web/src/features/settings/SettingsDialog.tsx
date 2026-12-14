@@ -1,15 +1,20 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { Icon, type IconName } from "../../components/Icon";
 
-export type SettingsCategory = "general" | "account" | "model" | "shortcuts" | "about";
+export type SettingsCategory = "general" | "model" | "shortcuts" | "about" | "archive";
 
-const categories: Array<{ id: SettingsCategory; label: string; icon: IconName }> = [
+const mainCategories: Array<{ id: SettingsCategory; label: string; icon: IconName }> = [
   { id: "general", label: "通用", icon: "sliders" },
-  { id: "account", label: "账户", icon: "user" },
   { id: "model", label: "模型供应商", icon: "cpu" },
   { id: "shortcuts", label: "快捷键", icon: "keyboard" },
   { id: "about", label: "关于", icon: "info" },
 ];
+
+const archiveCategory: { id: SettingsCategory; label: string; icon: IconName } = {
+  id: "archive",
+  label: "归档与恢复",
+  icon: "archive",
+};
 
 interface Props {
   category: SettingsCategory;
@@ -61,7 +66,7 @@ export function SettingsDialog({ category, onCategoryChange, onClose, children }
       <aside className="settings-sidebar">
         <h1 id="settings-title">设置</h1>
         <nav className="settings-nav" aria-label="设置分类">
-          {categories.map((item) => (
+          {mainCategories.map((item) => (
             <button
               key={item.id}
               type="button"
@@ -75,6 +80,18 @@ export function SettingsDialog({ category, onCategoryChange, onClose, children }
               <span>{item.label}</span>
             </button>
           ))}
+          <hr className="settings-nav-divider" />
+          <button
+            type="button"
+            className={`settings-nav-item${category === archiveCategory.id ? " active" : ""}`}
+            aria-current={category === archiveCategory.id ? "page" : undefined}
+            onClick={() => onCategoryChange(archiveCategory.id)}
+          >
+            <span aria-hidden="true" className="settings-nav-icon">
+              <Icon name={archiveCategory.icon} size={15} />
+            </span>
+            <span>{archiveCategory.label}</span>
+          </button>
         </nav>
       </aside>
       <div className="settings-main">

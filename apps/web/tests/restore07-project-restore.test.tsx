@@ -3,7 +3,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ProjectListPage } from "../src/features/projects/ProjectListPage";
+import { SettingsPage } from "../src/features/settings/SettingsPage";
 
 const apiMock = vi.hoisted(() => ({
   get: vi.fn(),
@@ -16,7 +16,6 @@ const apiMock = vi.hoisted(() => ({
 }));
 
 vi.mock("../src/api/client", async (importOriginal) => ({ ...(await importOriginal()), api: apiMock }));
-vi.mock("../src/features/projects/ImportDialog", () => ({ ImportDialog: () => null }));
 
 const ARCHIVE = {
   schema_version: 2,
@@ -71,13 +70,15 @@ const RESTORED = {
 
 function renderPage() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  return render(
+  const invalidateSpy = vi.spyOn(client, "invalidateQueries");
+  const result = render(
     <QueryClientProvider client={client}>
       <MemoryRouter>
-        <ProjectListPage />
+        <SettingsPage initialCategory="archive" />
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  return { ...result, invalidateSpy };
 }
 
 function archiveFile(content: unknown = ARCHIVE, name = "coscience_export.json") {
@@ -96,7 +97,7 @@ afterEach(() => {
 
 describe("RESTORE07 项目归档恢复", () => {
   it("选择 JSON 归档后调用恢复接口并展示恢复计数与 PDF 缺失边界", async () => {
-    renderPage();
+    const { invalidateSpy } = renderPage();
 
     expect(await screen.findByText("从项目归档恢复")).toBeVisible();
     expect(screen.getByText(/不含 PDF 原文/)).toBeVisible();
@@ -116,7 +117,8 @@ describe("RESTORE07 项目归档恢复", () => {
       "href",
       "/p/prj_restore07/overview",
     );
-    expect(apiMock.get).toHaveBeenCalledTimes(2);
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["projects"] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["bootstrap"] });
   });
 
   it("重复恢复同一归档时明确说明未重复导入", async () => {

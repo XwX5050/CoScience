@@ -9,6 +9,7 @@ import { PdfPage } from "../src/features/pdf/PdfPage";
 const apiMock = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), put: vi.fn() }));
 const pdfMock = vi.hoisted(() => ({ getDocument: vi.fn(), destroy: vi.fn(), workerOptions: { workerSrc: "" }, TextLayer: vi.fn() }));
 const uiMock = vi.hoisted(() => ({ setDrawerOpen: vi.fn(), pushToast: vi.fn() }));
+const chatMock = vi.hoisted(() => ({ ask: vi.fn() }));
 
 vi.mock("../src/api/client", () => {
   class MockApiError extends Error {
@@ -42,7 +43,7 @@ vi.mock("../src/features/workspace/WorkspaceLayout", () => ({
     },
   }),
 }));
-vi.mock("../src/features/chat/ChatContext", () => ({ useChat: () => ({ ask: vi.fn() }) }));
+vi.mock("../src/features/chat/ChatContext", () => ({ useChat: () => ({ ask: chatMock.ask }) }));
 vi.mock("../src/stores/ui", () => ({ useUiStore: (selector: (state: { setDrawerOpen: () => void; pushToast: () => void }) => unknown) => selector(uiMock) }));
 
 const DOCUMENT: DocumentDetail = {
@@ -129,6 +130,7 @@ beforeEach(() => {
   pdfMock.destroy.mockReset();
   pdfMock.TextLayer.mockReset();
   uiMock.pushToast.mockReset();
+  chatMock.ask.mockReset();
   installPdf();
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => ({}) as never);
   vi.stubGlobal("IntersectionObserver", undefined);
@@ -211,7 +213,7 @@ describe("原文优先阅读器", () => {
     await waitFor(() => expect(apiMock.put).toHaveBeenCalledWith("/api/v1/documents/doc_1/progress", { page_index: 1 }));
   });
 
-  it("当前页批注标出旧解析并可跳转", async () => {
+  it("当前页批注在文章右侧边栏带序号展示、标出旧解析并可跳转", async () => {
     const note: Annotation = {
       id: "note-1",
       project_id: "prj",
@@ -225,11 +227,45 @@ describe("原文优先阅读器", () => {
     };
     renderReader("/p/prj/pdf/doc_1?page=0", { annotations: [note] });
     await screen.findByLabelText("PDF 第 1 页");
-    fireEvent.click(screen.getByRole("tab", { name: "批注" }));
+    expect(screen.queryByRole("tab", { name: "批注" })).toBeNull();
     expect(await screen.findByText("旧批注")).toBeInTheDocument();
+    expect(screen.getByLabelText("批注 1")).toHaveTextContent("1");
     expect(screen.getByText("基于旧解析")).toBeInTheDocument();
+    expect(document.querySelector(".pdf-margin-gutter")).not.toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "第 1 页" }));
     await screen.findByText("第 1 / 2 页");
+  });
+
+  it("右侧栏为侧边聊天并支持直接提问与收起重开", async () => {
+    renderReader("/p/prj/pdf/doc_1?page=0");
+    await screen.findByLabelText("PDF 第 1 页");
+    expect(screen.getByRole("complementary", { name: "侧边聊天" })).toBeInTheDocument();
+
+    const input = screen.getByLabelText("向当前文献提问");
+    fireEvent.change(input, { target: { value: "这篇论文的样本量是多少？" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() =>
+      expect(chatMock.ask).toHaveBeenCalledWith("这篇论文的样本量是多少？", {
+        projectId: "prj",
+        scope: undefined,
+      }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "收起侧边聊天" }));
+    expect(screen.queryByRole("complementary", { name: "侧边聊天" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "打开侧边聊天" }));
+    expect(screen.getByRole("complementary", { name: "侧边聊天" })).toBeInTheDocument();
+  });
+
+  it("支持切换到缩略图标签并点击跳转页面", async () => {
+    renderReader("/p/prj/pdf/doc_1?page=0");
+    await screen.findByLabelText("PDF 第 1 页");
+
+    fireEvent.click(screen.getByRole("tab", { name: "缩略图" }));
+    expect(screen.getByRole("complementary", { name: "页面缩略图" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "跳转到第 1 页" })).toHaveAttribute("aria-current", "page");
+    fireEvent.click(screen.getByRole("button", { name: "跳转到第 2 页" }));
+    expect(await screen.findByText("第 2 / 2 页")).toBeInTheDocument();
   });
 
   it("原生选区菜单使用真实坐标并保存 block_id/evidence_ids", async () => {

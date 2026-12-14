@@ -149,6 +149,7 @@ test.describe.serial("CoScience 端到端（真实 sidecar + Mock 模型）", ()
     await expect(firstPage.locator("canvas")).toBeVisible({ timeout: 60_000 });
     const spans = firstPage.locator(".pdf-text-layer span");
     await expect(spans.first()).toBeVisible({ timeout: 60_000 });
+    await page.waitForTimeout(400);
     const boxes = [];
     for (let index = 0; index < Math.min(24, await spans.count()); index += 1) {
       const box = await spans.nth(index).boundingBox();
@@ -165,6 +166,7 @@ test.describe.serial("CoScience 端到端（真实 sidecar + Mock 模型）", ()
     await expect.poll(() => page.evaluate(() => window.getSelection()?.toString().trim().length ?? 0)).toBeGreaterThan(10);
     await page.mouse.click(end.x, end.y, { button: "right" });
     await expect(page.getByRole("menuitem", { name: "加批注" })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "加批注" })).toBeEnabled();
     await page.getByRole("menuitem", { name: "加批注" }).click();
     const noteInput = page.getByLabel("批注内容");
     await expect(noteInput).toBeVisible();
@@ -244,12 +246,11 @@ test.describe.serial("CoScience 端到端（真实 sidecar + Mock 模型）", ()
     }
   });
 
-  test("设置页展示本地数据目录与错误码，不暴露密钥", async ({ page }) => {
+  test("设置页仅保留用户配置且不暴露调试信息或密钥", async ({ page }) => {
     await page.goto("/settings");
-    await expect(page.getByText("运行模式")).toBeVisible();
-    await expect(page.getByText("传输范围", { exact: false })).toBeVisible();
-    await page.getByText("错误码与恢复动作").click();
-    await expect(page.getByText("EVIDENCE_QUOTE_NOT_FOUND")).toBeVisible();
+    await expect(page.getByText("浏览器开发模式不提供密钥输入")).toBeVisible();
+    await expect(page.getByText("错误码与恢复动作")).toHaveCount(0);
+    await expect(page.getByText("传输范围")).toHaveCount(0);
     const body = await page.locator("body").innerText();
     expect(body).not.toMatch(/sk-[A-Za-z0-9]{10,}/);
   });

@@ -5,10 +5,14 @@ import type { PDFDocumentProxy } from "pdfjs-dist";
 import { api, ApiError } from "../../api/client";
 import type { Annotation, DocumentDetail, PagePayload } from "../../api/types";
 import { Icon } from "../../components/Icon";
+import { shouldSendOnEnter } from "../../lib/ime";
 import { useChat } from "../chat/ChatContext";
+import { Thread } from "../chat/Thread";
+import { useThreadScrollAnchor } from "../chat/useThreadScrollAnchor";
 import { useUiStore } from "../../stores/ui";
 import { MarginNotes } from "./MarginNotes";
 import { OriginalPdfViewer, type ReaderSelection } from "./OriginalPdfViewer";
+import { PdfThumbnails } from "./PdfThumbnails";
 import { evidenceMapForBlocks } from "./evidenceBinding";
 import { arrangeReadingPages, type ReaderBlock } from "./readingOrder";
 import { pageSourceBadge, UNAVAILABLE_PAGE_MESSAGE } from "./sourceBadges";
@@ -19,6 +23,12 @@ import "./reader.css";
 const PAGE_WINDOW_RADIUS = 2;
 const PAGE_STALE_TIME = 5 * 60_000;
 const EMPTY_ANNOTATIONS: Annotation[] = [];
+
+const SIDE_CHAT_STARTERS = [
+  { label: "总结本页核心观点", prompt: "请提炼当前阅读页的核心论点、关键发现与数据支撑。" },
+  { label: "解释研究方法与样本", prompt: "请梳理这篇文章的研究设计、样本规模与主要测量指标。" },
+  { label: "对照项目内其他论文", prompt: "结合项目内其他论文，这篇的研究结论有哪些独特贡献或分歧？" },
+];
 
 export interface PageEvidenceEntry {
   pageIndex: number;
@@ -77,7 +87,12 @@ export function PdfPage() {
   const [zoom, setZoom] = useState(1);
   const [scrollTo, setScrollTo] = useState({ index: 0, token: 0 });
   const [selection, setSelection] = useState<ReaderSelection | null>(null);
-  const [readerMode, setReaderMode] = useState<"ai" | "notes">("ai");
+  const [sideChatOpen, setSideChatOpen] = useState(true);
+  const [sideTab, setSideTab] = useState<"chat" | "thumbnails">("chat");
+  const [sideChatWide, setSideChatWide] = useState(false);
+  const [chatDraft, setChatDraft] = useState("");
+  const [composing, setComposing] = useState(false);
+  const [activeAnnotationId, setActiveAnnotationId] = useState<string | null>(null);
   const [reflowOpen, setReflowOpen] = useState(false);
   const [reflowPageIndex, setReflowPageIndex] = useState(0);
   const [noteOpen, setNoteOpen] = useState(false);
@@ -86,13 +101,18 @@ export function PdfPage() {
   const reflowBodyRef = useRef<HTMLDivElement>(null);
   const reflowPageIndexRef = useRef(0);
   const reflowTriggerRef = useRef<HTMLButtonElement>(null);
+  const sideChatInputRef = useRef<HTMLTextAreaElement>(null);
   const pageIndexRef = useRef(0);
   const skipScrollForIndex = useRef<number | null>(null);
   const initialScrollDoc = useRef<PDFDocumentProxy | null>(null);
   const lastQueuedProgressPage = useRef<number | null>(null);
   const progressReadyRef = useRef(false);
   const chat = useChat();
-  const setDrawerOpen = useUiStore((state) => state.setDrawerOpen);
+  const chatMessages = chat.messages ?? [];
+  const chatRunning = Boolean(chat.running);
+  const chatHasMore = Boolean(chat.hasMoreHistory);
+  const chatLoadingOlder = Boolean(chat.loadingOlder);
+  const threadAnchor = useThreadScrollAnchor<HTMLDivElement>(chatMessages);
   const pushToast = useUiStore((state) => state.pushToast);
   const pdf = usePdfDocument(paperId);
 
@@ -199,7 +219,6 @@ export function PdfPage() {
 
   const annotationItems = annotations.data?.items ?? EMPTY_ANNOTATIONS;
   const onAnnotationCreated = useMemo(() => () => void annotations.refetch(), [annotations.refetch]);
-  const pageNotes = annotationItems.filter((note) => (note.locator?.page_index ?? 0) === pageIndex);
   const currentEvidenceIds = useMemo(
     () => new Set([...pages.values()].flatMap((payload) => payload.evidence.map((evidence) => evidence.id))),
     [pages],
@@ -209,6 +228,7 @@ export function PdfPage() {
   );
 
   const currentPaperIndex = Math.max(0, project.documents.findIndex((item) => item.id === paperId));
+  const currentDocSummary = project.documents[currentPaperIndex];
   const openPaper = (index: number) => {
     const next = project.documents[index];
     if (next) navigate(`/p/${projectId}/pdf/${next.id}`);
@@ -250,6 +270,7 @@ export function PdfPage() {
       setNoteOpen(false);
       setDraft("");
       setSelection(null);
+      pushToast("已添加批注到文章右侧", "success");
     },
     onError: (error) => pushToast(error instanceof Error ? error.message : "保存批注失败", "error"),
   });
@@ -264,6 +285,7 @@ export function PdfPage() {
 
   useEffect(() => {
     lastQueuedProgressPage.current = null;
+    setActiveAnnotationId(null);
   }, [paperId]);
 
   useEffect(() => {
@@ -305,6 +327,13 @@ export function PdfPage() {
     initialScrollDoc.current = pdf.doc;
     setScrollTo((current) => ({ index: pageIndexRef.current, token: current.token + 1 }));
   }, [pdf.doc, pageCount]);
+
+  useEffect(() => {
+    const element = sideChatInputRef.current;
+    if (!element) return;
+    element.style.height = "auto";
+    element.style.height = `${Math.min(element.scrollHeight, 140)}px`;
+  }, [chatDraft]);
 
   useEffect(() => {
     if (!reflowOpen) return;
@@ -367,6 +396,20 @@ export function PdfPage() {
     if (explicit) setScrollTo((current) => ({ index: next, token: current.token + 1 }));
   };
 
+  const handleSelectAnnotation = (note: Annotation) => {
+    setActiveAnnotationId(note.id);
+    const targetPage = Math.max(0, Math.min(Math.max(0, pageCount - 1), note.locator?.page_index ?? 0));
+    setParams((current) => {
+      const updated = new URLSearchParams(current);
+      updated.set("page", String(targetPage));
+      if (note.evidence_id && currentEvidenceIds.has(note.evidence_id)) {
+        updated.set("evidence", note.evidence_id);
+      }
+      return updated;
+    }, { replace: true });
+    setScrollTo((current) => ({ index: targetPage, token: current.token + 1 }));
+  };
+
   const askAboutSelection = async (mode: "explain" | "followup" | "compare") => {
     if (!selection) return;
     const question =
@@ -375,19 +418,61 @@ export function PdfPage() {
         : mode === "compare"
           ? `这段原文与其他论文的观点是否一致？请比较：${selection.text}`
           : `基于这段原文，请回答：${selection.text}`;
-    setDrawerOpen(true);
-    await chat.ask(question, { projectId, scope: { evidence_ids: selection.evidenceIds, query: selection.text.slice(0, 40) } });
+    setSideChatOpen(true);
+    setSideTab("chat");
+    try {
+      await chat.ask(question, {
+        projectId,
+        scope: { evidence_ids: selection.evidenceIds, query: selection.text.slice(0, 40) },
+      });
+      setSelection(null);
+      setNoteOpen(false);
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "发送失败", "error");
+    }
   };
 
-  const menuLeft = selection ? Math.min(Math.max(selection.pointer.x, 12), window.innerWidth - 220) : 0;
-  const menuTop = selection ? Math.min(Math.max(selection.pointer.y, 12), window.innerHeight - 220) : 0;
+  const sendSideChat = async (rawText: string) => {
+    const trimmed = rawText.trim();
+    if (!trimmed || chatRunning) return;
+    const currentSelection = selection;
+    const question = currentSelection
+      ? `结合${currentDocSummary?.paper_no ?? "当前文献"}第 ${currentSelection.pageIndex + 1} 页选段「${currentSelection.text}」：${trimmed}`
+      : trimmed;
+    const scope = currentSelection
+      ? { evidence_ids: currentSelection.evidenceIds, query: currentSelection.text.slice(0, 40) }
+      : undefined;
+    try {
+      setChatDraft("");
+      if (currentSelection) {
+        setSelection(null);
+        setNoteOpen(false);
+      }
+      await chat.ask(question, { projectId, scope });
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "发送失败", "error");
+    }
+  };
+
+  const menuLeft = selection ? Math.min(Math.max(selection.pointer.x, 12), window.innerWidth - (noteOpen ? 304 : 220)) : 0;
+  const menuTop = selection ? Math.min(Math.max(selection.pointer.y, 12), window.innerHeight - (noteOpen ? 260 : 80)) : 0;
 
   return (
-    <div className="reader-layout">
+    <div className={`reader-layout${sideChatOpen ? (sideChatWide ? " is-side-wide" : "") : " is-side-closed"}`}>
       <section className="reader-document" aria-label="文献原文">
         <header className="reader-toolbar">
           <div className="reader-paper-control">
-            <label htmlFor="reader-paper-select">当前文章</label>
+            <Link
+              className="btn btn-ghost btn-sm"
+              to={sessionStorage.getItem("coscience.pdf.return") ?? `/p/${projectId}/overview`}
+              onClick={() => sessionStorage.removeItem("coscience.pdf.return")}
+            >
+              <Icon name="arrow-left" size={14} />
+              <span>返回</span>
+            </Link>
+            <label htmlFor="reader-paper-select" className="sr-only">
+              当前文章
+            </label>
             <select
               id="reader-paper-select"
               className="select select-sm"
@@ -401,66 +486,83 @@ export function PdfPage() {
                 </option>
               ))}
             </select>
-            <button
-              type="button"
-              className="btn btn-ghost btn-icon"
-              aria-label="阅读上一篇"
-              disabled={currentPaperIndex === 0}
-              onClick={() => openPaper(currentPaperIndex - 1)}
-            >
-              <Icon name="chevron-left" size={16} />
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost btn-icon"
-              aria-label="阅读下一篇"
-              disabled={currentPaperIndex >= project.documents.length - 1}
-              onClick={() => openPaper(currentPaperIndex + 1)}
-            >
-              <Icon name="chevron-right" size={16} />
-            </button>
+            <div className="reader-paper-nav">
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon"
+                aria-label="阅读上一篇"
+                disabled={currentPaperIndex === 0}
+                onClick={() => openPaper(currentPaperIndex - 1)}
+              >
+                <Icon name="chevron-left" size={15} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon"
+                aria-label="阅读下一篇"
+                disabled={currentPaperIndex >= project.documents.length - 1}
+                onClick={() => openPaper(currentPaperIndex + 1)}
+              >
+                <Icon name="chevron-right" size={15} />
+              </button>
+            </div>
           </div>
+
           <div className="reader-page-controls">
-            <Link
-              className="btn btn-ghost btn-sm"
-              to={sessionStorage.getItem("coscience.pdf.return") ?? `/p/${projectId}/overview`}
-              onClick={() => sessionStorage.removeItem("coscience.pdf.return")}
-            >
-              <Icon name="arrow-left" size={14} />
-              <span>返回</span>
-            </Link>
-            <button type="button" className="btn btn-sm" aria-label="上一页" disabled={pageIndex <= 0} onClick={() => goToPage(pageIndex - 1)}>
-              上一页
-            </button>
-            <span className="paper-no">
-              第 {pageIndex + 1} / {pageCount || "…"} 页
-            </span>
-            <button
-              type="button"
-              className="btn btn-sm"
-              aria-label="下一页"
-              disabled={pageCount === 0 || pageIndex >= pageCount - 1}
-              onClick={() => goToPage(pageIndex + 1)}
-            >
-              下一页
-            </button>
-            <input
-              aria-label="页面缩放"
-              type="range"
-              min={0.5}
-              max={3}
-              step={0.1}
-              value={zoom}
-              onChange={(event) => setZoom(Number(event.target.value))}
-            />
+            <div className="reader-pill-group">
+              <button type="button" className="reader-pill-btn" aria-label="上一页" disabled={pageIndex <= 0} onClick={() => goToPage(pageIndex - 1)}>
+                上一页
+              </button>
+              <span className="paper-no">
+                第 {pageIndex + 1} / {pageCount || "…"} 页
+              </span>
+              <button
+                type="button"
+                className="reader-pill-btn"
+                aria-label="下一页"
+                disabled={pageCount === 0 || pageIndex >= pageCount - 1}
+                onClick={() => goToPage(pageIndex + 1)}
+              >
+                下一页
+              </button>
+            </div>
+            <div className="reader-zoom-group">
+              <input
+                aria-label="页面缩放"
+                type="range"
+                min={0.5}
+                max={3}
+                step={0.1}
+                value={zoom}
+                onChange={(event) => setZoom(Number(event.target.value))}
+              />
+              <span className="reader-zoom-value">{Math.round(zoom * 100)}%</span>
+            </div>
             <button ref={reflowTriggerRef} type="button" className="btn btn-sm" onClick={openReflow}>
               重排（辅助）
             </button>
+            {!sideChatOpen ? (
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-label="打开侧边聊天"
+                onClick={() => setSideChatOpen(true)}
+              >
+                <Icon name="message" size={13} />
+                <span>侧边聊天</span>
+              </button>
+            ) : null}
           </div>
         </header>
 
         <header className="reader-document-meta">
-          <h1>{documentInfo.data?.title ?? "文献原文"}</h1>
+          <div className="reader-meta-row">
+            {currentDocSummary?.paper_no ? <span className="badge mono">{currentDocSummary.paper_no}</span> : null}
+            <h1>{documentInfo.data?.title ?? "文献原文"}</h1>
+            {annotationItems.length ? (
+              <span className="reader-meta-notes-count">{annotationItems.length} 条批注</span>
+            ) : null}
+          </div>
           <span className="small muted">{(documentInfo.data?.authors ?? []).join(" · ") || "本地文献"}</span>
         </header>
 
@@ -485,7 +587,7 @@ export function PdfPage() {
             <div className="card-quiet stack" role="status">
               <strong>尚未解析</strong>
               <p className="small" style={{ margin: 0 }}>
-                当前只能阅读 PDF 原文；页内文本、选区证据与高亮需要先解析该文献。
+                解析后支持选区提问与批注。
               </p>
               <div className="row">
                 <button type="button" className="btn btn-primary btn-sm" onClick={() => startParse.mutate()} disabled={startParse.isPending}>
@@ -509,6 +611,10 @@ export function PdfPage() {
               pages={pages}
               focusEvidence={focusEvidence}
               scrollTo={scrollTo}
+              annotations={annotationItems}
+              currentEvidenceIds={currentEvidenceIds}
+              activeAnnotationId={activeAnnotationId}
+              onSelectAnnotation={handleSelectAnnotation}
               onFitWidth={(fit) => setZoom((current) => (Math.abs(current - fit) < 0.005 ? current : fit))}
               onPageChange={(index) => {
                 if (index === pageIndexRef.current) return;
@@ -527,92 +633,279 @@ export function PdfPage() {
         </div>
       </section>
 
-      <aside className="reader-side" aria-label="阅读辅助">
-        <div className="reader-tabs" role="tablist" aria-label="阅读辅助模式">
-          <button className="reader-tab" type="button" role="tab" aria-selected={readerMode === "ai"} onClick={() => setReaderMode("ai")}>
-            AI
-          </button>
-          <button className="reader-tab" type="button" role="tab" aria-selected={readerMode === "notes"} onClick={() => setReaderMode("notes")}>
-            批注
-          </button>
-        </div>
-        {readerMode === "notes" ? (
-          <section className="reader-notes" aria-label="当前文档批注">
-            {pageNotes.length ? (
-              pageNotes.map((note) => (
-                <article className="margin-note" key={note.id}>
-                  <p>{note.comment}</p>
-                  {note.evidence_id && !currentEvidenceIds.has(note.evidence_id) ? <span className="tiny muted">基于旧解析</span> : null}
-                  <button className="btn btn-ghost btn-sm" type="button" onClick={() => goToPage(note.locator?.page_index ?? 0)}>
-                    第 {(note.locator?.page_index ?? 0) + 1} 页
-                  </button>
-                </article>
-              ))
-            ) : (
-              <p className="small muted">本页还没有批注。</p>
-            )}
-          </section>
-        ) : (
-          <section className="reader-chat-view" aria-label="选中文字问答">
-            <div className="reader-quote">
-              <strong>当前引用的正文</strong>
-              <blockquote>{selection?.text ?? "尚未选择正文。请先在主区 PDF 上选中一句话。"}</blockquote>
-            </div>
-            <div className="reader-chat-actions">
-              <button className="btn btn-primary btn-sm" type="button" disabled={!selection} onClick={() => void askAboutSelection("explain")}>
-                解释
+      {sideChatOpen ? (
+        <aside className="reader-side" aria-label={sideTab === "chat" ? "侧边聊天" : "页面缩略图"}>
+          <header className="side-chat-head">
+            <div className="side-tab-strip" role="tablist" aria-label="阅读侧栏">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sideTab === "chat"}
+                className={`side-tab${sideTab === "chat" ? " is-active" : ""}`}
+                onClick={() => setSideTab("chat")}
+              >
+                <Icon name="message" size={13} />
+                <span>侧边聊天</span>
               </button>
-              <button className="btn btn-sm" type="button" disabled={!selection} onClick={() => void askAboutSelection("followup")}>
-                追问
-              </button>
-              <button className="btn btn-sm" type="button" disabled={!selection} onClick={() => void askAboutSelection("compare")}>
-                比较
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sideTab === "thumbnails"}
+                className={`side-tab${sideTab === "thumbnails" ? " is-active" : ""}`}
+                onClick={() => setSideTab("thumbnails")}
+              >
+                <Icon name="layout" size={13} />
+                <span>缩略图</span>
               </button>
             </div>
-          </section>
-        )}
-      </aside>
+            <div className="side-chat-actions">
+              {sideTab === "chat" ? (
+                <button
+                  type="button"
+                  className="shell-icon-button"
+                  aria-label="新建对话"
+                  title="新建对话"
+                  onClick={() => void chat.newTask?.()}
+                >
+                  <Icon name="plus" size={14} />
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="shell-icon-button"
+                aria-label={sideChatWide ? "恢复标准宽度" : "加宽侧边聊天"}
+                title={sideChatWide ? "恢复标准宽度" : "加宽侧边聊天"}
+                onClick={() => setSideChatWide((value) => !value)}
+              >
+                <Icon name="compare" size={13} />
+              </button>
+              <button
+                type="button"
+                className="shell-icon-button"
+                aria-label="收起侧边聊天"
+                title="收起侧边聊天"
+                onClick={() => setSideChatOpen(false)}
+              >
+                <Icon name="panel-left" size={14} />
+              </button>
+            </div>
+          </header>
+
+          {sideTab === "chat" ? (
+            <>
+              <div className="side-chat-body aui-scroll-fade" ref={threadAnchor.scrollRef}>
+                {chatMessages.length ? (
+                  <Thread
+                    messages={chatMessages}
+                    onBranch={(messageId) => void chat.branch?.(messageId)}
+                    pagination={{
+                      hasMore: chatHasMore,
+                      loading: chatLoadingOlder,
+                      onLoadOlder: () => {
+                        threadAnchor.begin();
+                        if (chat.loadOlder) {
+                          void chat.loadOlder().then((applied) => {
+                            if (!applied) threadAnchor.cancel();
+                          });
+                        }
+                      },
+                    }}
+                  />
+                ) : (
+                  <div className="side-chat-empty">
+                    <span className="side-chat-emblem" aria-hidden="true">
+                      <Icon name="message" size={20} />
+                    </span>
+                    <h2>侧边聊天</h2>
+                    <div className="side-chat-starters">
+                      {SIDE_CHAT_STARTERS.map((starter) => (
+                        <button
+                          key={starter.label}
+                          type="button"
+                          className="side-chat-starter"
+                          onClick={() => void sendSideChat(starter.prompt)}
+                        >
+                          <span>{starter.label}</span>
+                          <Icon name="arrow-right" size={12} />
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="side-chat-foot">
+                {selection ? (
+                  <div className="side-chat-quote">
+                    <div className="side-chat-quote-head">
+                      <span>引用正文 · 第 {selection.pageIndex + 1} 页</span>
+                      <button
+                        type="button"
+                        className="side-chat-quote-clear"
+                        aria-label="清除引用"
+                        onClick={() => {
+                          setSelection(null);
+                          setNoteOpen(false);
+                        }}
+                      >
+                        <Icon name="x" size={12} />
+                      </button>
+                    </div>
+                    <blockquote>{selection.text}</blockquote>
+                    <div className="side-chat-quick-pills">
+                      <button type="button" className="side-chat-pill" onClick={() => void askAboutSelection("explain")}>
+                        解释
+                      </button>
+                      <button type="button" className="side-chat-pill" onClick={() => void askAboutSelection("followup")}>
+                        追问
+                      </button>
+                      <button type="button" className="side-chat-pill" onClick={() => void askAboutSelection("compare")}>
+                        比较
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="side-chat-composer">
+                  <textarea
+                    ref={sideChatInputRef}
+                    aria-label="向当前文献提问"
+                    placeholder="询问当前文献相关的问题…"
+                    rows={2}
+                    value={chatDraft}
+                    onChange={(event) => setChatDraft(event.target.value)}
+                    onCompositionStart={() => setComposing(true)}
+                    onCompositionEnd={() => setComposing(false)}
+                    onKeyDown={(event) => {
+                      if (shouldSendOnEnter({ ...event, isComposing: composing || event.nativeEvent.isComposing })) {
+                        event.preventDefault();
+                        void sendSideChat(chatDraft);
+                      }
+                    }}
+                  />
+                  <div className="side-chat-composer-bar">
+                    <span className="side-chat-context">
+                      {currentDocSummary?.paper_no ?? "当前文献"} · 第 {pageIndex + 1} 页
+                    </span>
+                    <div className="row" style={{ gap: 6 }}>
+                      {chatRunning && chat.stop ? (
+                        <button type="button" className="btn btn-sm" onClick={() => void chat.stop()}>
+                          <Icon name="stop" size={12} />
+                          <span>停止</span>
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="send-button-icon"
+                        aria-label="发送"
+                        disabled={!chatDraft.trim() || chatRunning}
+                        onClick={() => void sendSideChat(chatDraft)}
+                      >
+                        <Icon name="arrow-up" size={14} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </>
+          ) : (
+            <PdfThumbnails
+              doc={pdf.doc}
+              pageCount={pageCount}
+              pageIndex={pageIndex}
+              annotations={annotationItems}
+              onSelectPage={(index) => goToPage(index)}
+            />
+          )}
+        </aside>
+      ) : null}
 
       {selection ? (
         <div className="reader-selection-menu" role="menu" style={{ left: menuLeft, top: menuTop }}>
-          <button role="menuitem" type="button" onClick={() => void askAboutSelection("explain")}>
-            问 AI
-          </button>
-          <button
-            role="menuitem"
-            type="button"
-            disabled={!selection.blockId && selection.evidenceIds.length === 0}
-            onClick={() => setNoteOpen(true)}
-          >
-            加批注
-          </button>
-          {noteOpen ? <textarea aria-label="批注内容" value={draft} onChange={(event) => setDraft(event.target.value)} /> : null}
-          {noteOpen ? (
-            <button
-              type="button"
-              disabled={!draft.trim() || createNote.isPending}
-              onClick={() =>
-                createNote.mutate({
-                  evidence_id: selection.evidenceIds[0] ?? null,
-                  kind: "support",
-                  comment: draft.trim(),
-                  quote: selection.text,
-                  locator: { page_index: selection.pageIndex, block_id: selection.blockId, evidence_ids: selection.evidenceIds },
-                })
-              }
-            >
-              保存
-            </button>
-          ) : null}
-          <button
-            type="button"
-            onClick={() => {
-              setSelection(null);
-              setNoteOpen(false);
-            }}
-          >
-            取消
-          </button>
+          {!noteOpen ? (
+            <div className="reader-selection-bar">
+              <button className="reader-sel-btn" role="menuitem" type="button" onClick={() => void askAboutSelection("explain")}>
+                <Icon name="sparkles" size={13} />
+                <span>问 AI</span>
+              </button>
+              <span className="reader-sel-divider" aria-hidden="true" />
+              <button
+                className="reader-sel-btn"
+                role="menuitem"
+                type="button"
+                disabled={!selection.blockId && selection.evidenceIds.length === 0}
+                onClick={() => setNoteOpen(true)}
+              >
+                <Icon name="pen" size={13} />
+                <span>加批注</span>
+              </button>
+              <span className="reader-sel-divider" aria-hidden="true" />
+              <button
+                className="reader-sel-btn reader-sel-close"
+                type="button"
+                aria-label="取消"
+                onClick={() => {
+                  setSelection(null);
+                  setNoteOpen(false);
+                }}
+              >
+                <Icon name="x" size={13} />
+              </button>
+            </div>
+          ) : (
+            <div className="reader-selection-note-card">
+              <div className="reader-selection-note-head">
+                <span>添加批注</span>
+                <button
+                  type="button"
+                  className="reader-sel-close"
+                  aria-label="取消"
+                  onClick={() => {
+                    setSelection(null);
+                    setNoteOpen(false);
+                  }}
+                >
+                  <Icon name="x" size={13} />
+                </button>
+              </div>
+              <p className="reader-selection-excerpt">{selection.text}</p>
+              <textarea
+                className="textarea reader-sel-textarea"
+                aria-label="批注内容"
+                placeholder="写下对这段原文的理解或批注…"
+                value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+              />
+              <div className="reader-selection-note-foot">
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => {
+                    setSelection(null);
+                    setNoteOpen(false);
+                  }}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={!draft.trim() || createNote.isPending}
+                  onClick={() =>
+                    createNote.mutate({
+                      evidence_id: selection.evidenceIds[0] ?? null,
+                      kind: "support",
+                      comment: draft.trim(),
+                      quote: selection.text,
+                      locator: { page_index: selection.pageIndex, block_id: selection.blockId, evidence_ids: selection.evidenceIds },
+                    })
+                  }
+                >
+                  {createNote.isPending ? "保存中…" : "保存"}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       ) : null}
 

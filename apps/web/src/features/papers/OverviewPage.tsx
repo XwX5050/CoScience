@@ -100,7 +100,7 @@ export function OverviewPage() {
         { headers: { "Idempotency-Key": crypto.randomUUID() } },
       ),
     onSuccess: () => {
-      pushToast("已开始首轮精读（本地解析 + 有界并发模型调用）", "info");
+      pushToast("已开始首轮精读", "info");
       void queryClient.invalidateQueries({ queryKey: ["project", project.id] });
       void queryClient.invalidateQueries({ queryKey: ["document"] });
     },
@@ -248,7 +248,7 @@ export function OverviewPage() {
   if (!documents.length) {
     return (
       <div className="empty-state stack" style={{ alignItems: "center" }}>
-        <p style={{ margin: 0 }}>这个项目还没有文献。请先添加 PDF（可一次选择多篇）。</p>
+        <p style={{ margin: 0 }}>当前项目暂无文献</p>
         <button type="button" className="btn btn-primary" onClick={() => setImportOpen(true)}>
           <Icon name="upload" size={14} />
           <span>添加 PDF</span>
@@ -269,12 +269,11 @@ export function OverviewPage() {
   }
 
   return (
-    <div className="stack" style={{ gap: 18 }}>
+    <div className="stack" style={{ gap: 24 }}>
       {analysedCount < documents.length ? (
         <div className="card-quiet row-between">
           <span className="small">
-            {analysedCount ? `已完成 ${analysedCount}/${documents.length} 篇精读。` : "尚未开始首轮精读。"}
-            失败项会显式标注，部分结果不计为完整验收。
+            {analysedCount ? `已完成 ${analysedCount}/${documents.length} 篇精读` : "尚未开始精读"}
           </span>
           <button type="button" className="btn btn-primary btn-sm" onClick={() => analyze.mutate()} disabled={degraded || analyze.isPending}>
             <Icon name="sparkles" size={13} />
@@ -292,6 +291,7 @@ export function OverviewPage() {
             aria-current={selectedId === document.id ? "page" : undefined}
             title={document.title}
           >
+            <span className={`paper-status-dot${document.has_card ? " is-ready" : ""}`} aria-hidden="true" />
             <span className="paper-no">{document.paper_no}</span>
             <span className="paper-tab-title">{document.title}</span>
           </Link>
@@ -309,10 +309,10 @@ export function OverviewPage() {
       </nav>
 
       {detail.data ? (
-        <article className="stack" style={{ gap: 18 }} aria-label={`${detail.data.paper_no} 精读卡片`}>
+        <article className="stack" style={{ gap: 24 }} aria-label={`${detail.data.paper_no} 精读卡片`}>
           <header className="paper-hero">
             <div className="paper-hero-meta">
-              <span className="badge badge-accent mono">{detail.data.paper_no}</span>
+              <span className="badge mono">{detail.data.paper_no}</span>
               {detail.data.card_meta ? (
                 <span className="badge">
                   {detail.data.card_meta.provider_mode === "mock" ? "Mock 产物（非真实模型）" : detail.data.card_meta.provider_mode}
@@ -365,7 +365,6 @@ export function OverviewPage() {
             <section aria-label="五句摘要" className="card summary-card">
               <div className="row-between" style={{ marginBottom: 6 }}>
                 <h3 style={{ fontSize: 14 }}>严格 5 句摘要</h3>
-                <span className="tiny muted">每个句子均绑定本地证据</span>
               </div>
               {detail.data.summary.map((sentence, index) => {
                 const cardSentence = detail.data?.card?.summary_sentences[index];
@@ -403,7 +402,7 @@ export function OverviewPage() {
               ) : null}
             </section>
           ) : (
-            <div className="empty-state">该文献尚未生成摘要。可点击上方“开始六篇精读”。</div>
+            <div className="empty-state">尚未生成摘要</div>
           )}
 
           {detail.data.card ? (
@@ -467,7 +466,6 @@ export function OverviewPage() {
                 <span>{isGeneratingCurrent ? "生成中…" : "生成精读报告（按需）"}</span>
               </button>
             ) : null}
-            <span className="tiny muted">报告只在用户主动请求时生成，不占首轮预算；相同焦点自动复用本地结果。</span>
           </div>
         </article>
       ) : detail.isError ? (
@@ -476,7 +474,6 @@ export function OverviewPage() {
             {selectedPaperNo} 文献加载失败
             {detail.error instanceof Error ? `：${detail.error.message}` : ""}
           </p>
-          <p className="tiny muted" style={{ margin: 0 }}>自动重试已停止，请检查本地服务后重试该篇文献。</p>
           <button type="button" className="btn btn-primary btn-sm" onClick={() => void detail.refetch()} disabled={detail.isFetching}>
             <Icon name="refresh" size={12} />
             <span>{detail.isFetching ? "重试中…" : "重试加载"}</span>
@@ -514,7 +511,7 @@ export function OverviewPage() {
         ) : null}
         {reportOpen && currentReportError ? <div className="error-block" role="alert">{currentReportError}</div> : null}
         {isGeneratingCurrent ? (
-          <p className="muted ai-shimmer">正在使用独立预算生成报告…</p>
+          <p className="muted ai-shimmer">正在生成报告…</p>
         ) : displayedReport ? (
           <div className="stack" style={{ gap: 14 }}>
             {displayedReport.content.sections.map((section) => (
@@ -546,7 +543,7 @@ export function OverviewPage() {
       <Dialog open={mergeOpen} title="重复文献与版本" onClose={() => setMergeOpen(false)}>
         <div className="stack" style={{ gap: 12 }}>
           <p className="tiny muted" style={{ margin: 0 }}>
-            仅按 DOI 或文件哈希识别候选；标题相似不会自动合并。选择主版本后，阅读进度、疑问与标签并入主版本；批注、证据与矩阵保留在原版本上（可追溯），矩阵标记为需重建，由你决定是否重跑。
+            选择保留的主版本，阅读进度与疑问将并入该版本。
           </p>
           {mergeGroups.length === 0 ? <div className="empty-state" style={{ padding: 20 }}>当前没有检测到重复文献。</div> : null}
           {mergeGroups.map((group) => (

@@ -1,27 +1,38 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useUiStore } from "../stores/ui";
 import { Icon } from "./Icon";
 
 export function ToastHost() {
   const toasts = useUiStore((state) => state.toasts);
   const dismiss = useUiStore((state) => state.dismissToast);
+  const [paused, setPaused] = useState(false);
 
   useEffect(() => {
-    if (!toasts.length) return;
-    const timers = toasts.map((toast) => window.setTimeout(() => dismiss(toast.id), 4200));
+    if (!toasts.length || paused) return;
+    const timers = toasts.map((toast) =>
+      window.setTimeout(() => dismiss(toast.id), toast.kind === "error" ? 5200 : 3400),
+    );
     return () => timers.forEach((timer) => window.clearTimeout(timer));
-  }, [toasts, dismiss]);
+  }, [toasts, paused, dismiss]);
 
   return (
-    <div className="toast-stack" role="status" aria-live="polite">
+    <div
+      className="toast-stack"
+      role="status"
+      aria-live="polite"
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+    >
       {toasts.map((toast) => (
         <div key={toast.id} className={`toast toast-${toast.kind}`} onClick={() => dismiss(toast.id)}>
           <span className="toast-main">
-            <Icon
-              name={toast.kind === "success" ? "check-circle" : toast.kind === "error" ? "alert" : "info"}
-              size={15}
-            />
-            <span>{toast.message}</span>
+            <span className="toast-icon-badge" aria-hidden="true">
+              <Icon
+                name={toast.kind === "success" ? "check" : toast.kind === "error" ? "alert" : "info"}
+                size={13}
+              />
+            </span>
+            <span className="toast-message">{toast.message}</span>
           </span>
           <button
             type="button"

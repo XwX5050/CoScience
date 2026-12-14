@@ -95,7 +95,7 @@ export function ImportDialog({ open, onClose, project, projects = [], onImported
       void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
       void queryClient.invalidateQueries({ queryKey: ["project", target.id] });
       if (response.imported > 0) {
-        pushToast(`已导入 ${response.imported} 篇文献（本地托管副本）`, "success");
+        pushToast(`已导入 ${response.imported} 篇文献`, "success");
         onImported(target.id, response.imported);
       } else {
         pushToast("没有新增文献；重复文件已自动跳过", "info");
@@ -124,10 +124,6 @@ export function ImportDialog({ open, onClose, project, projects = [], onImported
       }
     >
       <div className="stack" style={{ gap: 14 }}>
-        <div className="card-quiet row small" style={{ gap: 8 }}>
-          <Icon name="shield" size={15} />
-          <span>PDF 只在本机解析、建立索引；除当前任务所需的文本片段与证据别名外，不会上传整本文件。</span>
-        </div>
         {projects.length || project ? (
           <label className="stack" style={{ gap: 5 }}>
             <span className="small">导入到</span>
@@ -159,9 +155,7 @@ export function ImportDialog({ open, onClose, project, projects = [], onImported
               <input className="input" value={form.purpose} onChange={(event) => setForm({ ...form, purpose: event.target.value })} />
             </label>
           </div>
-        ) : (
-          <p className="tiny muted" style={{ margin: 0 }}>将导入到所选项目。</p>
-        )}
+        ) : null}
         {!desktop ? (
           <input
             ref={inputRef}
@@ -179,7 +173,6 @@ export function ImportDialog({ open, onClose, project, projects = [], onImported
         <button type="button" className="dropzone-btn" onClick={() => void pickFiles()}>
           <Icon name="upload" size={20} />
           <span>选择 PDF 文件</span>
-          <span className="tiny muted">支持一次多选</span>
         </button>
         {desktop && paths.length ? (
           <div className="card-quiet stack" style={{ gap: 6 }}>

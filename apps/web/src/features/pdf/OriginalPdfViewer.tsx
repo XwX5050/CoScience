@@ -1,6 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import type { PDFDocumentProxy, PageViewport, RenderTask } from "pdfjs-dist";
-import type { PagePayload } from "../../api/types";
+import type { Annotation, PagePayload } from "../../api/types";
 import { evidenceHitsForRects } from "./evidenceBinding";
 import { renderTextLayer, type TextLayerHandle } from "./pdfTextLayer";
 
@@ -8,7 +8,7 @@ const RENDER_RADIUS = 2;
 const MIN_ZOOM = 0.5;
 const MAX_ZOOM = 3;
 const HORIZONTAL_PADDING = 32;
-
+const MARGIN_GUTTER_WIDTH = 266;
 export interface ReaderSelection {
   text: string;
   pageIndex: number;
@@ -38,6 +38,21 @@ function measureWidth(root: HTMLElement | null): number {
   return root.clientWidth || Math.round(rect.width) || window.innerWidth || 0;
 }
 
+function availableWidth(root: HTMLElement | null): number {
+  const width = measureWidth(root);
+  if (!root || !width) return width;
+  const style = window.getComputedStyle(root);
+  const left = Number.parseFloat(style.paddingLeft);
+  const right = Number.parseFloat(style.paddingRight);
+  const padding = (Number.isFinite(left) ? left : 0) + (Number.isFinite(right) ? right : 0);
+  return Math.max(1, width - (padding || HORIZONTAL_PADDING));
+}
+
+function reservedGutterWidth(hasAnnotations: boolean): number {
+  if (!hasAnnotations || typeof window.matchMedia !== "function") return 0;
+  return window.matchMedia("(max-width: 900px)").matches ? 0 : MARGIN_GUTTER_WIDTH;
+}
+
 function metricsFromViewport(viewport: PageViewport): PageMetrics {
   const raw = (viewport as unknown as { rawDims?: { pageWidth?: number; pageHeight?: number } }).rawDims;
   const rotation = viewport.rotation ?? 0;
@@ -56,9 +71,23 @@ interface PageLayerProps {
   focusEvidence: string | null;
   metrics: PageMetrics;
   retryToken: number;
+  pageAnnotations: Annotation[];
+  noteNumberById: Map<string, number>;
+  activeAnnotationId: string | null;
 }
 
-function PageLayer({ doc, pageNumber, zoom, payload, focusEvidence, metrics, retryToken }: PageLayerProps) {
+function PageLayer({
+  doc,
+  pageNumber,
+  zoom,
+  payload,
+  focusEvidence,
+  metrics,
+  retryToken,
+  pageAnnotations,
+  noteNumberById,
+  activeAnnotationId,
+}: PageLayerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const textRef = useRef<HTMLDivElement>(null);
@@ -115,6 +144,8 @@ function PageLayer({ doc, pageNumber, zoom, payload, focusEvidence, metrics, ret
   }, [focusEvidence, payload]);
 
   const evidence = payload?.evidence ?? [];
+  const evidenceById = useMemo(() => new Map(evidence.map((item) => [item.id, item])), [evidence]);
+
   return (
     <div
       ref={containerRef}
@@ -142,6 +173,32 @@ function PageLayer({ doc, pageNumber, zoom, payload, focusEvidence, metrics, ret
             />
           );
         })}
+        {pageAnnotations.map((note) => {
+          const hit = note.evidence_id ? evidenceById.get(note.evidence_id) : undefined;
+          if (!hit) return null;
+          const [x0, y0, x1, y1] = hit.bbox;
+          const num = noteNumberById.get(note.id) ?? 1;
+          const isCurrent = note.id === activeAnnotationId;
+          return (
+            <div key={`pin-${note.id}`}>
+              <div
+                className={`pdf-annotation-tint${isCurrent ? " is-active" : ""}`}
+                style={{
+                  left: `${x0 * 100}%`,
+                  top: `${y0 * 100}%`,
+                  width: `${(x1 - x0) * 100}%`,
+                  height: `${(y1 - y0) * 100}%`,
+                }}
+              />
+              <span
+                className={`pdf-annotation-pin${isCurrent ? " is-active" : ""}`}
+                style={{ top: `${y0 * 100}%` }}
+              >
+                {num}
+              </span>
+            </div>
+          );
+        })}
       </div>
       <div ref={textRef} className="pdf-text-layer" />
       {error ? (
@@ -167,6 +224,10 @@ export interface OriginalPdfViewerProps {
   onFitWidth: (zoom: number) => void;
   onPageChange: (index: number) => void;
   onSelection: (selection: ReaderSelection | null) => void;
+  annotations?: Annotation[];
+  currentEvidenceIds?: Set<string>;
+  activeAnnotationId?: string | null;
+  onSelectAnnotation?: (annotation: Annotation) => void;
 }
 
 export function OriginalPdfViewer({
@@ -180,6 +241,10 @@ export function OriginalPdfViewer({
   onFitWidth,
   onPageChange,
   onSelection,
+  annotations = [],
+  currentEvidenceIds,
+  activeAnnotationId = null,
+  onSelectAnnotation,
 }: OriginalPdfViewerProps) {
   const viewerRef = useRef<HTMLDivElement>(null);
   const [metrics, setMetrics] = useState<Map<number, PageMetrics>>(new Map());
@@ -194,6 +259,38 @@ export function OriginalPdfViewer({
   const onFitWidthRef = useRef(onFitWidth);
   onPageChangeRef.current = onPageChange;
   onFitWidthRef.current = onFitWidth;
+  const hasAnnotations = annotations.length > 0;
+  const hasAnnotationsRef = useRef(hasAnnotations);
+  hasAnnotationsRef.current = hasAnnotations;
+  const gutterFitRef = useRef<boolean | null>(null);
+
+  const { annotationsByPage, noteNumberById } = useMemo(() => {
+    const byPage = new Map<number, Annotation[]>();
+    const numberMap = new Map<string, number>();
+    if (!annotations.length) return { annotationsByPage: byPage, noteNumberById: numberMap };
+
+    const indexed = annotations.map((note, originalIndex) => {
+      const pageIdx = note.locator?.page_index ?? 0;
+      const pageEvidence = pages.get(pageIdx)?.evidence;
+      const hit = note.evidence_id ? pageEvidence?.find((ev) => ev.id === note.evidence_id) : undefined;
+      return { note, pageIdx, y0: hit?.bbox[1] ?? 1, originalIndex };
+    });
+
+    indexed.sort((left, right) => {
+      if (left.pageIdx !== right.pageIdx) return left.pageIdx - right.pageIdx;
+      if (left.y0 !== right.y0) return left.y0 - right.y0;
+      return left.originalIndex - right.originalIndex;
+    });
+
+    indexed.forEach(({ note, pageIdx }, seq) => {
+      numberMap.set(note.id, seq + 1);
+      const list = byPage.get(pageIdx);
+      if (list) list.push(note);
+      else byPage.set(pageIdx, [note]);
+    });
+
+    return { annotationsByPage: byPage, noteNumberById: numberMap };
+  }, [annotations, pages]);
 
   useEffect(() => {
     fitted.current = false;
@@ -211,10 +308,12 @@ export function OriginalPdfViewer({
           if (index === 0) {
             setMetrics(new Map(next));
             const first = next.get(0);
-            const width = first ? measureWidth(viewerRef.current) : 0;
+            const width = first
+              ? availableWidth(viewerRef.current) - reservedGutterWidth(hasAnnotationsRef.current)
+              : 0;
             if (first && width > 0 && !fitted.current) {
               fitted.current = true;
-              onFitWidthRef.current(clampZoom((width - HORIZONTAL_PADDING) / first.width));
+              onFitWidthRef.current(clampZoom(width / first.width));
             }
           }
         } catch (cause) {
@@ -248,10 +347,24 @@ export function OriginalPdfViewer({
   useEffect(() => {
     if (fitted.current || !viewportWidth) return;
     const first = metrics.get(0);
-    if (!first) return;
+    const width = availableWidth(viewerRef.current) - reservedGutterWidth(hasAnnotationsRef.current);
+    if (!first || !width) return;
     fitted.current = true;
-    onFitWidthRef.current(clampZoom((viewportWidth - HORIZONTAL_PADDING) / first.width));
+    onFitWidthRef.current(clampZoom(width / first.width));
   }, [metrics, viewportWidth]);
+
+  useEffect(() => {
+    if (gutterFitRef.current === null) {
+      gutterFitRef.current = hasAnnotations;
+      return;
+    }
+    if (gutterFitRef.current === hasAnnotations) return;
+    gutterFitRef.current = hasAnnotations;
+    const first = metrics.get(0);
+    const width = availableWidth(viewerRef.current) - reservedGutterWidth(hasAnnotations);
+    if (!first || !width) return;
+    onFitWidthRef.current(clampZoom(width / first.width));
+  }, [hasAnnotations, metrics]);
 
   useEffect(() => {
     const root = viewerRef.current;
@@ -362,6 +475,7 @@ export function OriginalPdfViewer({
       ) : null}
       {Array.from({ length: pageCount }, (_, index) => {
         const pageMetrics = metrics.get(index);
+        const pageAnnotations = annotationsByPage.get(index) ?? [];
         const near = Math.abs(index - pageIndex) <= RENDER_RADIUS;
         if (!near || !pageMetrics) {
           return (
@@ -379,16 +493,60 @@ export function OriginalPdfViewer({
           );
         }
         return (
-          <div className="pdf-page-slot" key={index} style={{ width: pageMetrics.width * zoom, height: pageMetrics.height * zoom }}>
-            <PageLayer
-              doc={doc}
-              pageNumber={index + 1}
-              zoom={zoom}
-              payload={pages.get(index)}
-              focusEvidence={focusEvidence}
-              metrics={pageMetrics}
-              retryToken={0}
-            />
+          <div className={`pdf-page-row${pageAnnotations.length ? " has-annotations" : ""}`} key={index}>
+            <div
+              className="pdf-page-slot"
+              style={{ width: pageMetrics.width * zoom, height: pageMetrics.height * zoom }}
+            >
+              <PageLayer
+                doc={doc}
+                pageNumber={index + 1}
+                zoom={zoom}
+                payload={pages.get(index)}
+                focusEvidence={focusEvidence}
+                metrics={pageMetrics}
+                retryToken={0}
+                pageAnnotations={pageAnnotations}
+                noteNumberById={noteNumberById}
+                activeAnnotationId={activeAnnotationId}
+              />
+            </div>
+            {pageAnnotations.length ? (
+              <aside className="pdf-margin-gutter" aria-label={`第 ${index + 1} 页批注`}>
+                <div className="pdf-margin-track">
+                  {pageAnnotations.map((note) => {
+                    const num = noteNumberById.get(note.id) ?? 1;
+                    const stale = Boolean(
+                      note.evidence_id && currentEvidenceIds && !currentEvidenceIds.has(note.evidence_id),
+                    );
+                    const targetPage = note.locator?.page_index ?? index;
+                    const isCurrent = note.id === activeAnnotationId;
+                    return (
+                      <article
+                        key={note.id}
+                        className={`pdf-margin-card${isCurrent ? " is-active" : ""}`}
+                      >
+                        <div className="pdf-margin-card-head">
+                          <span className="pdf-margin-num" aria-label={`批注 ${num}`}>
+                            {num}
+                          </span>
+                          {stale ? <span className="pdf-margin-stale">基于旧解析</span> : null}
+                          <button
+                            type="button"
+                            className="pdf-margin-page-btn"
+                            onClick={() => onSelectAnnotation?.(note)}
+                          >
+                            第 {targetPage + 1} 页
+                          </button>
+                        </div>
+                        {note.quote ? <blockquote className="pdf-margin-quote">{note.quote}</blockquote> : null}
+                        <p className="pdf-margin-body">{note.comment}</p>
+                      </article>
+                    );
+                  })}
+                </div>
+              </aside>
+            ) : null}
           </div>
         );
       })}

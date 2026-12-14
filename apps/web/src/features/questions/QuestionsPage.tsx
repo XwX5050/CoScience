@@ -31,18 +31,9 @@ export function QuestionsPage() {
   });
 
   return (
-    <div className="stack" style={{ gap: 16 }}>
-      <section className="stack" style={{ gap: 10 }}>
-        <div>
-          <h2 style={{ fontSize: 15 }}>我的疑问</h2>
-          <p className="tiny muted" style={{ margin: "3px 0 0" }}>
-            只收录与论文内容相关的问题；普通对话保留在左侧项目记录中。
-          </p>
-        </div>
-        <div className="card-quiet row small" style={{ gap: 8 }}>
-          <Icon name="info" size={14} />
-          <span>无需手动录入；对话中的论文问题会自动出现在这里。</span>
-        </div>
+    <div className="stack" style={{ gap: 22 }}>
+      <section className="stack" style={{ gap: 14 }}>
+        <h2 style={{ fontSize: 15 }}>我的疑问</h2>
         <div className="row" style={{ flexWrap: "wrap" }}>
           {[
             ["all", "全部"],
@@ -61,9 +52,9 @@ export function QuestionsPage() {
             </button>
           ))}
         </div>
-        <div className="stack" style={{ gap: 10 }}>
+        <div className="stack" style={{ gap: 14 }}>
           {(questions.data?.items ?? []).map((question) => (
-            <div key={question.id} className="card stack" style={{ gap: 10 }}>
+            <div key={question.id} className="card stack" style={{ gap: 14 }}>
               <div className="row-between">
                 <span style={{ fontWeight: 550 }}>{question.body}</span>
                 <span className={`badge ${question.status === "resolved" ? "badge-ok" : question.status === "partial" ? "badge-warn" : ""}`}>
@@ -78,80 +69,84 @@ export function QuestionsPage() {
                   ))}
                 </div>
               ) : null}
-              <div className="row" style={{ flexWrap: "wrap", gap: 6, paddingTop: 6, borderTop: "1px solid var(--border-hairline)" }}>
-                {(["open", "partial", "resolved"] as const).map((status) => (
-                  <button
-                    key={status}
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    disabled={question.status === status}
-                    onClick={() => update.mutate({ id: question.id, status })}
-                  >
-                    标记为{STATUS_LABELS[status]}
-                  </button>
-                ))}
-                {question.conversation_id && question.status !== "resolved" ? (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={chat.running}
-                    onClick={async () => {
-                      try {
-                        await chat.open(question.conversation_id!);
-                        navigate("/home");
-                        pushToast("已回到原会话，可在下方继续追问", "info");
-                      } catch (error) {
-                        pushToast(error instanceof Error ? error.message : "无法恢复会话", "error");
-                      }
-                    }}
-                  >
-                    <Icon name="message" size={13} />
-                    <span>继续追问</span>
-                  </button>
-                ) : null}
-                {question.conversation_id && question.status === "resolved" ? (
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={async () => {
-                      try {
-                        await chat.open(question.conversation_id!);
-                        navigate("/home");
-                        pushToast("已打开原会话（只读回顾）", "info");
-                      } catch (error) {
-                        pushToast(error instanceof Error ? error.message : "无法恢复会话", "error");
-                      }
-                    }}
-                  >
-                    查看回答
-                  </button>
-                ) : null}
-                {question.status !== "resolved" && !question.conversation_id ? (
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    disabled={chat.running || askingId !== null}
-                    onClick={async () => {
-                      if (askingId) return;
-                      setAskingId(question.id);
-                      try {
-                        await chat.ask(question.body, { projectId: project.id, questionId: question.id });
-                        navigate("/home");
-                      } catch (error) {
-                        pushToast(error instanceof Error ? error.message : "提问失败", "error");
-                      } finally {
-                        setAskingId(null);
-                      }
-                    }}
-                  >
-                    {chat.running || askingId === question.id ? "提问中…" : "向文献包提问"}
-                  </button>
-                ) : null}
+              <div className="question-card-foot">
+                <div className="question-status-group">
+                  {(["open", "partial", "resolved"] as const).map((status) => (
+                    <button
+                      key={status}
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      disabled={question.status === status}
+                      onClick={() => update.mutate({ id: question.id, status })}
+                    >
+                      标记为{STATUS_LABELS[status]}
+                    </button>
+                  ))}
+                </div>
+                <div className="question-cta-group">
+                  {question.conversation_id && question.status !== "resolved" ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={chat.running}
+                      onClick={async () => {
+                        try {
+                          await chat.open(question.conversation_id!);
+                          navigate("/home");
+                          pushToast("已回到原会话，可在下方继续追问", "info");
+                        } catch (error) {
+                          pushToast(error instanceof Error ? error.message : "无法恢复会话", "error");
+                        }
+                      }}
+                    >
+                      <Icon name="message" size={13} />
+                      <span>继续追问</span>
+                    </button>
+                  ) : null}
+                  {question.conversation_id && question.status === "resolved" ? (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={async () => {
+                        try {
+                          await chat.open(question.conversation_id!);
+                          navigate("/home");
+                          pushToast("已打开原会话（只读回顾）", "info");
+                        } catch (error) {
+                          pushToast(error instanceof Error ? error.message : "无法恢复会话", "error");
+                        }
+                      }}
+                    >
+                      查看回答
+                    </button>
+                  ) : null}
+                  {question.status !== "resolved" && !question.conversation_id ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={chat.running || askingId !== null}
+                      onClick={async () => {
+                        if (askingId) return;
+                        setAskingId(question.id);
+                        try {
+                          await chat.ask(question.body, { projectId: project.id, questionId: question.id });
+                          navigate("/home");
+                        } catch (error) {
+                          pushToast(error instanceof Error ? error.message : "提问失败", "error");
+                        } finally {
+                          setAskingId(null);
+                        }
+                      }}
+                    >
+                      {chat.running || askingId === question.id ? "提问中…" : "向文献包提问"}
+                    </button>
+                  ) : null}
+                </div>
               </div>
             </div>
           ))}
           {!questions.data?.items.length ? (
-            <div className="empty-state">当前项目还没有论文疑问。回到对话中提出一个论文内容问题，它会自动记录在这里。</div>
+            <div className="empty-state">暂无疑问</div>
           ) : null}
         </div>
       </section>

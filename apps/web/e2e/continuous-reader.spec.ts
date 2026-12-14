@@ -75,8 +75,12 @@ test.describe.serial("连续阅读器", () => {
     const fitZoom = Number(await page.getByLabel("页面缩放").inputValue());
     expect(fitZoom).toBeGreaterThan(1);
     const viewerWidth = await page.locator(".reader-viewer").evaluate((element) => element.clientWidth);
+    const horizontalPadding = await page.locator(".reader-viewer").evaluate((element) => {
+      const style = getComputedStyle(element);
+      return Number.parseFloat(style.paddingLeft) + Number.parseFloat(style.paddingRight);
+    });
     const fitWidth = await first.locator("canvas").evaluate((element) => Number.parseFloat(getComputedStyle(element).width));
-    expect(Math.abs(fitWidth - (viewerWidth - 32))).toBeLessThanOrEqual(3);
+    expect(Math.abs(fitWidth - (viewerWidth - horizontalPadding))).toBeLessThanOrEqual(3);
     expect(await page.locator(".reader-viewer").evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
     await page.screenshot({ path: path.join(shots, "original.png") });
 
