@@ -102,15 +102,13 @@ describe("OriginalPdfViewer", () => {
 
     const onEffectiveZoomChange = vi.fn();
     renderViewer({ onEffectiveZoomChange });
-    await waitFor(() => expect(onEffectiveZoomChange).toHaveBeenCalled());
-    const lastZoom = onEffectiveZoomChange.mock.calls.at(-1)?.[0];
-    expect(lastZoom).toBeGreaterThan(1);
+    await waitFor(() => expect(onEffectiveZoomChange.mock.calls.at(-1)?.[0]).toBeGreaterThan(1));
   });
 
   it("recomputes fit-width when the viewer narrows", async () => {
     const onEffectiveZoomChange = vi.fn();
     renderViewer({ onEffectiveZoomChange });
-    await waitFor(() => expect(onEffectiveZoomChange).toHaveBeenCalled());
+    await waitFor(() => expect(onEffectiveZoomChange.mock.calls.at(-1)?.[0]).toBeGreaterThan(1));
     const initialFit = onEffectiveZoomChange.mock.calls.at(-1)?.[0];
 
     clientWidth = 700;

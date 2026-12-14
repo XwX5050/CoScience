@@ -76,27 +76,41 @@ jobs:
         shell: pwsh
         run: pnpm install --frozen-lockfile
 
-      - name: Run Windows CI test & lint checks
+      - name: Run Python & Web CI checks
         if: ${{ !inputs.skip_tests }}
         shell: pwsh
         run: |
           uv run --directory server ruff check app tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           uv run --directory server pytest tests/test_runtime_models.py tests/test_reader50_annotations_and_side_chat.py tests/test_userdata_and_exports.py -q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm --dir apps/web test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm --dir apps/web build
-          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Windows NSIS installer
         shell: pwsh
-        run: python scripts/build_release.py
+        run: |
+          python scripts/build_release.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Tauri Rust unit tests
+        if: ${{ !inputs.skip_tests }}
+        shell: pwsh
+        run: |
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify Windows release bundle
         shell: pwsh
         run: |
           python scripts/verify_bundle.py
+          $verifyExit = $LASTEXITCODE
           if (Test-Path artifacts/bundle-verification.json) {
             Get-Content artifacts/bundle-verification.json
           }
+          if ($verifyExit -ne 0) { exit $verifyExit }
 
       - name: Smoke-test NSIS silent installation (model download skipped in CI)
         shell: pwsh

@@ -214,12 +214,13 @@ def create_export(
 
     path = out_dir / f"{export_id}_{filename}"
     manifest_path = out_dir / f"{export_id}_manifest.json"
+    encoded = content.encode("utf-8")
     try:
         try:
-            path.write_text(content, encoding="utf-8")
+            path.write_bytes(encoded)
         except OSError as exc:
             raise _export_write_error(exc, project_id) from exc
-        checksum = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        checksum = hashlib.sha256(encoded).hexdigest()
         manifest = {
             "export_id": export_id,
             "schema_version": 1,
