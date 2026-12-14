@@ -40,6 +40,14 @@
     "macOS": {
       "minimumSystemVersion": "11.0",
       "signingIdentity": "CoScience Local Development"
+    },
+    "windows": {
+      "nsis": {
+        "languages": ["SimpChinese", "English"],
+        "installMode": "currentUser",
+        "compression": "lzma",
+        "installerHooks": "windows/hooks.nsh"
+      }
     }
   }
 }

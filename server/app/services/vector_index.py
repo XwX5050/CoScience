@@ -10,7 +10,6 @@ import contextlib
 import math
 import os
 import pathlib
-import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -19,8 +18,9 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..config import REPO_ROOT, Settings
+from ..config import Settings
 from ..models import Document, Evidence, EvidenceVector
+from ..runtime_models import resolve_models_dir
 
 MODEL_NAME = "BAAI/bge-small-zh-v1.5"
 MODEL_VERSION = "bge-small-zh-v1.5:512"
@@ -38,17 +38,7 @@ _embedder_override: Callable[[list[str]], list[list[float]]] | None = None
 
 
 def resolve_model_dir(settings: Settings) -> pathlib.Path | None:
-    if settings.embedding_model_dir:
-        return pathlib.Path(settings.embedding_model_dir).expanduser()
-    candidates = [
-        pathlib.Path(getattr(sys, "_MEIPASS", "")) / "runtime/models" if getattr(sys, "frozen", False) else None,
-        REPO_ROOT / "server/runtime/models",
-        settings.data_dir / "models",
-    ]
-    for candidate in candidates:
-        if candidate and candidate.exists():
-            return candidate
-    return None
+    return resolve_models_dir(data_dir=settings.data_dir, explicit=settings.embedding_model_dir)
 
 
 def _load_model(settings: Settings) -> Any:

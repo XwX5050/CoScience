@@ -443,7 +443,7 @@ def test_json_export_contains_questions_conversations_branches_and_annotations(
     assert annotation["comment"] == "这条证据支持反馈层级假设。"
     assert annotation["locator"] == {"page_index": fixture["evidence"]["page_index"]}
     assert annotation["page_number"] == fixture["evidence"]["page_index"] + 1
-    assert annotation["quote"] == fixture["evidence"]["quote"]
+    assert annotation["quote"] == ""
     assert annotation["created_at"]
 
     assert [note["title"] for note in payload["notes"]] == ["交接笔记"]
@@ -470,6 +470,8 @@ def test_markdown_and_csv_include_questions_conversations_branches_and_annotatio
     assert "这条证据支持反馈层级假设。" in text
     assert fixture["evidence_id"] in text
     assert f"第 {fixture['evidence']['page_index'] + 1} 页" in text
+    ann_section = text.split("## 正文批注", 1)[1].split("## 精读报告", 1)[0]
+    assert f"原文：{fixture['evidence']['quote']}" not in ann_section
 
     _, csv_content = _download(client, fixture["project_id"], "csv")
     rows = list(csv.DictReader(io.StringIO(csv_content.decode("utf-8"))))
@@ -528,7 +530,7 @@ def test_markdown_and_csv_include_questions_conversations_branches_and_annotatio
     assert annotation_row["document_id"] == fixture["document_id"]
     assert annotation_row["text"] == "这条证据支持反馈层级假设。"
     assert annotation_row["page_number"] == str(fixture["evidence"]["page_index"] + 1)
-    assert annotation_row["quote"] == fixture["evidence"]["quote"]
+    assert annotation_row["quote"] == ""
     assert annotation_row["evidence_ids"] == fixture["evidence_id"]
 
 

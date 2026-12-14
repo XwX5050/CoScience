@@ -10,7 +10,7 @@ from __future__ import annotations
 import pathlib
 from dataclasses import dataclass
 
-from reportlab.lib.pagesizes import A4
+from reportlab.lib.pagesizes import A3, A4, landscape
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen import canvas
@@ -213,4 +213,47 @@ def build_rotated_pdf(directory: pathlib.Path, rotation: int) -> pathlib.Path:
     target = directory / f"probe_rotated_{rotation}.pdf"
     with target.open("wb") as handle:
         writer.write(handle)
+    return target
+
+
+def build_mixed_orientation_pdf(path: pathlib.Path | None = None) -> pathlib.Path:
+    """Deterministic mixed-size PDF: page 1 A4 portrait + page 2 A3 landscape with text layer."""
+    target = path or (pathlib.Path(__file__).resolve().parents[2] / "fixtures" / "papers" / "P7_mixed_orientation.pdf")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    c = canvas.Canvas(str(target), invariant=1, pageCompression=1)
+    c.setTitle("Mixed Orientation Reader Layout Fixture")
+    c.setAuthor("CoScience Synthetic Fixtures")
+
+    p1_w, p1_h = A4
+    c.setPageSize((p1_w, p1_h))
+    c.setFont("Helvetica-Bold", 16)
+    c.drawString(60, p1_h - 70, "Mixed Orientation Layout Study: Page 1 Portrait")
+    c.setFont("Helvetica", 10.5)
+    y = p1_h - 108
+    for line in (
+        "Abstract: This portrait A4 page evaluates fit-width scaling and margin gutter layout.",
+        "Feedback timing and specificity shape durable learning across realistic undergraduate courses.",
+        "Page one contains deterministic sentences for selection, evidence anchoring, and annotation checks.",
+    ):
+        c.drawString(60, y, line)
+        y -= 18
+    c.showPage()
+
+    p2_w, p2_h = landscape(A3)
+    c.setPageSize((p2_w, p2_h))
+    c.setFont("Helvetica-Bold", 16)
+    c.drawString(60, p2_h - 70, "Mixed Orientation Layout Study: Page 2 A3 Landscape")
+    c.setFont("Helvetica", 10.5)
+    y = p2_h - 108
+    for line in (
+        "Results and Wide Table Discussion: Landscape A3 pages require independent per-page fit-width calculation.",
+        "Under 1024px desktop viewports, available width minus 266px gutter drops below 480px so margin cards stack below the page.",
+        "Under 1440px and 1920px desktop viewports, side-by-side margin cards remain inside the content container without horizontal overflow.",
+        "Landscape annotation target sentence: Per-page scaling keeps wide sheets legible without clipping the right margin.",
+    ):
+        c.drawString(60, y, line)
+        y -= 18
+    c.showPage()
+
+    c.save()
     return target

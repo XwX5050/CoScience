@@ -209,6 +209,9 @@ mod windows_job {
 
     pub struct JobHandle(HANDLE);
 
+    // Job Object handles are kernel handles not tied to the creating thread.
+    unsafe impl Send for JobHandle {}
+
     impl JobHandle {
         pub fn assign(child: &std::process::Child) -> Result<Self, JobFailure> {
             unsafe {
@@ -239,9 +242,23 @@ mod windows_job {
             }
         }
 
-        pub fn close(self) {
-            unsafe {
-                CloseHandle(self.0);
+        pub fn close(mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl Drop for JobHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+                self.0 = std::ptr::null_mut();
             }
         }
     }
@@ -517,11 +534,19 @@ fn ai_runtime_executable_name() -> &'static str {
     }
 }
 
+fn sidecar_executable_name() -> &'static str {
+    if cfg!(windows) {
+        "coscience-sidecar.exe"
+    } else {
+        "coscience-sidecar"
+    }
+}
+
 fn bundled_sidecar(app: &AppHandle) -> Option<PathBuf> {
     app.path()
         .resource_dir()
         .ok()
-        .map(|dir| dir.join("coscience-sidecar/coscience-sidecar"))
+        .map(|dir| dir.join("coscience-sidecar").join(sidecar_executable_name()))
         .filter(|path| path.exists())
 }
 
@@ -1000,6 +1025,13 @@ const HOST_ENVIRONMENT_WHITELIST: &[&str] = &[
     "USERPROFILE",
     "PATHEXT",
     "COMSPEC",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "PROGRAMDATA",
 ];
 
 fn host_environment() -> Vec<(String, String)> {
@@ -1074,6 +1106,12 @@ fn spawn_ai_runtime(
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
     }
     let child = ManagedChild::spawn(&mut command)
         .map_err(|error| format!("无法启动 AI 内核 {}: {error}", binary.display()))?;
@@ -1184,11 +1222,21 @@ fn spawn_sidecar(
     let mut command = if let Some(binary) = bundled_sidecar(app).filter(|_| !canary_source_binaries()) {
         Command::new(binary)
     } else {
+        #[cfg(windows)]
+        let python = root.join("server/.venv/Scripts/python.exe");
+        #[cfg(not(windows))]
         let python = root.join("server/.venv/bin/python");
         let interpreter = if python.exists() {
             python
         } else {
-            PathBuf::from("python3")
+            #[cfg(windows)]
+            {
+                PathBuf::from("python")
+            }
+            #[cfg(not(windows))]
+            {
+                PathBuf::from("python3")
+            }
         };
         let mut cmd = Command::new(interpreter);
         cmd.arg(root.join("scripts/serve.py"));
@@ -1206,6 +1254,12 @@ fn spawn_sidecar(
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
     }
 
     if is_shutting_down(state) {
@@ -2095,18 +2149,108 @@ async fn retry_sidecar(app: AppHandle) -> SidecarStatus {
     restart_sidecar(app).await
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseAction {
+    ShutdownMain,
+    CloseSideOnly,
+    Ignore,
+}
+
+fn close_action(label: &str) -> CloseAction {
+    if label == "main" {
+        CloseAction::ShutdownMain
+    } else if label.starts_with("side-chat-") {
+        CloseAction::CloseSideOnly
+    } else {
+        CloseAction::Ignore
+    }
+}
+
+fn handle_close(label: &str, state: &AppState) -> CloseAction {
+    let action = close_action(label);
+    if action == CloseAction::ShutdownMain {
+        begin_shutdown(state);
+    }
+    action
+}
+
+fn validate_side_chat_document_id(document_id: &str) -> Result<(), String> {
+    let valid = !document_id.is_empty()
+        && document_id.len() <= 64
+        && document_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
+    if valid {
+        Ok(())
+    } else {
+        Err("文献标识不合法，无法打开侧聊窗口".to_string())
+    }
+}
+
+fn side_chat_window_label(document_id: &str) -> String {
+    format!("side-chat-{document_id}")
+}
+
+fn side_chat_init_script(document_id: &str) -> Result<String, String> {
+    let payload = serde_json::json!({ "documentId": document_id });
+    let encoded = serde_json::to_string(&payload).map_err(|error| error.to_string())?;
+    Ok(format!("window.__COSCIENCE_SIDE_CHAT__ = {encoded};"))
+}
+
+#[tauri::command]
+async fn open_side_chat_window(app: AppHandle, document_id: String) -> Result<(), String> {
+    validate_side_chat_document_id(&document_id)?;
+    let label = side_chat_window_label(&document_id);
+    if let Some(existing) = app.get_webview_window(&label) {
+        let _ = existing.show();
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    let script = side_chat_init_script(&document_id)?;
+    match tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("index.html".into()))
+        .title("CoScience 侧聊")
+        .inner_size(420.0, 760.0)
+        .min_inner_size(360.0, 480.0)
+        .initialization_script(&script)
+        .build()
+    {
+        Ok(window) => {
+            let _ = window.set_focus();
+            Ok(())
+        }
+        Err(error) => {
+            if let Some(existing) = app.get_webview_window(&label) {
+                let _ = existing.show();
+                let _ = existing.unminimize();
+                let _ = existing.set_focus();
+                return Ok(());
+            }
+            Err(format!("无法打开侧聊窗口: {error}"))
+        }
+    }
+}
+
 #[tauri::command]
 fn qa_report(app: AppHandle, payload: serde_json::Value) -> Result<(), String> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| error.to_string())?;
+    let dir = match path_from_env("COSCIENCE_QA_OUT_DIR") {
+        Some(custom) => custom,
+        None => app
+            .path()
+            .app_data_dir()
+            .map_err(|error| error.to_string())?,
+    };
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let phase = payload
         .get("phase")
         .and_then(|value| value.as_str())
         .unwrap_or("initial");
-    let path = dir.join(format!("qa-report-{phase}.json"));
+    let filename = if path_from_env("COSCIENCE_QA_OUT_DIR").is_some() {
+        format!("{phase}.json")
+    } else {
+        format!("qa-report-{phase}.json")
+    };
+    let path = dir.join(filename);
     let text = serde_json::to_string_pretty(&payload).map_err(|error| error.to_string())?;
     std::fs::write(path, text).map_err(|error| error.to_string())
 }
@@ -2640,17 +2784,97 @@ pub fn run() {
     let app = builder
         .on_page_load(|window, _payload| {
             // QA-only deep link: lets automated desktop verification open a
-            // specific project/PDF route. No effect unless the env var is set.
-            if let Ok(route) = std::env::var("COSCIENCE_START_ROUTE") {
-                let route_json = serde_json::to_string(&route).unwrap_or_else(|_| "\"/\"".to_string());
-                let script = format!(
-                    "setTimeout(function(){{try{{history.pushState({{}}, '', {}); dispatchEvent(new PopStateEvent('popstate'));}}catch(e){{console.error(e);}}}}, 900);",
-                    route_json
-                );
-                let _ = window.eval(&script);
+            // specific project/PDF route on the main window.
+            if window.label() == "main" {
+                if let Ok(route) = std::env::var("COSCIENCE_START_ROUTE") {
+                    let route_json = serde_json::to_string(&route).unwrap_or_else(|_| "\"/\"".to_string());
+                    let script = format!(
+                        "setTimeout(function(){{try{{history.pushState({{}}, '', {}); dispatchEvent(new PopStateEvent('popstate'));}}catch(e){{console.error(e);}}}}, 900);",
+                        route_json
+                    );
+                    let _ = window.eval(&script);
+                }
             }
             if std::env::var("COSCIENCE_QA_PROBE").ok().as_deref() == Some("1") {
-                let script = r#"setTimeout(async function(){
+                if std::env::var("COSCIENCE_QA_MODE").ok().as_deref() == Some("side-chat") {
+                    if window.label().starts_with("side-chat-") {
+                        let label_json = serde_json::to_string(window.label()).unwrap_or_else(|_| "\"\"".to_string());
+                        let side_script = format!(
+                            r#"setTimeout(async function(){{
+  const label = {label_json};
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  for (let i = 0; i < 30; i++) {{
+    const heading = document.querySelector('[data-testid="side-chat-window"]');
+    const msgs = document.querySelector('[data-testid="side-chat-ready"]');
+    if (heading && msgs) break;
+    await wait(300);
+  }}
+  const root = document.querySelector('[data-testid="side-chat-window"]');
+  const convId = root ? (root.getAttribute('data-conversation-id') || '') : '';
+  const docId = window.__COSCIENCE_SIDE_CHAT__ ? window.__COSCIENCE_SIDE_CHAT__.documentId : '';
+  await window.__TAURI_INTERNALS__.invoke('qa_report', {{ payload: {{
+    phase: 'side-chat-window',
+    label: label,
+    documentId: docId,
+    conversationId: convId,
+    hasSideChatShell: Boolean(root),
+    hasMainShell: Boolean(document.querySelector('.app-shell'))
+  }}}});
+  setTimeout(function() {{
+    const closeBtn = document.querySelector('[data-testid="side-chat-close"]');
+    if (closeBtn) closeBtn.click();
+    else window.close();
+  }}, 400);
+}}, 1200);"#
+                        );
+                        let _ = window.eval(&side_script);
+                    } else if window.label() == "main" {
+                        let main_script = r#"setTimeout(async function(){
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  let btn = null;
+  for (let i = 0; i < 30; i++) {
+    btn = document.querySelector('button[aria-label="打开侧聊窗口"]');
+    if (btn) break;
+    await wait(300);
+  }
+  const beforeConv = localStorage.getItem('coscience.conversationId') || '';
+  if (btn) {
+    btn.click();
+    await wait(800);
+    // Re-click to verify focus reuse without creating a second window
+    btn.click();
+  }
+  await window.__TAURI_INTERNALS__.invoke('qa_report', { payload: {
+    phase: 'side-chat-open',
+    foundButton: Boolean(btn),
+    mainConversationBefore: beforeConv,
+    url: location.href
+  }});
+  setTimeout(async function() {
+    let status = null;
+    let healthStatus = 0;
+    try {
+      status = await window.__TAURI_INTERNALS__.invoke('get_sidecar_status');
+      if (status && status.port) {
+        const res = await fetch('http://127.0.0.1:' + status.port + '/health');
+        healthStatus = res.status;
+      }
+    } catch (e) {}
+    const afterConv = localStorage.getItem('coscience.conversationId') || '';
+    await window.__TAURI_INTERNALS__.invoke('qa_report', { payload: {
+      phase: 'main-alive',
+      ready: Boolean(status && status.ready),
+      processAlive: Boolean(status && status.process_alive),
+      healthStatus: healthStatus,
+      mainConversationAfter: afterConv,
+      conversationUnchanged: beforeConv === afterConv
+    }});
+  }, 4500);
+}, 3500);"#;
+                        let _ = window.eval(main_script);
+                    }
+                } else {
+                    let script = r#"setTimeout(async function(){
   async function snapshot(phase) {
     const canvas = document.querySelector('canvas');
     let nonWhite = 0, width = 0, height = 0;
@@ -2688,7 +2912,8 @@ pub fn run() {
     try { await window.__TAURI_INTERNALS__.invoke('qa_report', { payload: { phase: 'error', error: String(error) } }); } catch (e) {}
   }
 }, 4500);"#;
-                let _ = window.eval(script);
+                    let _ = window.eval(script);
+                }
             }
         })
         .manage(state)
@@ -2720,8 +2945,17 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
-                if let Some(state) = window.try_state::<AppState>() {
-                    begin_shutdown(&state);
+                let label = window.label().to_string();
+                if close_action(&label) == CloseAction::ShutdownMain {
+                    let app_handle = window.app_handle();
+                    for (other_label, other_window) in app_handle.webview_windows() {
+                        if close_action(&other_label) == CloseAction::CloseSideOnly {
+                            let _ = other_window.close();
+                        }
+                    }
+                    if let Some(state) = window.try_state::<AppState>() {
+                        handle_close(&label, &state);
+                    }
                 }
             }
         })
@@ -2735,6 +2969,7 @@ pub fn run() {
             get_model_providers,
             save_model_provider,
             delete_model_provider,
+            open_side_chat_window,
             qa_report,
             store_api_key
         ])
@@ -3621,5 +3856,50 @@ mod tests {
             matches!(error, ProviderApplyError::Rejected { message, .. } if message == "配置不合法")
         );
         server.join().expect("join server");
+    }
+
+    #[test]
+    fn close_action_separates_main_side_and_other_windows() {
+        assert_eq!(close_action("main"), CloseAction::ShutdownMain);
+        assert_eq!(close_action("side-chat-doc_123"), CloseAction::CloseSideOnly);
+        assert_eq!(close_action("other"), CloseAction::Ignore);
+    }
+
+    #[test]
+    fn handle_close_only_shuts_down_for_main_window() {
+        let state = AppState::default();
+        assert_eq!(handle_close("side-chat-doc_abc", &state), CloseAction::CloseSideOnly);
+        assert!(!is_shutting_down(&state.sidecar));
+        assert!(!*state.ai.shutting_down.lock().expect("ai shutdown lock"));
+
+        assert_eq!(handle_close("main", &state), CloseAction::ShutdownMain);
+        assert!(is_shutting_down(&state.sidecar));
+        assert!(*state.ai.shutting_down.lock().expect("ai shutdown lock"));
+    }
+
+    #[test]
+    fn side_chat_document_id_and_init_script_are_validated_and_json_encoded() {
+        assert!(validate_side_chat_document_id("doc_123-ABC").is_ok());
+        assert!(validate_side_chat_document_id("").is_err());
+        assert!(validate_side_chat_document_id(&"a".repeat(65)).is_err());
+        assert!(validate_side_chat_document_id("doc;alert(1)").is_err());
+        assert!(validate_side_chat_document_id("doc/../../x").is_err());
+
+        assert_eq!(side_chat_window_label("doc_1"), "side-chat-doc_1");
+        let script = side_chat_init_script("doc_1-a").expect("script");
+        assert_eq!(script, r#"window.__COSCIENCE_SIDE_CHAT__ = {"documentId":"doc_1-a"};"#);
+    }
+
+    #[test]
+    fn windows_sidecar_name_and_environment_whitelist_are_configured() {
+        if cfg!(windows) {
+            assert_eq!(sidecar_executable_name(), "coscience-sidecar.exe");
+        } else {
+            assert_eq!(sidecar_executable_name(), "coscience-sidecar");
+        }
+        assert!(HOST_ENVIRONMENT_WHITELIST.contains(&"APPDATA"));
+        assert!(HOST_ENVIRONMENT_WHITELIST.contains(&"LOCALAPPDATA"));
+        assert!(HOST_ENVIRONMENT_WHITELIST.contains(&"NUMBER_OF_PROCESSORS"));
+        assert!(HOST_ENVIRONMENT_WHITELIST.contains(&"PROCESSOR_ARCHITECTURE"));
     }
 }

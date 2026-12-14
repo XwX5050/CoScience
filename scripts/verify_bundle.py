@@ -24,15 +24,77 @@ from provenance import (  # noqa: E402
     read_ai_runtime_build,
     sha256_artifact,
     sha256_file,
+    sidecar_binary_name,
     verify_ai_runtime,
     verify_fingerprint,
 )
 
+IS_WINDOWS = sys.platform == "win32"
 APP = ROOT / "apps/desktop/src-tauri/target/release/bundle/macos/CoScience.app"
-SIDECAR = ROOT / "dist-sidecar/coscience-sidecar/coscience-sidecar"
+NSIS_DIR = ROOT / "apps/desktop/src-tauri/target/release/bundle/nsis"
+SIDECAR = ROOT / "dist-sidecar/coscience-sidecar" / sidecar_binary_name()
 DIST_AI_RUNTIME = ai_runtime_binary(ROOT)
 LOGS = ROOT / "artifacts" / "logs"
 REAL_PAPER = ROOT / "fixtures/open-papers/P2_generic_feedback_children.pdf"
+
+
+def scrubbed_env(extra: dict[str, str]) -> dict[str, str]:
+    if IS_WINDOWS:
+        base = {
+            name: os.environ[name]
+            for name in (
+                "PATH",
+                "SYSTEMROOT",
+                "WINDIR",
+                "COMSPEC",
+                "TEMP",
+                "TMP",
+                "USERPROFILE",
+                "LOCALAPPDATA",
+                "APPDATA",
+                "PATHEXT",
+            )
+            if name in os.environ
+        }
+        base.setdefault("NO_PROXY", "127.0.0.1,localhost")
+        base.update(extra)
+        return base
+    return {"PATH": "/usr/bin:/bin", "NO_PROXY": "127.0.0.1,localhost", **extra}
+
+
+def popen_kwargs() -> dict[str, object]:
+    if IS_WINDOWS:
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def terminate_process(process: subprocess.Popen, *, timeout: float = 5.0) -> bool:
+    try:
+        if IS_WINDOWS:
+            process.terminate()
+        else:
+            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=timeout)
+        return True
+    except subprocess.TimeoutExpired:
+        try:
+            if IS_WINDOWS:
+                process.kill()
+            else:
+                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except OSError:
+            pass
+        return False
+
+
+def find_windows_installer() -> pathlib.Path | None:
+    if not NSIS_DIR.is_dir():
+        return None
+    candidates = sorted(NSIS_DIR.glob("*-setup.exe"), key=lambda item: item.stat().st_mtime, reverse=True)
+    return candidates[0] if candidates else None
 
 
 def free_port() -> int:
@@ -43,7 +105,7 @@ def free_port() -> int:
 
 def ai_runtime_self_check(binary: pathlib.Path) -> dict:
     """Runs `--self-check` with a scrubbed environment: no key, no network."""
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(binary.parent), "NO_PROXY": "127.0.0.1,localhost"}
+    env = scrubbed_env({"HOME": os.environ.get("USERPROFILE", str(binary.parent)) if IS_WINDOWS else str(binary.parent)})
     try:
         process = subprocess.run([str(binary), "--self-check"], capture_output=True, text=True, env=env, timeout=60)
     except OSError as error:
@@ -121,18 +183,18 @@ def ai_runtime_loopback_check(binary: pathlib.Path, data_dir: pathlib.Path) -> d
     with log.open("wb") as handle:
         process = subprocess.Popen(
             [str(binary)],
-            env={
-                "COSCIENCE_AI_PORT": str(port),
-                "COSCIENCE_AI_TOKEN": token,
-                "COSCIENCE_AI_ADMIN_TOKEN": admin,
-                "COSCIENCE_AI_LOG": "info",
-                "PATH": "/usr/bin:/bin",
-                "HOME": str(data_dir),
-                "NO_PROXY": "127.0.0.1,localhost",
-            },
+            env=scrubbed_env(
+                {
+                    "COSCIENCE_AI_PORT": str(port),
+                    "COSCIENCE_AI_TOKEN": token,
+                    "COSCIENCE_AI_ADMIN_TOKEN": admin,
+                    "COSCIENCE_AI_LOG": "info",
+                    "HOME": str(data_dir),
+                }
+            ),
             stdout=handle,
             stderr=handle,
-            start_new_session=True,
+            **popen_kwargs(),
         )
     try:
         health = wait_ai_health(port)
@@ -198,19 +260,7 @@ def ai_runtime_loopback_check(binary: pathlib.Path, data_dir: pathlib.Path) -> d
         result["admin_token_enforced"] = unauthenticated == 403
     finally:
         if process is not None:
-            try:
-                os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                process.wait(timeout=5)
-                result["stopped"] = True
-            except subprocess.TimeoutExpired:
-                result["stopped"] = False
-                try:
-                    os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            result["stopped"] = terminate_process(process, timeout=5.0)
     result["log_clean"] = not any(needle in log.read_text(encoding="utf-8", errors="replace") for needle in (canary_key, canary_header)) if log.exists() else False
     result["ok"] = all(result.get(key) is True for key in ("health", "config_installed", "config_redacted", "admin_token_enforced", "stopped", "log_clean"))
     return result
@@ -277,25 +327,25 @@ def workflow_environment(
     ``COSCIENCE_AI_RUNTIME_*`` names. The short names remain for compatibility
     with the design/bundle tooling; both point at the same loopback runtime.
     """
-    return {
-        "COSCIENCE_TOKEN": token,
-        "COSCIENCE_DATA_DIR": str(data_dir),
-        "COSCIENCE_LOG_DIR": str(data_dir / "logs"),
-        "COSCIENCE_VECTOR_SEARCH": "1",
-        "COSCIENCE_AI_BASE_URL": f"http://127.0.0.1:{ai_port}",
-        "COSCIENCE_AI_RUNTIME_BASE_URL": f"http://127.0.0.1:{ai_port}",
-        "COSCIENCE_AI_TOKEN": ai_token,
-        "COSCIENCE_AI_RUNTIME_TOKEN": ai_token,
-        "COSCIENCE_AI_CONFIG_REVISION": revision,
-        "COSCIENCE_AI_RUNTIME_CONFIG_REVISION": revision,
-        "COSCIENCE_LLM_PROVIDER": "bundle-verify",
-        "COSCIENCE_LLM_PROTOCOL": "openai-chat",
-        "COSCIENCE_LLM_MODEL": "bundle-verify-model",
-        "COSCIENCE_LLM_BASE_URL": "http://127.0.0.1:9/v1",
-        "COSCIENCE_LLM_REASONING_EFFORT": "",
-        "PATH": "/usr/bin:/bin",
-        "NO_PROXY": "127.0.0.1,localhost",
-    }
+    return scrubbed_env(
+        {
+            "COSCIENCE_TOKEN": token,
+            "COSCIENCE_DATA_DIR": str(data_dir),
+            "COSCIENCE_LOG_DIR": str(data_dir / "logs"),
+            "COSCIENCE_VECTOR_SEARCH": "1",
+            "COSCIENCE_AI_BASE_URL": f"http://127.0.0.1:{ai_port}",
+            "COSCIENCE_AI_RUNTIME_BASE_URL": f"http://127.0.0.1:{ai_port}",
+            "COSCIENCE_AI_TOKEN": ai_token,
+            "COSCIENCE_AI_RUNTIME_TOKEN": ai_token,
+            "COSCIENCE_AI_CONFIG_REVISION": revision,
+            "COSCIENCE_AI_RUNTIME_CONFIG_REVISION": revision,
+            "COSCIENCE_LLM_PROVIDER": "bundle-verify",
+            "COSCIENCE_LLM_PROTOCOL": "openai-chat",
+            "COSCIENCE_LLM_MODEL": "bundle-verify-model",
+            "COSCIENCE_LLM_BASE_URL": "http://127.0.0.1:9/v1",
+            "COSCIENCE_LLM_REASONING_EFFORT": "",
+        }
+    )
 
 
 WORKFLOW_REQUIRED = (
@@ -309,13 +359,23 @@ WORKFLOW_REQUIRED = (
     "vector_ok",
 )
 
+WORKFLOW_REQUIRED_SLIM = (
+    "workflow_executed",
+    "project_created",
+    "imported",
+    "unparsed_ok",
+    "annotation_ok",
+    "side_chat_ok",
+)
 
-def workflow_passed(results: dict) -> bool:
+
+def workflow_passed(results: dict, *, models_bundled: bool = True) -> bool:
     """A started sidecar is not enough: every real workflow step must pass."""
-    return all(results.get(key) is True for key in WORKFLOW_REQUIRED)
+    required = WORKFLOW_REQUIRED if models_bundled else WORKFLOW_REQUIRED_SLIM
+    return all(results.get(key) is True for key in required)
 
 
-def run_workflow(port: int, token: str, results: dict) -> None:
+def run_workflow(port: int, token: str, results: dict, *, models_bundled: bool = True) -> None:
     base = f"http://127.0.0.1:{port}"
     status, project = _http(base, token, "POST", "/api/v1/projects", json.dumps({"name": "bundle-verify", "research_direction": "反馈"}).encode(), "application/json")
     results["project_created"] = status == 201 and bool(project.get("id"))
@@ -329,6 +389,31 @@ def run_workflow(port: int, token: str, results: dict) -> None:
     results["unparsed_status"] = status
     results["unparsed_code"] = before.get("code")
     results["unparsed_ok"] = status == 409 and before.get("code") == "NOT_PARSED"
+
+    status, note = _http(
+        base,
+        token,
+        "POST",
+        f"/api/v1/documents/{document_id}/annotations",
+        json.dumps({"kind": "support", "comment": "bundle smoke note", "quote": ""}).encode(),
+        "application/json",
+    )
+    results["annotation_ok"] = status == 201 and bool(note.get("id"))
+
+    status, side_conv = _http(
+        base,
+        token,
+        "POST",
+        f"/api/v1/documents/{document_id}/side-conversation",
+        b"{}",
+        "application/json",
+    )
+    results["side_chat_ok"] = status == 200 and side_conv.get("document_id") == document_id
+
+    if not models_bundled:
+        results["models_install_time"] = True
+        results["workflow_executed"] = True
+        return
 
     status, task = _http(base, token, "POST", f"/api/v1/projects/{project['id']}/analyze", json.dumps({"document_ids": [document_id]}).encode(), "application/json")
     deadline = time.time() + 180
@@ -368,15 +453,27 @@ def main() -> int:
     app_sidecar = APP / "Contents/Resources/coscience-sidecar/coscience-sidecar"
     app_ai_runtime = APP / "Contents/Resources/coscience-ai-runtime" / DIST_AI_RUNTIME.name
     gui = APP / "Contents/MacOS/coscience-desktop"
+    win_gui = ROOT / "apps/desktop/src-tauri/target/release/coscience-desktop.exe"
+    win_installer = find_windows_installer() if IS_WINDOWS else None
+    provenance = json.loads((ROOT / "artifacts/build-provenance.json").read_text(encoding="utf-8")) if (ROOT / "artifacts/build-provenance.json").exists() else {}
+    models_bundled = bool(provenance.get("models_bundled", not IS_WINDOWS))
+
     checks: list[dict] = []
     if not args.skip_app:
-        checks.append({"check": "app_exists", "ok": APP.is_dir(), "path": str(APP.relative_to(ROOT))})
-        checks.append({"check": "gui_binary", "ok": gui.exists(), "sha256": sha256_file(gui) if gui.exists() else None})
-        checks.append({"check": "bundled_sidecar", "ok": app_sidecar.exists(), "sha256": sha256_artifact(app_sidecar.parent) if app_sidecar.exists() else None})
-        checks.append({"check": "bundled_ai_runtime", "ok": app_ai_runtime.exists(), "path": str(app_ai_runtime.relative_to(ROOT)) if app_ai_runtime.exists() else None})
+        if IS_WINDOWS:
+            checks.append({"check": "windows_installer_exists", "ok": bool(win_installer and win_installer.is_file()), "path": win_installer.relative_to(ROOT).as_posix() if win_installer else None})
+            checks.append({"check": "windows_installer_size_limit", "ok": bool(win_installer and 0 < win_installer.stat().st_size < 2_000_000_000), "size_bytes": win_installer.stat().st_size if win_installer else 0})
+            recorded_installer_sha = provenance.get("app", {}).get("installer_sha256")
+            checks.append({"check": "windows_installer_sha256", "ok": bool(win_installer and (not recorded_installer_sha or sha256_file(win_installer) == recorded_installer_sha))})
+            checks.append({"check": "gui_binary", "ok": win_gui.is_file(), "sha256": sha256_file(win_gui) if win_gui.is_file() else None})
+        else:
+            checks.append({"check": "app_exists", "ok": APP.is_dir(), "path": str(APP.relative_to(ROOT))})
+            checks.append({"check": "gui_binary", "ok": gui.exists(), "sha256": sha256_file(gui) if gui.exists() else None})
+            checks.append({"check": "bundled_sidecar", "ok": app_sidecar.exists(), "sha256": sha256_artifact(app_sidecar.parent) if app_sidecar.exists() else None})
+            checks.append({"check": "bundled_ai_runtime", "ok": app_ai_runtime.exists(), "path": str(app_ai_runtime.relative_to(ROOT)) if app_ai_runtime.exists() else None})
     checks.append({"check": "dist_sidecar", "ok": SIDECAR.exists(), "sha256": sha256_artifact(SIDECAR.parent) if SIDECAR.exists() else None})
     checks.append({"check": "dist_ai_runtime", "ok": DIST_AI_RUNTIME.exists(), "sha256": sha256_artifact(ai_runtime_dir(ROOT)) if ai_runtime_dir(ROOT).is_dir() else None})
-    checks.append({"check": "real_paper_fixture", "ok": REAL_PAPER.exists(), "path": str(REAL_PAPER.relative_to(ROOT))})
+    checks.append({"check": "real_paper_fixture", "ok": REAL_PAPER.exists(), "path": REAL_PAPER.relative_to(ROOT).as_posix()})
 
     if args.skip_provenance:
         provenance_problems = []
@@ -399,7 +496,6 @@ def main() -> int:
                 "mode": "ai-runtime-only" if args.skip_app else "full",
             }
         )
-    provenance = json.loads((ROOT / "artifacts/build-provenance.json").read_text()) if (ROOT / "artifacts/build-provenance.json").exists() else {}
     model_record = provenance.get("model_assets")
     model_ok = True
     if model_record:
@@ -407,16 +503,16 @@ def main() -> int:
 
         model_dir = ROOT / model_record["path"]
         entries = [
-            {"path": str(path.relative_to(ROOT)), "sha256": sha256_file(path)}
+            {"path": path.relative_to(ROOT).as_posix(), "sha256": sha256_file(path)}
             for path in sorted(model_dir.rglob("*"))
             if path.is_file()
         ]
         model_ok = hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest() == model_record.get("sha256")
-    checks.append({"check": "model_assets", "ok": model_ok})
+    checks.append({"check": "model_assets", "ok": model_ok, "bundled": models_bundled})
 
     bundled_sha = sha256_artifact(app_sidecar.parent) if app_sidecar.exists() else None
     dist_sha = sha256_artifact(SIDECAR.parent) if SIDECAR.exists() else None
-    if not args.skip_app:
+    if not args.skip_app and not IS_WINDOWS:
         checks.append(
             {
                 "check": "sidecar_identity",
@@ -429,7 +525,7 @@ def main() -> int:
     runtime_sha = sha256_artifact(ai_runtime_dir(ROOT)) if ai_runtime_dir(ROOT).is_dir() else None
     bundled_runtime_sha = sha256_artifact(app_ai_runtime.parent) if app_ai_runtime.exists() else None
     runtime_build = read_ai_runtime_build(ROOT) or {}
-    if not args.skip_app:
+    if not args.skip_app and not IS_WINDOWS:
         checks.append(
             {
                 "check": "ai_runtime_identity",
@@ -438,9 +534,9 @@ def main() -> int:
                 "dist_sha256": runtime_sha,
             }
         )
-    runtime_binary = DIST_AI_RUNTIME if args.skip_app else (app_ai_runtime if app_ai_runtime.exists() else DIST_AI_RUNTIME)
+    runtime_binary = DIST_AI_RUNTIME if (args.skip_app or IS_WINDOWS) else (app_ai_runtime if app_ai_runtime.exists() else DIST_AI_RUNTIME)
     self_check = ai_runtime_self_check(runtime_binary) if runtime_binary.exists() else {"ok": False, "reason": "runtime 缺失"}
-    checks.append({"check": "ai_runtime_self_check", "ok": self_check.get("ok") is True, "detail": self_check, "binary": str(runtime_binary.relative_to(ROOT)) if runtime_binary.exists() else None})
+    checks.append({"check": "ai_runtime_self_check", "ok": self_check.get("ok") is True, "detail": self_check, "binary": runtime_binary.relative_to(ROOT).as_posix() if runtime_binary.exists() else None})
     runtime_probe: dict = {}
     if runtime_binary.exists() and self_check.get("ok"):
         probe_dir = pathlib.Path(tempfile.mkdtemp(prefix="coscience-runtime-probe-"))
@@ -450,18 +546,28 @@ def main() -> int:
             if runtime_probe.get("ok"):
                 shutil.rmtree(probe_dir, ignore_errors=True)
     checks.append({"check": "ai_runtime_loopback", "ok": runtime_probe.get("ok") is True, "detail": runtime_probe})
-    if args.skip_app:
+    if args.skip_app or IS_WINDOWS:
         checks.append(
             {
                 "check": "ai_runtime_nested_signing",
                 "ok": True,
                 "skipped": True,
-                "note": "--skip-app：未验证 .app 内嵌 runtime 的签名 authority",
+                "note": "非 macOS .app：跳过 Apple codesign authority 校验",
             }
         )
     else:
         nested_signing = nested_runtime_signing_check(runtime_binary, APP)
         checks.append({"check": "ai_runtime_nested_signing", "ok": nested_signing.get("ok") is True, "detail": nested_signing})
+
+    if SIDECAR.exists():
+        dl_help = subprocess.run([str(SIDECAR), "--download-models", "--help"], capture_output=True, text=True, env=scrubbed_env({}), timeout=30)
+        checks.append(
+            {
+                "check": "sidecar_download_cli",
+                "ok": dl_help.returncode == 0 and "--mirror" in dl_help.stdout,
+                "exit_code": dl_help.returncode,
+            }
+        )
 
     workflow: dict = {}
     ready = False
@@ -469,11 +575,8 @@ def main() -> int:
     process = None
     stdout_path = LOGS / "bundle-sidecar.stdout.log"
     stderr_path = LOGS / "bundle-sidecar.stderr.log"
-    # The workflow runs whenever the packaged sidecar matches dist; provenance
-    # is reported as its own check so an unrecorded build still exercises the
-    # runtime + Python package smoke instead of silently skipping it.
-    packaged_ok = app_sidecar.exists() and bundled_sha == dist_sha
-    workflow_sidecar = app_sidecar if packaged_ok else (SIDECAR if args.skip_app else app_sidecar)
+    packaged_ok = (SIDECAR.exists() if IS_WINDOWS else (app_sidecar.exists() and bundled_sha == dist_sha))
+    workflow_sidecar = SIDECAR if (IS_WINDOWS or args.skip_app) else app_sidecar
     if workflow_sidecar.exists() and REAL_PAPER.exists() and (packaged_ok or args.skip_app):
         data_dir = pathlib.Path(tempfile.mkdtemp(prefix="coscience-bundle-verify-"))
         port = free_port()
@@ -493,28 +596,18 @@ def main() -> int:
                 ),
                 stdout=out,
                 stderr=err,
-                start_new_session=True,
+                **popen_kwargs(),
             )
         ready = wait_ready(port)
         workflow["ready"] = ready
         try:
             if ready:
-                run_workflow(port, token, workflow)
+                run_workflow(port, token, workflow, models_bundled=models_bundled)
         except Exception as exc:  # noqa: BLE001
             workflow["error"] = str(exc)[:400]
         finally:
             if process is not None:
-                try:
-                    os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                terminate_process(process, timeout=10.0)
     checks.append({"check": "bundled_sidecar_ready", "ok": ready})
     checks.append(
         {
@@ -524,10 +617,11 @@ def main() -> int:
                 "task_state": workflow.get("task_state"),
                 "summary_count": workflow.get("summary_count"),
                 "page_text_sample": workflow.get("page_text_sample"),
+                "models_install_time": workflow.get("models_install_time"),
             },
         }
     )
-    workflow_ok = workflow_passed(workflow)
+    workflow_ok = workflow_passed(workflow, models_bundled=models_bundled)
     checks.append({"check": "real_paper_workflow", "ok": workflow_ok, "detail": workflow})
     sidecar_errors = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.exists() else ""
     checks.append({
@@ -540,10 +634,10 @@ def main() -> int:
     if data_dir is not None and workflow_ok:
         shutil.rmtree(data_dir, ignore_errors=True)
     report = {
-        "app": str(APP.relative_to(ROOT)) if not args.skip_app else None,
+        "app": (win_installer.relative_to(ROOT).as_posix() if win_installer else None) if IS_WINDOWS else (str(APP.relative_to(ROOT)) if not args.skip_app else None),
         "skip_app": args.skip_app,
         "skip_provenance": args.skip_provenance,
-        "app_size_bytes": sum(path.stat().st_size for path in APP.rglob("*") if path.is_file()) if (APP.is_dir() and not args.skip_app) else 0,
+        "app_size_bytes": (win_installer.stat().st_size if win_installer else 0) if IS_WINDOWS else (sum(path.stat().st_size for path in APP.rglob("*") if path.is_file()) if (APP.is_dir() and not args.skip_app) else 0),
         "source_fingerprint": json.loads((ROOT / "artifacts/build-provenance.json").read_text())["source"]["fingerprint"]
         if (ROOT / "artifacts/build-provenance.json").exists()
         else None,

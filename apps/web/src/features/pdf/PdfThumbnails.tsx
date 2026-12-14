@@ -33,8 +33,11 @@ function PdfThumbnailTile({
   const [rendered, setRendered] = useState(false);
   const [aspect, setAspect] = useState<number>(210 / 297);
 
+  const pdfPageCount = (doc as unknown as { numPages?: number })?.numPages ?? 0;
+  const outOfRange = !doc || (pdfPageCount > 0 && index >= pdfPageCount);
+
   useEffect(() => {
-    if (visible) return;
+    if (visible || outOfRange) return;
     if (nearActive || typeof IntersectionObserver === "undefined") {
       setVisible(true);
       return;
@@ -52,10 +55,10 @@ function PdfThumbnailTile({
     );
     observer.observe(element);
     return () => observer.disconnect();
-  }, [nearActive, visible]);
+  }, [nearActive, outOfRange, visible]);
 
   useEffect(() => {
-    if (!doc || !visible) return;
+    if (!doc || !visible || outOfRange) return;
     let cancelled = false;
     let renderTask: RenderTask | null = null;
     setRendered(false);
@@ -104,7 +107,11 @@ function PdfThumbnailTile({
       onClick={() => onSelectPage(index)}
     >
       <span className={`pdf-thumb-frame${rendered ? " is-rendered" : ""}`} style={{ aspectRatio: String(aspect) }}>
-        <canvas ref={canvasRef} />
+        {outOfRange ? (
+          <span className="pdf-thumb-unavailable">不可用</span>
+        ) : (
+          <canvas ref={canvasRef} />
+        )}
         {noteCount > 0 ? (
           <span className="pdf-thumb-notes" title={`${noteCount} 条批注`}>
             {noteCount}

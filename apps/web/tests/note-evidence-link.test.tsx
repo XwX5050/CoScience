@@ -6,7 +6,10 @@ import { ChatProvider } from "../src/features/chat/ChatContext";
 import { EvidencePage } from "../src/features/evidence/EvidencePage";
 
 const apiMock = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
-vi.mock("../src/api/client", () => ({ api: apiMock }));
+vi.mock("../src/api/client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/api/client")>();
+  return { ...actual, api: apiMock };
+});
 vi.mock("../src/features/workspace/WorkspaceLayout", () => ({
   useWorkspace: () => ({ project: { id: "prj_test", name: "测试项目" }, refetch: vi.fn() }),
 }));

@@ -181,19 +181,44 @@ def test_conversation_branch_shares_project_and_documents(client: httpx.Client, 
     assert len(docs) == len(analysed["docs"])
 
 
-def test_annotation_quote_is_located_or_rejected(client: httpx.Client, analysed: dict[str, Any]) -> None:
+def test_annotation_quote_is_decoupled_from_evidence_lookup(client: httpx.Client, analysed: dict[str, Any]) -> None:
     document_id = analysed["docs"][0]
-    quote = analysed["evidence"][0]["quote"]
-    located = client.post(
-        f"/api/v1/documents/{document_id}/annotations",
-        json={"kind": "support", "comment": "按原文定位", "quote": quote, "locator": {"page_index": analysed["evidence"][0]["page_index"]}},
-    )
-    assert located.status_code == 201, located.text
-    assert located.json()["evidence_id"]
+    evidence = analysed["evidence"][0]
+    quote = evidence["quote"]
 
-    tampered = client.post(
+    # Omitting evidence_id must NOT auto-lookup or populate evidence_id even if quote matches.
+    free = client.post(
         f"/api/v1/documents/{document_id}/annotations",
-        json={"kind": "support", "comment": "改写过的引文", "quote": "这段文字被模型改写了，不应该能够定位。"},
+        json={"kind": "support", "comment": "按原文定位", "quote": quote, "locator": {"page_index": evidence["page_index"]}},
     )
-    assert tampered.status_code == 422
-    assert tampered.json()["code"] == "EVIDENCE_QUOTE_NOT_FOUND"
+    assert free.status_code == 201, free.text
+    assert free.json()["evidence_id"] is None
+    assert free.json()["quote"] == quote.strip()
+
+    # Explicit evidence_id retains backlink without rejecting or rewriting quote.
+    explicit = client.post(
+        f"/api/v1/documents/{document_id}/annotations",
+        json={
+            "evidence_id": evidence["evidence_id"],
+            "kind": "support",
+            "comment": "显式回链",
+            "quote": quote,
+            "locator": {"page_index": evidence["page_index"]},
+        },
+    )
+    assert explicit.status_code == 201, explicit.text
+    assert explicit.json()["evidence_id"] == evidence["evidence_id"]
+
+    # Rewritten quote without evidence_id is saved cleanly with evidence_id=None.
+    rewritten_quote = "这段文字被用户手动改写了，不需要在解析文本中定位。"
+    rewritten = client.post(
+        f"/api/v1/documents/{document_id}/annotations",
+        json={"kind": "support", "comment": "改写过的引文", "quote": rewritten_quote},
+    )
+    assert rewritten.status_code == 201, rewritten.text
+    assert rewritten.json()["evidence_id"] is None
+    assert rewritten.json()["quote"] == rewritten_quote
+
+    listed = client.get(f"/api/v1/projects/{analysed['project']['id']}/annotations", params={"document_id": document_id})
+    assert listed.status_code == 200
+    assert {item["id"] for item in listed.json()["items"]} >= {free.json()["id"], explicit.json()["id"], rewritten.json()["id"]}

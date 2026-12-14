@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, type SseEvent } from "../../api/client";
-import type { ChatMessage } from "../../api/types";
+import { api, ApiError, type SseEvent } from "../../api/client";
+import type { ChatMessage, SideConversationResponse } from "../../api/types";
 import {
   applyChatEvent,
   isActiveTurnFinished,
@@ -41,6 +41,10 @@ interface LoadedMessages {
   initialized: boolean;
 }
 
+export type ChatSession =
+  | { kind: "main" }
+  | { kind: "side"; documentId: string };
+
 interface ChatContextValue {
   conversationId: string | null;
   /** Project bound to the current conversation (null for global conversation). */
@@ -49,6 +53,7 @@ interface ChatContextValue {
   running: boolean;
   ready: boolean;
   error: string | null;
+  errorStatus: number | null;
   /** Older messages remain reachable before the newest page. */
   hasMoreHistory: boolean;
   loadingOlder: boolean;
@@ -63,6 +68,7 @@ interface ChatContextValue {
   /** Apply one durable SSE event to the loaded conversation (idempotent). */
   applyEvent: (event: SseEvent) => void;
   refresh: () => void;
+  retryInit: () => void;
 }
 
 const ChatContext = createContext<ChatContextValue | null>(null);
@@ -79,14 +85,26 @@ function emptyMessages(conversationId: string | null, generation = 0): LoadedMes
   };
 }
 
-export function ChatProvider({ children }: { children: ReactNode }) {
+export function ChatProvider({
+  children,
+  session = { kind: "main" },
+}: {
+  children: ReactNode;
+  session?: ChatSession;
+}) {
+  const isSide = session.kind === "side";
+  const sideDocumentId = isSide ? session.documentId : null;
   const queryClient = useQueryClient();
-  const [conversationId, setConversationId] = useState<string | null>(() => localStorage.getItem("coscience.conversationId"));
+  const [conversationId, setConversationId] = useState<string | null>(() =>
+    isSide ? null : localStorage.getItem("coscience.conversationId"),
+  );
   const [activeTurn, setActiveTurn] = useState<ActiveTurn | null>(null);
   const [conversationProject, setConversationProject] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
   const newTaskPending = useRef(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorStatus, setErrorStatus] = useState<number | null>(null);
+  const [initTick, setInitTick] = useState(0);
 
   // Every explicit open (including reopening the same conversation) starts a
   // new generation. The generation is part of the message query key, so a
@@ -122,8 +140,22 @@ export function ChatProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let cancelled = false;
+    setError(null);
+    setErrorStatus(null);
+    setReady(false);
     (async () => {
       try {
+        if (isSide && sideDocumentId) {
+          const resolved = await api.post<SideConversationResponse>(
+            `/api/v1/documents/${encodeURIComponent(sideDocumentId)}/side-conversation`,
+          );
+          if (cancelled) return;
+          beginOpen(resolved.id);
+          activateConversation(resolved.id);
+          setConversationProject(resolved.project_id ?? null);
+          setReady(true);
+          return;
+        }
         const conversations = await api.get<{ items: Conversation[] }>("/api/v1/conversations");
         if (cancelled) return;
         const stored = localStorage.getItem("coscience.conversationId");
@@ -141,19 +173,23 @@ export function ChatProvider({ children }: { children: ReactNode }) {
         }
         setReady(true);
       } catch (cause) {
-        if (!cancelled) setError(cause instanceof Error ? cause.message : "无法加载会话");
+        if (!cancelled) {
+          setError(cause instanceof Error ? cause.message : "无法加载会话");
+          setErrorStatus(cause instanceof ApiError ? cause.status : null);
+        }
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [activateConversation]);
+  }, [activateConversation, beginOpen, initTick, isSide, sideDocumentId]);
 
   const messagesQuery = useQuery({
     queryKey: ["messages", conversationId, generation],
     queryFn: () =>
       api.get<MessagePage>(`/api/v1/conversations/${conversationId}/messages?limit=${MESSAGE_PAGE_SIZE}`),
     enabled: Boolean(conversationId),
+    refetchOnWindowFocus: isSide,
     refetchInterval: (query) => {
       const data = query.state.data as MessagePage | undefined;
       const streaming = data?.items.some((m) => m.status === "streaming") ?? false;
@@ -196,30 +232,59 @@ export function ChatProvider({ children }: { children: ReactNode }) {
   const messages = windowIsCurrent ? loaded.messages : [];
   const running = useMemo(() => Boolean(activeTurn), [activeTurn]);
 
-  // After a reload, recover the server-side running turn so it can be stopped.
+  // After a reload (or window focus in side chat), recover the server-side
+  // running turn so it can be stopped.
   useEffect(() => {
     if (!conversationId) {
       setActiveTurn(null);
       return;
     }
     let cancelled = false;
-    api
-      .get<{ items: TurnRow[] }>(`/api/v1/conversations/${conversationId}/turns?status=running`)
-      .then((response) => {
-        if (!cancelled) setActiveTurn(resolveActiveTurn(response.items));
-      })
-      .catch(() => {
-        if (!cancelled) setActiveTurn(null);
-      });
+    const syncRunningTurn = () => {
+      api
+        .get<{ items: TurnRow[] }>(`/api/v1/conversations/${conversationId}/turns?status=running`)
+        .then((response) => {
+          if (!cancelled) setActiveTurn(resolveActiveTurn(response.items));
+        })
+        .catch(() => {
+          if (!cancelled) setActiveTurn(null);
+        });
+    };
+    syncRunningTurn();
+    if (!isSide) {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const onFocus = () => {
+      syncRunningTurn();
+      void queryClient.invalidateQueries({ queryKey: ["messages", conversationId] });
+    };
+    window.addEventListener("focus", onFocus);
     return () => {
       cancelled = true;
+      window.removeEventListener("focus", onFocus);
     };
-  }, [conversationId]);
+  }, [conversationId, isSide, queryClient]);
 
   const ask = useCallback(
     async (question: string, options: AskOptions = {}) => {
       setError(null);
       let targetConversation = conversationId;
+      if (isSide) {
+        if (!targetConversation) {
+          throw new Error("侧聊会话尚未就绪");
+        }
+        const turn = await api.post<{ turn_id: string; run_id: string }>(`/api/v1/conversations/${targetConversation}/turns`, {
+          question,
+          project_id: options.projectId ?? conversationProject ?? null,
+          kind: options.kind ?? "question",
+          scope: options.scope ?? {},
+        });
+        setActiveTurn({ turnId: turn.turn_id, runId: turn.run_id });
+        await queryClient.invalidateQueries({ queryKey: ["messages", targetConversation] });
+        return;
+      }
       const requestedProject = options.projectId ?? null;
       if (!targetConversation || requestedProject !== conversationProject || newTaskPending.current) {
         const fresh = newTaskPending.current;
@@ -244,11 +309,12 @@ export function ChatProvider({ children }: { children: ReactNode }) {
       await queryClient.invalidateQueries({ queryKey: ["messages", targetConversation] });
       await queryClient.invalidateQueries({ queryKey: ["conversations"] });
     },
-    [activateConversation, beginOpen, conversationId, conversationProject, queryClient],
+    [activateConversation, beginOpen, conversationId, conversationProject, isSide, queryClient],
   );
 
   const open = useCallback(
     async (targetConversationId: string) => {
+      if (isSide) return;
       setError(null);
       setReady(false);
       newTaskPending.current = false;
@@ -318,7 +384,7 @@ export function ChatProvider({ children }: { children: ReactNode }) {
 
   const branch = useCallback(
     async (fromMessageId: string) => {
-      if (!conversationId) return;
+      if (!conversationId || isSide) return;
       const created = await api.post<Conversation>("/api/v1/conversations", {
         parent_id: conversationId,
         fork_from_message_id: fromMessageId,
@@ -335,6 +401,7 @@ export function ChatProvider({ children }: { children: ReactNode }) {
   );
 
   const newTask = useCallback(async () => {
+    if (isSide) return;
     setReady(false);
     const created = await api.post<Conversation>("/api/v1/conversations", { title: "新任务" });
     beginOpen(created.id);
@@ -409,6 +476,7 @@ export function ChatProvider({ children }: { children: ReactNode }) {
     running,
     ready: ready && Boolean(conversationId),
     error: error ?? (messagesQuery.error instanceof Error ? messagesQuery.error.message : null),
+    errorStatus,
     hasMoreHistory: windowIsCurrent ? loaded.hasMore : false,
     loadingOlder,
     ask,
@@ -421,6 +489,7 @@ export function ChatProvider({ children }: { children: ReactNode }) {
     refresh: () => {
       void queryClient.invalidateQueries({ queryKey: ["messages", conversationId] });
     },
+    retryInit: () => setInitTick((count) => count + 1),
   };
 
   return <ChatContext.Provider value={value}>{children}</ChatContext.Provider>;

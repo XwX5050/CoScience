@@ -410,6 +410,7 @@ def conversations_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
     return [
         {
             "id": conversation.id,
+            "document_id": getattr(conversation, "document_id", None),
             "title": conversation.title,
             "parent_id": conversation.parent_id,
             "fork_from_message_id": conversation.fork_from_message_id,
@@ -564,7 +565,7 @@ def annotation_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
                 "evidence_id": annotation.evidence_id,
                 "kind": annotation.kind,
                 "comment": annotation.comment,
-                "quote": annotation.quote or (getattr(source, "quote_raw", "") if source else ""),
+                "quote": annotation.quote or "",
                 "locator": locator,
                 "page_number": page_index + 1 if isinstance(page_index, int) and page_index >= 0 else None,
                 "created_at": isoformat_utc(annotation.created_at),

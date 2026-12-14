@@ -2,7 +2,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Annotation, PagePayload } from "../src/api/types";
-import { OriginalPdfViewer } from "../src/features/pdf/OriginalPdfViewer";
+import { computePageFit, OriginalPdfViewer } from "../src/features/pdf/OriginalPdfViewer";
 
 let clientWidth = 900;
 Object.defineProperty(HTMLElement.prototype, "clientWidth", {
@@ -68,11 +68,12 @@ function renderViewer(overrides: Partial<ComponentProps<typeof OriginalPdfViewer
       doc={doc as never}
       pageCount={1}
       pageIndex={0}
-      zoom={1}
+      zoomMode="fit"
+      manualZoom={1}
       pages={PAGES}
       focusEvidence={null}
       scrollTo={{ index: 0, token: 0 }}
-      onFitWidth={vi.fn()}
+      onEffectiveZoomChange={vi.fn()}
       onPageChange={vi.fn()}
       onSelection={vi.fn()}
       {...overrides}
@@ -88,19 +89,29 @@ beforeEach(() => {
 });
 
 describe("OriginalPdfViewer", () => {
-  it("computes fit-width and reports it once", async () => {
-    const onFitWidth = vi.fn();
-    renderViewer({ onFitWidth });
-    await waitFor(() => expect(onFitWidth).toHaveBeenCalled());
-    expect(onFitWidth.mock.calls[0][0]).toBeGreaterThan(1);
-    expect(onFitWidth).toHaveBeenCalledTimes(1);
+  it("computes per-page fit-width without 0.5 floor and stacks below 480px", async () => {
+    // 1024px desktop (~672px available): A3 landscape (1191pt) -> ~0.564; with annotations 672-266=406 < 480 -> stacked
+    const fitA3At1024 = computePageFit(672, 1191, true, 266);
+    expect(fitA3At1024.sideBySide).toBe(false);
+    expect(fitA3At1024.pageWidthPx).toBeLessThanOrEqual(672);
+
+    // Narrow 280px container on A4 (595pt): allowed below 0.5 so page fits container
+    const fitBelowHalf = computePageFit(280, 595, false, 266);
+    expect(fitBelowHalf.scale).toBeLessThan(0.5);
+    expect(fitBelowHalf.pageWidthPx).toBeLessThanOrEqual(280);
+
+    const onEffectiveZoomChange = vi.fn();
+    renderViewer({ onEffectiveZoomChange });
+    await waitFor(() => expect(onEffectiveZoomChange).toHaveBeenCalled());
+    const lastZoom = onEffectiveZoomChange.mock.calls.at(-1)?.[0];
+    expect(lastZoom).toBeGreaterThan(1);
   });
 
   it("recomputes fit-width when the viewer narrows", async () => {
-    const onFitWidth = vi.fn();
-    renderViewer({ onFitWidth });
-    await waitFor(() => expect(onFitWidth).toHaveBeenCalledTimes(1));
-    const initialFit = onFitWidth.mock.calls[0][0];
+    const onEffectiveZoomChange = vi.fn();
+    renderViewer({ onEffectiveZoomChange });
+    await waitFor(() => expect(onEffectiveZoomChange).toHaveBeenCalled());
+    const initialFit = onEffectiveZoomChange.mock.calls.at(-1)?.[0];
 
     clientWidth = 700;
     act(() => {
@@ -109,8 +120,59 @@ describe("OriginalPdfViewer", () => {
       }
     });
 
-    await waitFor(() => expect(onFitWidth).toHaveBeenCalledTimes(2));
-    expect(onFitWidth.mock.calls[1][0]).toBeLessThan(initialFit);
+    await waitFor(() => {
+      const latest = onEffectiveZoomChange.mock.calls.at(-1)?.[0];
+      expect(latest).toBeLessThan(initialFit);
+    });
+  });
+
+  it("keeps manual zoom fixed across container resizes", async () => {
+    const onEffectiveZoomChange = vi.fn();
+    renderViewer({ zoomMode: "manual", manualZoom: 2, onEffectiveZoomChange });
+    await waitFor(() => expect(onEffectiveZoomChange).toHaveBeenCalledWith(2));
+    clientWidth = 600;
+    act(() => {
+      for (const callback of resizeCallbacks) {
+        callback([], {} as ResizeObserver);
+      }
+    });
+    expect(onEffectiveZoomChange.mock.calls.at(-1)?.[0]).toBe(2);
+  });
+
+  it("separates document-level annotations without rendering them on page 0", async () => {
+    const docLevel: Annotation = {
+      id: "ann_doc",
+      project_id: "prj",
+      document_id: "doc",
+      evidence_id: null,
+      kind: "support",
+      comment: "文档级批注备注",
+      quote: "",
+      created_at: null,
+      locator: {},
+    };
+    renderViewer({ annotations: [docLevel] });
+    await waitFor(() => expect(document.querySelector('[data-page-index="0"] canvas')).not.toBeNull());
+    const docSection = screen.getByLabelText("文档级批注");
+    expect(docSection).toHaveTextContent("文档级批注备注");
+    expect(document.querySelector(".pdf-margin-gutter")).toBeNull();
+  });
+
+  it("renders grey tint from locator.rects even without evidence_id", async () => {
+    const freeNote: Annotation = {
+      id: "ann_free",
+      project_id: "prj",
+      document_id: "doc",
+      evidence_id: null,
+      kind: "support",
+      comment: "",
+      quote: "Free highlight",
+      created_at: null,
+      locator: { page_index: 0, rects: [[0.1, 0.2, 0.4, 0.25]] },
+    };
+    renderViewer({ annotations: [freeNote] });
+    await waitFor(() => expect(document.querySelector(".pdf-annotation-tint")).not.toBeNull());
+    expect(screen.queryByText("基于旧解析")).toBeNull();
   });
 
   it("stacks the margin gutter when side-by-side fit is too small", async () => {

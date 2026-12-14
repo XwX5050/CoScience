@@ -104,6 +104,7 @@ def test_exported_archive_restores_into_an_empty_workspace(
         assert annotation is not None
         assert annotation.evidence_id == fixture["evidence_id"]
         assert annotation.comment == "这条证据支持反馈层级假设。"
+        assert annotation.quote == ""
         assert annotation.locator_json == {"page_index": fixture["evidence"]["page_index"]}
 
 

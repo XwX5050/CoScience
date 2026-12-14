@@ -748,13 +748,26 @@ def collect_export_data(session: Session, project_id: str) -> dict[str, Any]:
                     continue
             question_links.append(link)
 
-    conversations = list(
+    all_conversations = list(
         session.execute(
             select(Conversation)
             .where(Conversation.project_id == project_id)
             .order_by(Conversation.created_at, Conversation.id)
         ).scalars()
     )
+    conversations: list[Conversation] = []
+    for conversation in all_conversations:
+        if conversation.document_id is not None and conversation.document_id not in document_ids:
+            omissions.append(
+                _omission(
+                    "conversation",
+                    "documents_archived",
+                    conversation_id=conversation.id,
+                    document_id=conversation.document_id,
+                )
+            )
+            continue
+        conversations.append(conversation)
     messages: list[Message] = []
     if conversations:
         conversation_messages = list(

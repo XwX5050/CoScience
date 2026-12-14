@@ -11,7 +11,13 @@ const SCOPE_LABELS: Record<string, string> = {
   not_retrieved_document_ids: "未检索",
 };
 
-function AssistantTrace({ content }: { content: NonNullable<ChatMessage["content"]> }) {
+function AssistantTrace({
+  content,
+  disableCitationNavigation = false,
+}: {
+  content: NonNullable<ChatMessage["content"]>;
+  disableCitationNavigation?: boolean;
+}) {
   const hasOmissions = Boolean(content.omissions?.length);
   const hasUncertainties = Boolean(content.uncertainties?.length);
   const hasScopeCaveat = Boolean(
@@ -68,7 +74,11 @@ function AssistantTrace({ content }: { content: NonNullable<ChatMessage["content
                 {omission.evidence_ids.length ? (
                   <div className="citation-row" style={{ marginTop: 4 }}>
                     {omission.evidence_ids.map((evidenceId) => (
-                      <EvidenceChip key={evidenceId} evidenceId={evidenceId} />
+                      <EvidenceChip
+                        key={evidenceId}
+                        evidenceId={evidenceId}
+                        disableNavigation={disableCitationNavigation}
+                      />
                     ))}
                   </div>
                 ) : null}
@@ -88,7 +98,15 @@ function AssistantTrace({ content }: { content: NonNullable<ChatMessage["content
   );
 }
 
-export function MessageBlocks({ message, onBranch }: { message: ChatMessage; onBranch?: (messageId: string) => void }) {
+export function MessageBlocks({
+  message,
+  onBranch,
+  disableCitationNavigation = false,
+}: {
+  message: ChatMessage;
+  onBranch?: (messageId: string) => void;
+  disableCitationNavigation?: boolean;
+}) {
   const content = message.content ?? {};
   const blocks: MessageBlock[] = content.blocks ?? [{ type: "text", text: content.text ?? "" }];
 
@@ -163,7 +181,11 @@ export function MessageBlocks({ message, onBranch }: { message: ChatMessage; onB
                 </span>
                 <div className="citation-row">
                   {(block.evidence_ids ?? []).map((evidenceId) => (
-                    <EvidenceChip key={evidenceId} evidenceId={evidenceId} />
+                    <EvidenceChip
+                      key={evidenceId}
+                      evidenceId={evidenceId}
+                      disableNavigation={disableCitationNavigation}
+                    />
                   ))}
                 </div>
               </div>
@@ -183,7 +205,7 @@ export function MessageBlocks({ message, onBranch }: { message: ChatMessage; onB
         })}
 
         <VerificationSummary content={content} />
-        <AssistantTrace content={content} />
+        <AssistantTrace content={content} disableCitationNavigation={disableCitationNavigation} />
       </div>
       <div className="msg-footer">
         {content.provider_mode === "mock" ? (
@@ -210,10 +232,12 @@ export function Thread({
   messages,
   onBranch,
   pagination,
+  disableCitationNavigation = false,
 }: {
   messages: ChatMessage[];
   onBranch?: (messageId: string) => void;
   pagination?: ThreadPagination;
+  disableCitationNavigation?: boolean;
 }) {
   return (
     <div className="stack" style={{ gap: 26 }} aria-live="polite" aria-label="对话记录">
@@ -230,7 +254,12 @@ export function Thread({
         </div>
       ) : null}
       {messages.map((message) => (
-        <MessageBlocks key={message.id} message={message} onBranch={onBranch} />
+        <MessageBlocks
+          key={message.id}
+          message={message}
+          onBranch={onBranch}
+          disableCitationNavigation={disableCitationNavigation}
+        />
       ))}
     </div>
   );

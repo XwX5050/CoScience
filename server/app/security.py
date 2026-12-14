@@ -50,7 +50,8 @@ def write_handshake(settings: Settings, token: str | None = None) -> Handshake:
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(payload)
     os.replace(tmp, path)
-    os.chmod(path, 0o600)
+    if os.name != "nt":
+        os.chmod(path, 0o600)
     return handshake
 
 

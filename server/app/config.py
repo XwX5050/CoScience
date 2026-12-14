@@ -100,7 +100,7 @@ class Settings(BaseSettings):
 
     @property
     def database_url(self) -> str:
-        return f"sqlite:///{self.db_path}"
+        return f"sqlite:///{self.db_path.as_posix()}"
 
     def ensure_dirs(self) -> None:
         for path in (self.data_dir, self.projects_dir, self.runtime_dir, self.log_dir):

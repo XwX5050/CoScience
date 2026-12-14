@@ -83,7 +83,7 @@ def test_0008_adds_nullable_block_type_without_backfilling(tmp_path: pathlib.Pat
         )
         assert "block_type" not in {row[1] for row in con.execute("PRAGMA table_info(blocks)")}
 
-    command.upgrade(config, "head")
+    command.upgrade(config, "0008_add_block_type")
 
     with sqlite3.connect(db_path) as con:
         columns = {row[1]: row for row in con.execute("PRAGMA table_info(blocks)")}

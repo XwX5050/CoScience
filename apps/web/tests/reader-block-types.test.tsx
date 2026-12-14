@@ -162,11 +162,11 @@ function installApi(pages: PagePayload[]) {
   apiMock.post.mockResolvedValue({});
 }
 
-function installPdf() {
+function installPdf(numPages = 3) {
   pdfMock.TextLayer.mockImplementation(() => ({ render: vi.fn().mockResolvedValue(undefined), cancel: vi.fn() }));
   pdfMock.getDocument.mockImplementation(() => ({
     promise: Promise.resolve({
-      numPages: 3,
+      numPages,
       getPage: vi.fn(async () => ({
         getViewport: ({ scale = 1 }: { scale?: number } = {}) => ({ scale, width: 600 * scale, height: 800 * scale, rotation: 0 }),
         render: () => ({ promise: Promise.resolve(), cancel: vi.fn() }),
@@ -385,28 +385,28 @@ describe("结构化块渲染", () => {
       rb("references-heading", "References"),
       rb("reference", "[1] Legacy reference entry."),
     ]);
-    expect(screen.getByText("RUNNING HEADER")).toBeInTheDocument();
-    expect(screen.getByText("LEGACY BODY TEXT")).toBeInTheDocument();
-    expect(screen.getByText("References")).toBeInTheDocument();
-    expect(screen.getByText("[1] Legacy reference entry.")).toBeInTheDocument();
+    expect(screen.getAllByText("RUNNING HEADER")).toHaveLength(1);
+    expect(screen.getAllByText("LEGACY BODY TEXT")).toHaveLength(1);
+    expect(screen.getAllByText("References")).toHaveLength(1);
+    expect(screen.getAllByText("[1] Legacy reference entry.")).toHaveLength(1);
     expect(document.querySelectorAll(".reader-paragraph")).toHaveLength(4);
   });
 });
 
 describe("结构化阅读整页", () => {
   async function openReflow() {
-    fireEvent.click(screen.getByRole("button", { name: "重排（辅助）" }));
-    return screen.findByRole("dialog", { name: /重排（辅助，非原文）/ });
+    fireEvent.click(screen.getByRole("button", { name: "重排" }));
+    return screen.findByLabelText("重排视图");
   }
 
-  it("重排抽屉隐藏家具、显示 OCR 徽标、折叠参考文献并提示不可用页", async () => {
+  it("重排视图隐藏家具、显示 OCR 徽标、折叠参考文献并提示不可用页", async () => {
     installApi(STRUCTURED_PAGES);
-    installPdf();
+    installPdf(STRUCTURED_PAGES.length);
     renderReader("/p/prj_test/pdf/doc_1?page=1");
     await waitForSections(3);
-    const dialog = await openReflow();
+    const view = await openReflow();
 
-    const page0 = dialog.querySelector<HTMLElement>('[data-reflow-page="0"]')!;
+    const page0 = view.querySelector<HTMLElement>('[data-reflow-page="0"]')!;
     expect(await within(page0).findByText("LEFT COLUMN")).toBeInTheDocument();
     expect(within(page0).queryByText("论文标题")).toBeNull();
     expect(within(page0).queryByText("RUNNING HEADER")).toBeNull();
@@ -417,37 +417,37 @@ describe("结构化阅读整页", () => {
       "RIGHT COLUMN",
     ]);
 
-    const page1 = dialog.querySelector<HTMLElement>('[data-reflow-page="1"]')!;
+    const page1 = view.querySelector<HTMLElement>('[data-reflow-page="1"]')!;
     expect(await within(page1).findByText("OCR paragraph")).toBeInTheDocument();
     expect(within(page1).getByText("OCR")).toHaveAttribute("title", expect.stringContaining("OCR"));
     expect(within(page1).queryByText("References")).toBeNull();
     expect(within(page1).queryByText("Smith, J. (2020). A reference.")).toBeNull();
 
-    const references = dialog.querySelector<HTMLDetailsElement>("details.reader-references");
+    const references = view.querySelector<HTMLDetailsElement>("details.reader-references");
     expect(references).not.toBeNull();
     expect(references!.open).toBe(false);
     expect(references!.querySelector("summary")).toHaveTextContent("参考文献与附录（2）");
     expect(within(references!).getByText("Smith, J. (2020). A reference.")).toBeInTheDocument();
 
-    const page2 = dialog.querySelector<HTMLElement>('[data-reflow-page="2"]')!;
+    const page2 = view.querySelector<HTMLElement>('[data-reflow-page="2"]')!;
     expect(await within(page2).findByText("本页不可用")).toBeInTheDocument();
-    expect(within(page2).getByText("该页没有可提取的文本层，请阅读右侧原始 PDF。")).toBeInTheDocument();
+    expect(within(page2).getByText("该页没有可提取的文本层，请切换到原文视图。")).toBeInTheDocument();
     expect(within(page2).queryByText("暂无页内文本。")).not.toBeInTheDocument();
   });
 
   it("旧数据 block_type 全为 null 时重排保持完整旧渲染", async () => {
     installApi(LEGACY_PAGES);
-    installPdf();
+    installPdf(LEGACY_PAGES.length);
     renderReader("/p/prj_test/pdf/doc_1?page=0");
     await waitForSections(1);
-    const dialog = await openReflow();
+    const view = await openReflow();
 
-    const page0 = dialog.querySelector<HTMLElement>('[data-reflow-page="0"]')!;
-    expect(await within(page0).findByText("RUNNING HEADER")).toBeInTheDocument();
-    expect(within(page0).getByText("LEGACY BODY TEXT")).toBeInTheDocument();
-    expect(within(page0).getByText("References")).toBeInTheDocument();
-    expect(within(page0).getByText("[1] Legacy reference entry.")).toBeInTheDocument();
-    expect(dialog.querySelector(".reader-references")).toBeNull();
+    const page0 = view.querySelector<HTMLElement>('[data-reflow-page="0"]')!;
+    expect(screen.getAllByText("RUNNING HEADER")).toHaveLength(1);
+    expect(screen.getAllByText("LEGACY BODY TEXT")).toHaveLength(1);
+    expect(screen.getAllByText("References")).toHaveLength(1);
+    expect(screen.getAllByText("[1] Legacy reference entry.")).toHaveLength(1);
+    expect(view.querySelector(".reader-references")).toBeNull();
     expect(within(page0).queryByText("OCR")).toBeNull();
     expect([...page0.querySelectorAll(".reader-paragraph")].map((element) => element.textContent)).toEqual([
       "RUNNING HEADER",

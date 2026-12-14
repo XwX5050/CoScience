@@ -61,6 +61,7 @@ EXPECTED_ROUTES: set[tuple[str, str]] = {
     ("POST", "/documents/{document_id}/reports"),
     ("POST", "/documents/{document_id}/reprocess"),
     ("POST", "/documents/{document_id}/restore"),
+    ("POST", "/documents/{document_id}/side-conversation"),
     ("POST", "/evidence/{evidence_id}/verify"),
     ("POST", "/exports"),
     ("POST", "/matrix-cells/{cell_id}/verify"),

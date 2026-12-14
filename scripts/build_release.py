@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -25,26 +26,52 @@ from provenance import (  # noqa: E402
     hash_tree,
     sha256_artifact,
     sha256_file,
+    sidecar_binary_name,
     stage_reuse_problem,
 )
 
+IS_WINDOWS = sys.platform == "win32"
 ARTIFACTS = ROOT / "artifacts"
 LOGS = ARTIFACTS / "logs"
-SIDECAR = ROOT / "dist-sidecar/coscience-sidecar/coscience-sidecar"
+SIDECAR = ROOT / "dist-sidecar/coscience-sidecar" / sidecar_binary_name()
 AI_RUNTIME_SCRIPT = ROOT / "scripts" / "build_ai_runtime.py"
 AI_RUNTIME_SIGN_LOG = LOGS / "build-runtime-sign.log"
 APP = ROOT / "apps/desktop/src-tauri/target/release/bundle/macos/CoScience.app"
+NSIS_DIR = ROOT / "apps/desktop/src-tauri/target/release/bundle/nsis"
 
 
 def run(cmd: list[str], log_path: pathlib.Path, cwd: pathlib.Path | None = None) -> None:
     LOGS.mkdir(parents=True, exist_ok=True)
-    env = dict(__import__("os").environ)
+    env = dict(os.environ)
     env.setdefault("NO_PROXY", "127.0.0.1,localhost")
+    resolved_cmd = [shutil.which(cmd[0]) or cmd[0], *cmd[1:]]
     with log_path.open("wb") as log:
-        log.write(("$ " + " ".join(cmd) + "\n").encode())
-        process = subprocess.run(cmd, cwd=str(cwd or ROOT), stdout=log, stderr=subprocess.STDOUT, env=env)
+        log.write(("$ " + " ".join(resolved_cmd) + "\n").encode())
+        process = subprocess.run(resolved_cmd, cwd=str(cwd or ROOT), stdout=log, stderr=subprocess.STDOUT, env=env)
     if process.returncode != 0:
         raise SystemExit(f"构建失败（exit {process.returncode}）：{log_path}")
+
+
+def find_windows_installer() -> pathlib.Path | None:
+    if not NSIS_DIR.is_dir():
+        return None
+    candidates = sorted(NSIS_DIR.glob("*-setup.exe"), key=lambda item: item.stat().st_mtime, reverse=True)
+    return candidates[0] if candidates else None
+
+
+def _installed_optional_packages(python: pathlib.Path, packages: tuple[str, ...]) -> list[str]:
+    probe = (
+        "import importlib.util, json, sys; "
+        "print(json.dumps([p for p in sys.argv[1:] if importlib.util.find_spec(p) is not None]))"
+    )
+    proc = subprocess.run([str(python), "-c", probe, *packages], capture_output=True, text=True)
+    if proc.returncode != 0:
+        return []
+    try:
+        loaded = json.loads(proc.stdout.strip() or "[]")
+        return [str(item) for item in loaded] if isinstance(loaded, list) else []
+    except ValueError:
+        return []
 
 
 def signing_identity() -> str | None:
@@ -110,8 +137,8 @@ def build_ai_runtime_stage() -> None:
     run([sys.executable, str(AI_RUNTIME_SCRIPT)], LOGS / "build-ai-runtime.log")
 
 
-def build_sidecar() -> None:
-    python = ROOT / "server/.venv/bin/python"
+def build_sidecar(bundle_models: bool = not IS_WINDOWS) -> None:
+    python = ROOT / ("server/.venv/Scripts/python.exe" if IS_WINDOWS else "server/.venv/bin/python")
     if not python.exists():
         raise SystemExit("缺少 server/.venv，请先 uv sync")
     output = SIDECAR.parent
@@ -119,6 +146,21 @@ def build_sidecar() -> None:
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir(parents=True)
+    collect_packages = [
+        "pdfplumber",
+        "fastembed",
+        "onnxruntime",
+        "mineru",
+        "docvortex",
+        "transformers",
+        "mineru_llama_cpp",
+        "modelscope",
+        "huggingface_hub",
+    ]
+    for optional_pkg in _installed_optional_packages(python, ("torch", "torchvision")):
+        if optional_pkg not in collect_packages:
+            collect_packages.append(optional_pkg)
+
     cmd = [
         str(python),
         "-m",
@@ -131,11 +173,9 @@ def build_sidecar() -> None:
         "--paths",
         str(ROOT / "server"),
         "--add-data",
-        f"{ROOT / 'server' / 'alembic'}:alembic",
+        f"{ROOT / 'server' / 'alembic'}{os.pathsep}alembic",
         "--add-data",
-        f"{ROOT / 'server' / 'alembic.ini'}:.",
-        "--collect-all",
-        "pdfplumber",
+        f"{ROOT / 'server' / 'alembic.ini'}{os.pathsep}.",
         "--collect-submodules",
         "pdfminer",
         "--hidden-import",
@@ -150,35 +190,28 @@ def build_sidecar() -> None:
         "uvicorn.lifespan.on",
         "--hidden-import",
         "sqlalchemy.dialects.sqlite",
-        "--collect-all",
-        "fastembed",
-        "--collect-all",
-        "onnxruntime",
-        "--collect-all",
-        "mineru",
-        "--collect-all",
-        "docvortex",
-        "--collect-all",
-        "torch",
-        "--collect-all",
-        "torchvision",
-        "--collect-all",
-        "transformers",
-        "--collect-all",
-        "mineru_llama_cpp",
-        "--distpath",
-        str(staging),
-        "--workpath",
-        str(ROOT / ".temp/pyinstaller"),
-        "--specpath",
-        str(ROOT / ".temp/pyinstaller"),
-        str(ROOT / "scripts/sidecar_entry.py"),
     ]
+    for pkg in collect_packages:
+        cmd.extend(["--collect-all", pkg])
+    cmd.extend(
+        [
+            "--distpath",
+            str(staging),
+            "--workpath",
+            str(ROOT / ".temp/pyinstaller"),
+            "--specpath",
+            str(ROOT / ".temp/pyinstaller"),
+            str(ROOT / "scripts/sidecar_entry.py"),
+        ]
+    )
     model_dir = ROOT / "server/runtime/models"
-    if model_dir.exists():
-        cmd[cmd.index("--distpath") : cmd.index("--distpath")] = ["--add-data", f"{model_dir}:runtime/models"]
+    if bundle_models and model_dir.exists():
+        cmd[cmd.index("--distpath") : cmd.index("--distpath")] = [
+            "--add-data",
+            f"{model_dir}{os.pathsep}runtime/models",
+        ]
     run(cmd, LOGS / "build-sidecar.log")
-    staged_sidecar = staging / "coscience-sidecar" / "coscience-sidecar"
+    staged_sidecar = staging / "coscience-sidecar" / SIDECAR.name
     if not staged_sidecar.is_file():
         raise SystemExit(f"PyInstaller 未生成预期启动器：{staged_sidecar}")
     if output.is_dir():
@@ -190,17 +223,23 @@ def build_sidecar() -> None:
 
 
 def build_app() -> None:
-    cargo_tauri = shutil.which("cargo-tauri") or str(pathlib.Path.home() / ".cargo/bin/cargo-tauri")
+    exe_suffix = ".exe" if IS_WINDOWS else ""
+    cargo_tauri = shutil.which("cargo-tauri") or str(pathlib.Path.home() / f".cargo/bin/cargo-tauri{exe_suffix}")
     if not pathlib.Path(cargo_tauri).exists():
         raise SystemExit("缺少 cargo-tauri（cargo install tauri-cli）")
-    run([cargo_tauri, "build", "--bundles", "app"], LOGS / "build-app.log", cwd=ROOT / "apps/desktop/src-tauri")
+    bundle_target = "nsis" if IS_WINDOWS else "app"
+    run(
+        [cargo_tauri, "build", "--bundles", bundle_target],
+        LOGS / "build-app.log",
+        cwd=ROOT / "apps/desktop/src-tauri",
+    )
 
 
 def _stage_record(fingerprint: dict, sha256: str | None) -> dict:
     return {
         "source": fingerprint,
         "sha256": sha256,
-        "built_at": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "built_at": dt.datetime.now(dt.UTC).isoformat().replace("+00:00", "Z"),
     }
 
 
@@ -214,10 +253,8 @@ def write_provenance(
     skip_ai_runtime: bool,
     skip_sidecar: bool,
     skip_app: bool,
+    bundle_models: bool,
 ) -> dict:
-    app_sidecar = APP / "Contents/Resources/coscience-sidecar/coscience-sidecar"
-    app_runtime = APP / "Contents/Resources/coscience-ai-runtime" / ai_runtime_binary(ROOT).name
-    gui = APP / "Contents/MacOS/coscience-desktop"
     sidecar_sha = sha256_artifact(SIDECAR.parent) if SIDECAR.exists() else None
     if skip_ai_runtime:
         runtime_stage = previous["ai_runtime"]  # validated before this call
@@ -231,19 +268,38 @@ def write_provenance(
         sidecar_stage = _stage_record(sidecar_fingerprint, sidecar_sha)
     if skip_app:
         app_stage = previous["app"]  # validated before this call
-    else:
+    elif IS_WINDOWS:
+        gui = ROOT / "apps/desktop/src-tauri/target/release/coscience-desktop.exe"
+        installer = find_windows_installer()
         app_stage = {
             "source": app_fingerprint,
+            "platform": "windows",
+            "sidecar_sha256": sidecar_sha,
+            "ai_runtime_sha256": sha256_artifact(ai_runtime_dir(ROOT)) if ai_runtime_dir(ROOT).is_dir() else None,
+            "gui_sha256": sha256_file(gui) if gui.exists() else None,
+            "installer_path": installer.relative_to(ROOT).as_posix() if installer else None,
+            "installer_sha256": sha256_file(installer) if installer else None,
+            "installer_size_bytes": installer.stat().st_size if installer else None,
+            "built_at": dt.datetime.now(dt.UTC).isoformat().replace("+00:00", "Z"),
+        }
+    else:
+        app_sidecar = APP / "Contents/Resources/coscience-sidecar/coscience-sidecar"
+        app_runtime = APP / "Contents/Resources/coscience-ai-runtime" / ai_runtime_binary(ROOT).name
+        gui = APP / "Contents/MacOS/coscience-desktop"
+        app_stage = {
+            "source": app_fingerprint,
+            "platform": "macos",
             "sidecar_sha256": sha256_artifact(app_sidecar.parent) if app_sidecar.exists() else None,
             "ai_runtime_sha256": sha256_artifact(app_runtime.parent) if app_runtime.exists() else None,
             "gui_sha256": sha256_file(gui) if gui.exists() else None,
-            "built_at": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+            "built_at": dt.datetime.now(dt.UTC).isoformat().replace("+00:00", "Z"),
         }
     model_dir = ROOT / "server/runtime/models"
-    model_assets = hash_tree(model_dir, ROOT) if model_dir.exists() else None
+    model_assets = hash_tree(model_dir, ROOT) if (bundle_models and model_dir.exists()) else None
     record = {
-        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "generated_at": dt.datetime.now(dt.UTC).isoformat().replace("+00:00", "Z"),
         "build_complete": True,
+        "models_bundled": bundle_models,
         "model_assets": model_assets,
         "source": app_fingerprint,
         "ai_runtime": runtime_stage,
@@ -267,7 +323,14 @@ def main() -> int:
     parser.add_argument("--skip-sidecar", action="store_true")
     parser.add_argument("--skip-app", action="store_true")
     parser.add_argument("--provenance-only", action="store_true")
+    parser.add_argument(
+        "--bundle-models",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Bundle server/runtime/models into sidecar (default: enabled on macOS, disabled on Windows)",
+    )
     args = parser.parse_args()
+    bundle_models = (not IS_WINDOWS) if args.bundle_models is None else bool(args.bundle_models)
     if args.provenance_only:
         print("--provenance-only 不能生成构建记录；请运行完整构建或只做 verify_bundle", file=sys.stderr)
         return 2
@@ -276,7 +339,7 @@ def main() -> int:
         return 2
 
     provenance_path = ARTIFACTS / "build-provenance.json"
-    previous = json.loads(provenance_path.read_text()) if provenance_path.exists() else None
+    previous = json.loads(provenance_path.read_text(encoding="utf-8")) if provenance_path.exists() else None
     ai_runtime_fingerprint = compute_fingerprint(ROOT, AI_RUNTIME_GLOBS)
     sidecar_fingerprint = compute_fingerprint(ROOT, SIDECAR_GLOBS)
     app_fingerprint = compute_fingerprint(ROOT)
@@ -307,21 +370,22 @@ def main() -> int:
             return 2
     if args.skip_app:
         if previous is None:
-            print("不能跳过 .app：缺少上一次构建记录", file=sys.stderr)
+            print("不能跳过打包：缺少上一次构建记录", file=sys.stderr)
             return 2
         problem = stage_reuse_problem(previous, "app", app_fingerprint["fingerprint"], None)
         if problem:
-            print(f"不能跳过 .app：{problem}", file=sys.stderr)
+            print(f"不能跳过打包：{problem}", file=sys.stderr)
             return 2
-        if previous["app"].get("sidecar_sha256") != (sha256_artifact(app_sidecar.parent) if app_sidecar.exists() else None):
-            print("不能跳过 .app：内置 sidecar 与记录不一致", file=sys.stderr)
-            return 2
-        bundled_runtime_sha = sha256_artifact(app_runtime.parent) if app_runtime.exists() else None
-        if not previous["app"].get("ai_runtime_sha256") or previous["app"].get("ai_runtime_sha256") != bundled_runtime_sha:
-            print("不能跳过 .app：内置 AI runtime 与记录不一致（需要重新打包）", file=sys.stderr)
-            return 2
+        if not IS_WINDOWS:
+            if previous["app"].get("sidecar_sha256") != (sha256_artifact(app_sidecar.parent) if app_sidecar.exists() else None):
+                print("不能跳过 .app：内置 sidecar 与记录不一致", file=sys.stderr)
+                return 2
+            bundled_runtime_sha = sha256_artifact(app_runtime.parent) if app_runtime.exists() else None
+            if not previous["app"].get("ai_runtime_sha256") or previous["app"].get("ai_runtime_sha256") != bundled_runtime_sha:
+                print("不能跳过 .app：内置 AI runtime 与记录不一致（需要重新打包）", file=sys.stderr)
+                return 2
 
-    # Build order is fixed by design §11.4: runtime -> sidecar -> .app.
+    # Build order is fixed by design §11.4: runtime -> sidecar -> .app / installer.
     runtime_stage: dict | None = None
     runtime_signing: dict | None = None
     if not args.skip_ai_runtime:
@@ -334,7 +398,7 @@ def main() -> int:
             print("AI runtime 产物的源码指纹与当前源码不一致", file=sys.stderr)
             return 2
     if not args.skip_sidecar:
-        build_sidecar()
+        build_sidecar(bundle_models=bundle_models)
     if not args.skip_app:
         build_app()
 
@@ -347,6 +411,7 @@ def main() -> int:
         skip_ai_runtime=args.skip_ai_runtime,
         skip_sidecar=args.skip_sidecar,
         skip_app=args.skip_app,
+        bundle_models=bundle_models,
     )
     print(
         json.dumps(

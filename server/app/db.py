@@ -73,7 +73,7 @@ def run_migrations(database_url: str) -> None:
 
     root = resource_root()
     config = Config(str(root / "alembic.ini"))
-    config.set_main_option("script_location", str(root / "alembic"))
+    config.set_main_option("script_location", str(root / "alembic").replace("%", "%%"))
     config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
     command.upgrade(config, "head")
 

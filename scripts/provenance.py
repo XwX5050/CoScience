@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import pathlib
-from typing import Iterable
+import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SIDECAR_GLOBS = [
@@ -40,6 +40,8 @@ INCLUDE_GLOBS = [
     "apps/desktop/src-tauri/Cargo.toml",
     "apps/desktop/src-tauri/Cargo.lock",
     "apps/desktop/src-tauri/tauri.conf.json",
+    "apps/desktop/src-tauri/capabilities/**/*.json",
+    "apps/desktop/src-tauri/windows/**/*",
     "apps/desktop/src-tauri/src/**/*.rs",
     "apps/web/package.json",
     "apps/web/src/**/*.{ts,tsx,css}",
@@ -50,8 +52,12 @@ INCLUDE_GLOBS = [
 EXCLUDE_PARTS = {"__pycache__", ".pyc", "node_modules", "target", "dist", ".coscience"}
 
 
+def sidecar_binary_name() -> str:
+    return "coscience-sidecar.exe" if sys.platform == "win32" else "coscience-sidecar"
+
+
 def _relative(path: pathlib.Path, root: pathlib.Path = ROOT) -> str:
-    return str(path.relative_to(root))
+    return path.relative_to(root).as_posix()
 
 
 def collect_files(root: pathlib.Path = ROOT, globs: list[str] | None = None) -> list[pathlib.Path]:
@@ -78,7 +84,7 @@ def sha256_artifact(path: pathlib.Path) -> str:
     if not path.is_dir():
         raise FileNotFoundError(path)
     entries = [
-        {"path": str(child.relative_to(path)), "sha256": sha256_file(child)}
+        {"path": child.relative_to(path).as_posix(), "sha256": sha256_file(child)}
         for child in sorted(path.rglob("*"))
         if child.is_file()
     ]
@@ -260,7 +266,7 @@ def verify_fingerprint(root: pathlib.Path = ROOT, provenance_path: pathlib.Path 
             current_model = hash_tree(recorded_path, root)
             if current_model["sha256"] != model_record.get("sha256"):
                 problems.append("模型资产指纹与构建记录不一致（模型文件被删除或替换）")
-    elif model_dir.exists():
+    elif record.get("models_bundled", True) and model_dir.exists():
         problems.append("构建记录缺少模型资产指纹")
     if app_record.get("source", {}).get("fingerprint") != current["fingerprint"]:
         problems.append("应用源码指纹与构建记录不一致（源码变化但 .app 未重建）")

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pathlib
 import sys
@@ -13,30 +14,66 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 if not getattr(sys, "frozen", False):
     sys.path.insert(0, str(ROOT / "server"))
 
-if "MINERU_HOME" not in os.environ:
-    resource_root = pathlib.Path(getattr(sys, "_MEIPASS", ROOT / "server"))
-    os.environ["MINERU_HOME"] = str(resource_root / "runtime" / "models" / "mineru")
-os.environ.setdefault("MINERU_MODEL_SOURCE", "local")
-os.environ.setdefault("MINERU_TELEMETRY_DISABLED", "1")
-
-import uvicorn  # noqa: E402
-
-from app.config import Settings  # noqa: E402
-from app.main import create_app  # noqa: E402
+from app.runtime_models import (  # noqa: E402
+    configure_mineru_env,
+    default_models_dir,
+    default_user_data_dir,
+    download_models,
+)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="CoScience backend sidecar & model manager")
     parser.add_argument("--port", type=int, default=int(os.environ.get("COSCIENCE_PORT", "8765")))
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--mode", default=os.environ.get("COSCIENCE_MODE", "mock"), choices=["mock", "replay", "live"])
     parser.add_argument("--data-dir", default=os.environ.get("COSCIENCE_DATA_DIR"))
+    parser.add_argument(
+        "--download-models",
+        action="store_true",
+        help="Download MinerU and embedding models via China mirrors (or global) and exit",
+    )
+    parser.add_argument("--models-dir", default=os.environ.get("COSCIENCE_MODELS_DIR"))
+    parser.add_argument("--mirror", default="cn", choices=["cn", "global"])
+    parser.add_argument("--skip-embedding", action="store_true")
+    parser.add_argument("--skip-mineru", action="store_true")
     args = parser.parse_args()
-    overrides: dict[str, object] = {"port": args.port, "mode": args.mode}
+
+    resolved_data_dir: pathlib.Path | None = None
     if args.data_dir:
-        overrides["data_dir"] = pathlib.Path(args.data_dir).expanduser()
+        resolved_data_dir = pathlib.Path(args.data_dir).expanduser()
     elif getattr(sys, "frozen", False):
-        overrides["data_dir"] = pathlib.Path.home() / "Library/Application Support/CoScience"
+        resolved_data_dir = default_user_data_dir()
+
+    if args.download_models:
+        target_dir = (
+            pathlib.Path(args.models_dir).expanduser()
+            if args.models_dir
+            else default_models_dir(resolved_data_dir)
+        )
+        try:
+            manifest = download_models(
+                target_dir,
+                mirror=args.mirror,
+                skip_embedding=args.skip_embedding,
+                skip_mineru=args.skip_mineru,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"模型下载失败：{exc}", file=sys.stderr, flush=True)
+            raise SystemExit(1) from exc
+        print(json.dumps(manifest, ensure_ascii=False), flush=True)
+        return
+
+    configure_mineru_env(resolved_data_dir)
+
+    import uvicorn
+
+    from app.config import Settings
+    from app.main import create_app
+
+    overrides: dict[str, object] = {"port": args.port, "mode": args.mode}
+    if resolved_data_dir is not None:
+        overrides["data_dir"] = resolved_data_dir
     settings = Settings(**overrides)  # type: ignore[arg-type]
     uvicorn.run(create_app(settings), host=args.host, port=settings.port, log_level="info")
 

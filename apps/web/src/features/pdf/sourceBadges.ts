@@ -29,12 +29,12 @@ const PAGE_SOURCE_BADGES: Record<string, PageSourceBadge> = {
   },
   unavailable: {
     label: "本页不可用",
-    title: "该页没有可提取的文本层，请阅读右侧原始 PDF。",
+    title: "该页没有可提取的文本层，请切换到原文视图。",
     tone: "unavailable",
   },
 };
 
-export const UNAVAILABLE_PAGE_MESSAGE = "该页没有可提取的文本层，请阅读右侧原始 PDF。";
+export const UNAVAILABLE_PAGE_MESSAGE = "该页没有可提取的文本层，请切换到原文视图。";
 
 export function pageSourceBadge(textSource: string | null | undefined): PageSourceBadge | null {
   if (!textSource) return null;

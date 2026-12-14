@@ -529,6 +529,8 @@ def _validate_archive(payload: dict[str, Any]) -> dict[str, Any]:
 
     conversations: list[dict[str, Any]] = []
     conversation_ids: set[str] = set()
+    side_chat_documents: set[str] = set()
+    side_chat_ids: set[str] = set()
     for index, raw in enumerate(
         _list(payload.get("conversations"), "conversations", maximum=MAX_SECTION_ITEMS["conversations"])
     ):
@@ -536,9 +538,29 @@ def _validate_archive(payload: dict[str, Any]) -> dict[str, Any]:
         conversation_id = _id(item.get("id"), f"conversations[{index}].id")
         if conversation_id in conversation_ids:
             _fail("归档中存在重复的对话 ID。", detail={"conversation_id": conversation_id})
+        doc_id = item.get("document_id")
+        if doc_id is not None:
+            doc_id = _id(doc_id, f"conversations[{index}].document_id")
+            if doc_id not in document_ids:
+                _fail(
+                    "侧聊会话引用了归档中不存在的论文。",
+                    detail={"conversation_id": conversation_id, "document_id": doc_id},
+                )
+            if doc_id in side_chat_documents:
+                _fail(
+                    "归档中同一篇论文存在多个侧聊会话。",
+                    detail={"conversation_id": conversation_id, "document_id": doc_id},
+                )
+            side_chat_documents.add(doc_id)
+            side_chat_ids.add(conversation_id)
         parent_id = item.get("parent_id")
         if parent_id is not None:
             parent_id = _id(parent_id, f"conversations[{index}].parent_id")
+        if doc_id is not None and parent_id is not None:
+            _fail(
+                "侧聊会话不允许存在父分支关系。",
+                detail={"conversation_id": conversation_id, "parent_id": parent_id},
+            )
         fork_from = item.get("fork_from_message_id")
         if fork_from is not None:
             fork_from = _id(fork_from, f"conversations[{index}].fork_from_message_id")
@@ -546,6 +568,7 @@ def _validate_archive(payload: dict[str, Any]) -> dict[str, Any]:
         conversations.append(
             {
                 "id": conversation_id,
+                "document_id": doc_id,
                 "title": _text(item.get("title"), f"conversations[{index}].title", max_len=2000),
                 "parent_id": parent_id,
                 "fork_from_message_id": fork_from,
@@ -556,6 +579,12 @@ def _validate_archive(payload: dict[str, Any]) -> dict[str, Any]:
             }
         )
         conversation_ids.add(conversation_id)
+    for item in conversations:
+        if item["parent_id"] is not None and item["parent_id"] in side_chat_ids:
+            _fail(
+                "侧聊会话不允许被分支。",
+                detail={"conversation_id": item["id"], "parent_id": item["parent_id"]},
+            )
 
     messages: list[dict[str, Any]] = []
     message_ids: set[str] = set()
@@ -1249,14 +1278,17 @@ def _insert_validated(
         session.add(Question(**item, project_id=project.id))
     depths = _conversation_depths(validated["conversations"])
     for item in sorted(validated["conversations"], key=lambda row: depths[row["id"]]):
+        doc_id = item.get("document_id")
+        scope = {"project_id": project.id, "kind": "reader_side_chat"} if doc_id else {"project_id": project.id}
         session.add(
             Conversation(
                 id=item["id"],
                 project_id=project.id,
+                document_id=doc_id,
                 parent_id=item["parent_id"],
                 fork_from_message_id=item["fork_from_message_id"],
                 title=item["title"],
-                scope_json={"project_id": project.id},
+                scope_json=scope,
                 created_at=item["created_at"],
                 updated_at=item["updated_at"],
             )

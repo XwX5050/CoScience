@@ -55,8 +55,9 @@ class BuildError(RuntimeError):
 
 
 def run(cmd: list[str], *, cwd: pathlib.Path = ROOT, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-    print(f"$ {' '.join(cmd)}", flush=True)
-    process = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True)
+    resolved_cmd = [shutil.which(cmd[0]) or cmd[0], *cmd[1:]]
+    print(f"$ {' '.join(resolved_cmd)}", flush=True)
+    process = subprocess.run(resolved_cmd, cwd=str(cwd), env=env, capture_output=True, text=True)
     if process.stdout.strip():
         print(process.stdout.rstrip(), flush=True)
     if process.returncode != 0:
@@ -106,11 +107,31 @@ def bun_version() -> str:
 
 
 def self_check(binary: pathlib.Path) -> dict:
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": os.environ.get("HOME", "/tmp"),
-        "NO_PROXY": "127.0.0.1,localhost",
-    }
+    if sys.platform == "win32":
+        env = {
+            name: os.environ[name]
+            for name in (
+                "PATH",
+                "SYSTEMROOT",
+                "WINDIR",
+                "COMSPEC",
+                "TEMP",
+                "TMP",
+                "USERPROFILE",
+                "LOCALAPPDATA",
+                "APPDATA",
+                "PATHEXT",
+            )
+            if name in os.environ
+        }
+        env.setdefault("HOME", env.get("USERPROFILE", str(binary.parent)))
+        env["NO_PROXY"] = "127.0.0.1,localhost"
+    else:
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "NO_PROXY": "127.0.0.1,localhost",
+        }
     for name in list(env):
         if name.startswith("COSCIENCE_"):
             env.pop(name)
@@ -208,7 +229,7 @@ def build(
         "size_bytes": binary.stat().st_size,
         "source_fingerprint": fingerprint["fingerprint"],
         "source_file_count": fingerprint["file_count"],
-        "built_at": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "built_at": dt.datetime.now(dt.UTC).isoformat().replace("+00:00", "Z"),
         "self_check": check,
     }
     (output_dir / "build.json").write_text(json.dumps(build_record, ensure_ascii=False, indent=2), encoding="utf-8")

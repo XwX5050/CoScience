@@ -76,19 +76,26 @@ test.describe.serial("连续阅读器", () => {
     await expect(first.locator(".pdf-text-layer span").first()).toBeVisible({ timeout: 60_000 });
     expect(await first.locator(".pdf-text-layer span").count()).toBeGreaterThan(20);
 
-    const fitZoom = Number(await page.getByLabel("页面缩放").inputValue());
-    expect(fitZoom).toBeGreaterThan(1);
+    const fitButton = page.getByRole("button", { name: "适应宽度" });
+    await expect(fitButton).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByLabel("页面缩放")).toHaveCount(0);
+    const fitPercent = Number.parseInt((await page.getByTestId("reader-zoom-percent").textContent()) ?? "0", 10);
+    expect(fitPercent).toBeGreaterThan(100);
     const viewerWidth = await page.locator(".reader-viewer").evaluate((element) => element.clientWidth);
     const horizontalPadding = await page.locator(".reader-viewer").evaluate((element) => {
       const style = getComputedStyle(element);
       return Number.parseFloat(style.paddingLeft) + Number.parseFloat(style.paddingRight);
     });
+    const expectedFitWidth = Math.min(viewerWidth - horizontalPadding, 1100);
     const fitWidth = await first.locator("canvas").evaluate((element) => Number.parseFloat(getComputedStyle(element).width));
-    expect(Math.abs(fitWidth - (viewerWidth - horizontalPadding))).toBeLessThanOrEqual(3);
+    expect(Math.abs(fitWidth - expectedFitWidth)).toBeLessThanOrEqual(3);
     expect(await page.locator(".reader-viewer").evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
     await page.screenshot({ path: path.join(shots, "original.png") });
 
     const widthBefore = fitWidth;
+    await fitButton.click();
+    await expect(fitButton).toHaveAttribute("aria-pressed", "false");
+    await expect(page.getByLabel("页面缩放")).toBeVisible();
     await page.getByLabel("页面缩放").evaluate((element) => {
       const input = element as HTMLInputElement;
       const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
@@ -105,12 +112,30 @@ test.describe.serial("连续阅读器", () => {
     await page.getByRole("button", { name: "上一页" }).click();
     await expect(page).toHaveURL(/page=0/);
     await first.scrollIntoViewIfNeeded();
+    await expect(first.locator(".pdf-text-layer span").first()).toBeVisible({ timeout: 60_000 });
+    await page.waitForTimeout(250);
 
+    const viewerBox = await page.locator(".reader-viewer").boundingBox();
+    expect(viewerBox).not.toBeNull();
     const spans = first.locator(".pdf-text-layer span");
     const boxes = [];
-    for (let index = 0; index < Math.min(14, await spans.count()); index += 1) {
-      const box = await spans.nth(index).boundingBox();
-      if (box && box.width > 0 && box.height > 0 && box.y > 0) boxes.push(box);
+    for (let index = 0; index < Math.min(40, await spans.count()); index += 1) {
+      const span = spans.nth(index);
+      const text = ((await span.textContent()) ?? "").trim();
+      if (text.length < 2) continue;
+      const box = await span.boundingBox();
+      if (
+        box &&
+        box.width > 12 &&
+        box.height > 4 &&
+        box.y >= viewerBox!.y + 4 &&
+        box.y + box.height <= viewerBox!.y + viewerBox!.height - 4 &&
+        box.x >= viewerBox!.x + 4 &&
+        box.x + box.width <= viewerBox!.x + viewerBox!.width - 4
+      ) {
+        boxes.push(box);
+        if (boxes.length >= 6) break;
+      }
     }
     expect(boxes.length).toBeGreaterThan(2);
     const start = boxes[0];
@@ -119,7 +144,7 @@ test.describe.serial("连续阅读器", () => {
     await page.mouse.down();
     await page.mouse.move(end.x + Math.max(2, end.width - 2), end.y + end.height / 2, { steps: 12 });
     await page.mouse.up();
-    expect((await page.evaluate(() => window.getSelection()?.toString() ?? "")).trim().length).toBeGreaterThan(10);
+    await expect.poll(() => page.evaluate(() => (window.getSelection()?.toString() ?? "").trim().length)).toBeGreaterThan(10);
     await page.screenshot({ path: path.join(shots, "selection.png") });
     await page.keyboard.press(process.platform === "darwin" ? "Meta+C" : "Control+C");
     expect((await page.evaluate(async () => navigator.clipboard.readText())).length).toBeGreaterThan(10);
@@ -129,29 +154,31 @@ test.describe.serial("连续阅读器", () => {
     await expect(page.getByTestId("evidence-highlight")).toBeVisible({ timeout: 60_000 });
     await page.screenshot({ path: path.join(shots, "evidence.png") });
 
-    const reflowButton = page.getByRole("button", { name: /重排（辅助）/ });
+    const originalBtn = page.getByRole("button", { name: "原文", exact: true });
+    const reflowButton = page.getByRole("button", { name: "重排", exact: true });
     await reflowButton.click();
-    const dialog = page.getByRole("dialog", { name: /重排（辅助，非原文）/ });
-    await expect(dialog).toBeVisible();
-    await expect(dialog.locator("[data-reflow-page]").first()).toBeVisible();
-    const reflowBody = dialog.locator(".reader-reflow-body");
-    await reflowBody.evaluate((element) => {
+    await expect(reflowButton).toHaveAttribute("aria-pressed", "true");
+    await expect(originalBtn).toHaveAttribute("aria-pressed", "false");
+    await expect(page).toHaveURL(/view=reflow/);
+    await expect(page.locator("dialog")).toHaveCount(0);
+    const reflowView = page.locator('[aria-label="重排视图"]');
+    await expect(reflowView).toBeVisible();
+    await expect(reflowView.locator("[data-reflow-page]").first()).toBeVisible();
+    await reflowView.evaluate((element) => {
       element.scrollTop = element.scrollHeight;
     });
-    await expect(dialog.locator('[data-reflow-page="5"] .reader-paragraph').first()).toBeVisible({ timeout: 60_000 });
+    await expect(reflowView.locator('[data-reflow-page="5"] .reader-paragraph').first()).toBeVisible({ timeout: 60_000 });
     await page.screenshot({ path: path.join(shots, "reflow.png") });
     await page.keyboard.press("Escape");
-    await expect(dialog).toHaveCount(0);
-    await expect(reflowButton).toBeFocused();
+    await expect(reflowView).toBeVisible();
+    await expect(reflowButton).toHaveAttribute("aria-pressed", "true");
 
-    await reflowButton.click();
-    await expect(dialog).toBeVisible();
-    await page.getByRole("button", { name: "关闭重排" }).click();
-    await expect(dialog).toHaveCount(0);
-    await expect(reflowButton).toBeFocused();
+    await originalBtn.click();
+    await expect(originalBtn).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator('[data-view="original"]')).toBeVisible();
   });
 
-  test("侧聊加宽后批注重算 fit，手动缩放不被覆盖", async ({ page }) => {
+  test("1440 fit-width、缩略图弹窗与手动缩放视口切换不被覆盖", async ({ page }) => {
     const api = await authedRequest();
     try {
       const created = await api.post(`/api/v1/documents/${documentId}/annotations`, {
@@ -179,17 +206,21 @@ test.describe.serial("连续阅读器", () => {
 
     const expectedFit = () =>
       page.evaluate((pageIndex) => {
-        const viewer = document.querySelector(".reader-viewer")!;
+        const viewerEl = document.querySelector(".reader-viewer")!;
         const container = document.querySelector(`[data-page-index="${pageIndex}"]`) as HTMLElement | null;
         const row = container?.closest(".pdf-page-row") ?? null;
-        const style = getComputedStyle(viewer);
+        const style = getComputedStyle(viewerEl);
         const padding = Number.parseFloat(style.paddingLeft) + Number.parseFloat(style.paddingRight);
-        const available = viewer.clientWidth - padding;
+        const available = viewerEl.clientWidth - padding;
         const stacked = row ? getComputedStyle(row).flexDirection === "column" : false;
-        const gutter = stacked ? 0 : (row?.querySelector(".pdf-margin-gutter")?.getBoundingClientRect().width ?? 0) + 22;
+        const gutterEl = row?.querySelector(".pdf-margin-gutter") as HTMLElement | null;
+        const gutter =
+          stacked || !gutterEl
+            ? 0
+            : gutterEl.getBoundingClientRect().width + Number.parseFloat(getComputedStyle(gutterEl).marginLeft);
         return {
           available,
-          expected: available - gutter,
+          expected: Math.min(available - gutter, 1100),
           actual: container ? Number.parseFloat(getComputedStyle(container.querySelector("canvas")!).width) : 0,
         };
       }, evidencePage);
@@ -197,18 +228,17 @@ test.describe.serial("连续阅读器", () => {
     const before = await expectedFit();
     expect(Math.abs(before.actual - before.expected)).toBeLessThanOrEqual(3);
 
-    await page.getByRole("button", { name: "加宽侧边聊天" }).click();
-    await expect(page.getByRole("button", { name: "恢复标准宽度" })).toBeVisible();
-    await expect
-      .poll(async () => viewer.evaluate((element) => element.scrollWidth - element.clientWidth))
-      .toBeLessThanOrEqual(1);
-    await expect
-      .poll(async () => {
-        const afterFit = await expectedFit();
-        return Math.abs(afterFit.actual - afterFit.expected) <= 3 && afterFit.actual > 0;
-      })
-      .toBe(true);
+    // Thumbnails modal dialog opens and Escape restores focus
+    const thumbBtn = page.getByRole("button", { name: "页面缩略图" });
+    await thumbBtn.click();
+    const thumbsDialog = page.getByRole("dialog", { name: "页面缩略图" });
+    await expect(thumbsDialog).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(thumbsDialog).toHaveCount(0);
+    await expect(thumbBtn).toBeFocused();
 
+    // Switch to manual zoom, resize viewport, ensure manual zoom is preserved
+    await page.getByRole("button", { name: "适应宽度" }).click();
     await page.getByLabel("页面缩放").evaluate((element) => {
       const input = element as HTMLInputElement;
       const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
@@ -217,7 +247,9 @@ test.describe.serial("连续阅读器", () => {
     });
     await expect.poll(() => page.getByLabel("页面缩放").inputValue()).toBe("2");
 
-    await page.getByRole("button", { name: "恢复标准宽度" }).click();
+    await page.setViewportSize({ width: 1200, height: 900 });
+    await page.waitForTimeout(300);
+    await page.setViewportSize({ width: 1440, height: 900 });
     await page.waitForTimeout(300);
     expect(await page.getByLabel("页面缩放").inputValue()).toBe("2");
   });

@@ -359,7 +359,15 @@ export interface Annotation {
   comment: string;
   quote: string;
   created_at: string | null;
-  locator?: { page_index?: number; block_id?: string; evidence_ids?: string[] };
+  locator?: { page_index?: number; block_id?: string; evidence_ids?: string[]; rects?: number[][] };
+}
+
+export interface SideConversationResponse {
+  id: string;
+  project_id: string | null;
+  document_id: string;
+  title: string;
+  created: boolean;
 }
 
 export interface PagePayload {

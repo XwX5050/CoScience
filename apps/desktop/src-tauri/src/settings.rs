@@ -271,7 +271,11 @@ pub fn resolve_headers(source: &str) -> Result<BTreeMap<String, String>, String>
             let value = substitute(&value, "env", |name| std::env::var(name).unwrap_or_default());
             let value = substitute(&value, "file", |path| {
                 let expanded = if let Some(rest) = path.strip_prefix("~/") {
-                    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(rest)
+                    std::env::var_os("HOME")
+                        .or_else(|| std::env::var_os("USERPROFILE"))
+                        .map(PathBuf::from)
+                        .unwrap_or_default()
+                        .join(rest)
                 } else {
                     PathBuf::from(path)
                 };
@@ -384,7 +388,11 @@ mod tests {
         let secret = temp_file("header-secret");
         std::fs::write(&secret, "file-token\n").unwrap();
         std::env::set_var("COSCIENCE_TEST_TEAM", "research");
-        let source = format!(r#"{{"X-Team":"{{env:COSCIENCE_TEST_TEAM}}","X-Token":"{{file:{}}}"}}"#, secret.display());
+        let source = serde_json::json!({
+            "X-Team": "{env:COSCIENCE_TEST_TEAM}",
+            "X-Token": format!("{{file:{}}}", secret.display()),
+        })
+        .to_string();
         let headers = resolve_headers(&source).unwrap();
         assert_eq!(headers.get("X-Team").map(String::as_str), Some("research"));
         assert_eq!(headers.get("X-Token").map(String::as_str), Some("file-token"));

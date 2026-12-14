@@ -143,29 +143,45 @@ afterEach(() => {
 });
 
 describe("原文优先阅读器", () => {
-  it("默认原文页，重排在辅助抽屉并可键盘关闭", async () => {
+  it("默认原文页，重排作为同级视图并用 aria-pressed 切换", async () => {
     renderReader();
     await waitFor(() => expect(document.querySelector('[data-view="original"]')).not.toBeNull());
     expect(screen.queryByText("RESEARCH ARTICLE")).toBeNull();
     await screen.findByLabelText("PDF 第 1 页");
     expect(await screen.findByLabelText("PDF 第 2 页")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "重排（辅助）" }));
-    const dialog = await screen.findByRole("dialog", { name: /重排（辅助，非原文）/ });
-    expect(dialog).toBeInTheDocument();
+    const originalBtn = screen.getByRole("button", { name: "原文" });
+    const reflowBtn = screen.getByRole("button", { name: "重排" });
+    expect(originalBtn).toHaveAttribute("aria-pressed", "true");
+    expect(reflowBtn).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.click(reflowBtn);
+    await waitFor(() => expect(reflowBtn).toHaveAttribute("aria-pressed", "true"));
+    expect(document.querySelector('[data-view="reflow"]')).not.toBeNull();
+    expect(document.querySelector('[data-view="original"]')).toBeNull();
+    expect(document.querySelector("dialog")).toBeNull();
     expect((await screen.findAllByText("Participants were 96 children.")).length).toBeGreaterThan(0);
-    fireEvent.keyDown(dialog, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: /重排（辅助，非原文）/ })).toBeNull());
+
+    // Escape in reflow view does not close or leave reflow view
+    fireEvent.keyDown(document.querySelector('[data-view="reflow"]')!, { key: "Escape" });
+    expect(document.querySelector('[data-view="reflow"]')).not.toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "原文" }));
+    await waitFor(() => expect(document.querySelector('[data-view="original"]')).not.toBeNull());
   });
 
-  it("上一页/下一页与 fit-width 缩放可用", async () => {
+  it("上一页/下一页与 fit-width / manual 缩放可用", async () => {
     renderReader();
     await screen.findByLabelText("PDF 第 1 页");
     fireEvent.click(screen.getByRole("button", { name: "下一页" }));
     await screen.findByText("第 2 / 2 页");
     expect(new URLSearchParams(screen.getByTestId("location-search").textContent ?? "").get("page")).toBe("1");
+    expect(screen.getByRole("button", { name: "适应宽度" })).toHaveAttribute("aria-pressed", "true");
+    expect(Number.parseInt(screen.getByTestId("reader-zoom-percent").textContent ?? "0", 10)).toBeGreaterThan(100);
+
+    fireEvent.click(screen.getByRole("button", { name: "适应宽度" }));
     const slider = screen.getByLabelText("页面缩放") as HTMLInputElement;
-    await waitFor(() => expect(Number(slider.value)).toBeGreaterThan(1));
+    expect(Number(slider.value)).toBeGreaterThan(1);
     fireEvent.click(screen.getByRole("button", { name: "上一页" }));
     await screen.findByText("第 1 / 2 页");
   });
@@ -232,43 +248,35 @@ describe("原文优先阅读器", () => {
     expect(screen.getByLabelText("批注 1")).toHaveTextContent("1");
     expect(screen.getByText("基于旧解析")).toBeInTheDocument();
     expect(document.querySelector(".pdf-margin-gutter")).not.toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "第 1 页" }));
+    fireEvent.click(screen.getByRole("button", { name: "关联证据" }));
     await screen.findByText("第 1 / 2 页");
   });
 
-  it("右侧栏为侧边聊天并支持直接提问与收起重开", async () => {
+  it("点击侧聊按钮以 _blank 打开独立标签，不改变主会话", async () => {
+    const openSpy = vi.spyOn(window, "open").mockReturnValue({ closed: false, opener: window, focus: vi.fn() } as unknown as Window);
     renderReader("/p/prj/pdf/doc_1?page=0");
     await screen.findByLabelText("PDF 第 1 页");
-    expect(screen.getByRole("complementary", { name: "侧边聊天" })).toBeInTheDocument();
-
-    const input = screen.getByLabelText("向当前文献提问");
-    fireEvent.change(input, { target: { value: "这篇论文的样本量是多少？" } });
-    fireEvent.click(screen.getByRole("button", { name: "发送" }));
-    await waitFor(() =>
-      expect(chatMock.ask).toHaveBeenCalledWith("这篇论文的样本量是多少？", {
-        projectId: "prj",
-        scope: undefined,
-      }),
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "收起侧边聊天" }));
     expect(screen.queryByRole("complementary", { name: "侧边聊天" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "打开侧边聊天" }));
-    expect(screen.getByRole("complementary", { name: "侧边聊天" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "打开侧聊窗口" }));
+    await waitFor(() =>
+      expect(openSpy).toHaveBeenCalledWith(`${window.location.origin}/?side-chat=1&document=doc_1`, "_blank"),
+    );
+    expect(chatMock.ask).not.toHaveBeenCalled();
   });
 
-  it("支持切换到缩略图标签并点击跳转页面", async () => {
+  it("支持打开缩略图模态对话框并点击跳转页面", async () => {
     renderReader("/p/prj/pdf/doc_1?page=0");
     await screen.findByLabelText("PDF 第 1 页");
 
-    fireEvent.click(screen.getByRole("tab", { name: "缩略图" }));
-    expect(screen.getByRole("complementary", { name: "页面缩略图" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "页面缩略图" }));
+    expect(await screen.findByRole("dialog", { name: "页面缩略图" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "跳转到第 1 页" })).toHaveAttribute("aria-current", "page");
     fireEvent.click(screen.getByRole("button", { name: "跳转到第 2 页" }));
     expect(await screen.findByText("第 2 / 2 页")).toBeInTheDocument();
   });
 
-  it("原生选区菜单使用真实坐标并保存 block_id/evidence_ids", async () => {
+  it("原生选区菜单支持无证据选区加批注并保存 rects", async () => {
     renderReader("/p/prj/pdf/doc_1?page=0");
     await screen.findByLabelText("PDF 第 1 页");
     const pageElement = document.querySelector<HTMLElement>('[data-page-index="0"]')!;
@@ -299,7 +307,12 @@ describe("原文优先阅读器", () => {
         expect.objectContaining({
           evidence_id: "ev_0",
           quote: "Participants",
-          locator: { page_index: 0, block_id: "blk_0", evidence_ids: ["ev_0"] },
+          locator: expect.objectContaining({
+            page_index: 0,
+            block_id: "blk_0",
+            evidence_ids: ["ev_0"],
+            rects: expect.any(Array),
+          }),
         }),
       ),
     );

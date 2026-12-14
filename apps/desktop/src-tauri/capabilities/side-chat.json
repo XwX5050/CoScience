@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "side-chat",
+  "description": "CoScience 独立侧聊窗口最小权限：仅本地 sidecar 通信与关闭当前侧聊窗口",
+  "windows": ["side-chat-*"],
+  "permissions": ["core:default", "core:window:allow-close"]
+}

@@ -1,0 +1,170 @@
+name: Build Windows Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_tests:
+        description: "Skip pre-build unit/lint checks"
+        required: false
+        type: boolean
+        default: false
+
+env:
+  FORCE_COLOR: "0"
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24 & pnpm 10.15.0
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Enable Corepack pnpm
+        shell: pwsh
+        run: |
+          corepack enable
+          corepack prepare pnpm@10.15.0 --activate
+          pnpm --version
+
+      - name: Setup Bun 1.3.14
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri"
+
+      - name: Install cargo-binstall & tauri-cli v2
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install tauri-cli
+        shell: pwsh
+        run: cargo binstall --no-confirm tauri-cli --version "^2"
+
+      - name: Setup uv & Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "server/uv.lock"
+
+      - name: Sync Python backend dependencies
+        shell: pwsh
+        run: |
+          uv sync --directory server --frozen
+          & server\.venv\Scripts\python.exe -m PyInstaller --version
+
+      - name: Install JS workspace dependencies
+        shell: pwsh
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Windows CI test & lint checks
+        if: ${{ !inputs.skip_tests }}
+        shell: pwsh
+        run: |
+          uv run --directory server ruff check app tests
+          uv run --directory server pytest tests/test_runtime_models.py tests/test_reader50_annotations_and_side_chat.py tests/test_userdata_and_exports.py -q
+          pnpm --dir apps/web test
+          pnpm --dir apps/web build
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib
+
+      - name: Build Windows NSIS installer
+        shell: pwsh
+        run: python scripts/build_release.py
+
+      - name: Verify Windows release bundle
+        shell: pwsh
+        run: |
+          python scripts/verify_bundle.py
+          if (Test-Path artifacts/bundle-verification.json) {
+            Get-Content artifacts/bundle-verification.json
+          }
+
+      - name: Smoke-test NSIS silent installation (model download skipped in CI)
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem -Path "apps/desktop/src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if (-not $installer) { throw "NSIS setup installer not found" }
+
+          $smokeDir = Join-Path $env:RUNNER_TEMP "coscience-nsis-smoke"
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+
+          $env:COSCIENCE_SKIP_MODEL_DOWNLOAD = "1"
+          $proc = Start-Process -FilePath $installer.FullName -ArgumentList "/S", "/D=$smokeDir" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "NSIS silent install failed with exit code $($proc.ExitCode)" }
+
+          $expected = @(
+            (Join-Path $smokeDir "coscience-desktop.exe"),
+            (Join-Path $smokeDir "coscience-sidecar\coscience-sidecar.exe"),
+            (Join-Path $smokeDir "coscience-ai-runtime\coscience-ai-runtime.exe"),
+            (Join-Path $smokeDir "download-models.cmd")
+          )
+          foreach ($path in $expected) {
+            if (-not (Test-Path $path)) { throw "Missing installed file: $path" }
+          }
+
+          & (Join-Path $smokeDir "coscience-ai-runtime\coscience-ai-runtime.exe") --self-check
+          if ($LASTEXITCODE -ne 0) { throw "ai-runtime --self-check failed ($LASTEXITCODE)" }
+
+          & (Join-Path $smokeDir "coscience-sidecar\coscience-sidecar.exe") --download-models --help
+          if ($LASTEXITCODE -ne 0) { throw "sidecar --download-models --help failed ($LASTEXITCODE)" }
+
+      - name: Stage Windows release artifacts & SHA256SUMS
+        shell: pwsh
+        run: |
+          python - <<'PY'
+          import hashlib
+          import pathlib
+          import shutil
+
+          out = pathlib.Path("release-windows")
+          if out.exists():
+              shutil.rmtree(out)
+          out.mkdir(parents=True)
+
+          nsis_dir = pathlib.Path("apps/desktop/src-tauri/target/release/bundle/nsis")
+          installers = sorted(nsis_dir.glob("*-setup.exe"), key=lambda p: p.stat().st_mtime, reverse=True)
+          if not installers:
+              raise SystemExit("No NSIS installer found")
+          installer = installers[0]
+          shutil.copy2(installer, out / installer.name)
+          for meta in ("artifacts/build-provenance.json", "artifacts/bundle-verification.json"):
+              src = pathlib.Path(meta)
+              if src.is_file():
+                  shutil.copy2(src, out / src.name)
+
+          digest = hashlib.sha256()
+          with (out / installer.name).open("rb") as fh:
+              for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                  digest.update(chunk)
+          sha_line = f"{digest.hexdigest()}  {installer.name}\n"
+          (out / "SHA256SUMS.txt").write_text(sha_line, encoding="utf-8", newline="\n")
+          print("Staged:", installer.name, (out / installer.name).stat().st_size, "bytes")
+          PY
+
+      - name: Upload CoScience-Windows-Installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CoScience-Windows-Installer
+          path: release-windows/
+          retention-days: 30

@@ -399,7 +399,7 @@ def test_build_release_nested_signs_the_runtime_before_packaging() -> None:
     main_at = source.index("def main() -> int:")
     build_at = source.index("build_ai_runtime_stage()", main_at)
     sign_at = source.index("sign_ai_runtime_dist()", build_at)
-    sidecar_at = source.index("build_sidecar()", sign_at)
+    sidecar_at = source.index("build_sidecar(", sign_at)
     assert build_at < sign_at < sidecar_at
     assert "unsigned_sha256" in source
     assert '["codesign", "--force", "--options", "runtime"' in source
@@ -422,7 +422,7 @@ def test_build_release_builds_the_runtime_before_sidecar_and_app() -> None:
     root = pathlib.Path(__file__).resolve().parents[2]
     source = (root / "scripts/build_release.py").read_text(encoding="utf-8")
     runtime_at = source.index("build_ai_runtime_stage()")
-    sidecar_at = source.index("build_sidecar()", runtime_at)
+    sidecar_at = source.index("build_sidecar(", runtime_at)
     app_at = source.index("build_app()", sidecar_at)
     assert runtime_at < sidecar_at < app_at
     assert '"ai_runtime": runtime_stage' in source
@@ -452,10 +452,10 @@ def test_onedir_sidecar_layout_is_consistent_across_build_bundle_and_verifier() 
     config = json.loads((root / "apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
     assert "--onedir" in build
     assert "--onefile" not in build
-    assert 'ROOT / "dist-sidecar/coscience-sidecar/coscience-sidecar"' in build
-    assert 'ROOT / "dist-sidecar/coscience-sidecar/coscience-sidecar"' in verifier
+    assert 'ROOT / "dist-sidecar/coscience-sidecar" / sidecar_binary_name()' in build
+    assert 'ROOT / "dist-sidecar/coscience-sidecar" / sidecar_binary_name()' in verifier
     assert 'APP / "Contents/Resources/coscience-sidecar/coscience-sidecar"' in verifier
-    assert 'dir.join("coscience-sidecar/coscience-sidecar")' in desktop
+    assert 'dir.join("coscience-sidecar").join(sidecar_executable_name())' in desktop
     assert config["bundle"]["resources"]["../../../dist-sidecar/coscience-sidecar"] == "coscience-sidecar"
 
 

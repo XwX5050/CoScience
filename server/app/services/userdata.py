@@ -27,9 +27,7 @@ from ..models import (
     QuestionLink,
     Revision,
 )
-from ..parsing.pdf import normalize_quote
 from .datetimes import isoformat_utc
-from .evidence import locate_quote
 
 ALLOWED_ANNOTATION_KINDS = {"support", "refute", "question", "definition"}
 ALLOWED_QUESTION_STATUS = {"open", "partial", "resolved"}
@@ -48,57 +46,85 @@ def _require_text(value: Any, message: str) -> str:
     return value
 
 
+def _clean_locator(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise CoScienceError("VALIDATION_FAILED", message="locator 必须是对象。")
+    locator = dict(raw)
+    if "page_index" in locator:
+        page_index = locator.get("page_index")
+        if page_index is None:
+            locator.pop("page_index", None)
+        elif type(page_index) is not int or page_index < 0:
+            raise CoScienceError("VALIDATION_FAILED", message="locator.page_index 必须是非负整数。")
+    if "rects" in locator and locator["rects"] is not None:
+        raw_rects = locator["rects"]
+        if not isinstance(raw_rects, list):
+            raise CoScienceError("VALIDATION_FAILED", message="locator.rects 必须是数组。")
+        cleaned_rects: list[list[float]] = []
+        for item in raw_rects[:64]:
+            if not isinstance(item, (list, tuple)) or len(item) != 4:
+                continue
+            try:
+                x0, y0, x1, y1 = (float(item[0]), float(item[1]), float(item[2]), float(item[3]))
+            except (TypeError, ValueError):
+                continue
+            if 0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0:
+                cleaned_rects.append([round(x0, 6), round(y0, 6), round(x1, 6), round(y1, 6)])
+        locator["rects"] = cleaned_rects
+    return locator
+
+
 def create_annotation(session: Session, project_id: str, document_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     document = session.get(Document, document_id)
     if document is None or document.project_id != project_id:
         raise CoScienceError("NOT_FOUND", scope={"document_id": document_id})
+
     evidence_id = payload.get("evidence_id")
-    if isinstance(evidence_id, str) and not evidence_id.strip():
-        # a blank selector is "no evidence", not an evidence id: free
-        # annotations must remain migratable with the chosen master version
-        evidence_id = None
-    quote = (payload.get("quote") or "").strip()
-    if not evidence_id and quote:
-        # User- or selection-supplied quotes are located deterministically; a
-        # rewritten quote that cannot be uniquely located is rejected.
-        page_index = (payload.get("locator") or {}).get("page_index")
-        located = locate_quote(session, document_id, quote, page_index if isinstance(page_index, int) else None)
-        if located.state in ("exact", "normalized") and located.evidence is not None:
-            evidence_id = located.evidence.id
-        elif located.state == "unlocatable":
-            raise CoScienceError(
-                "EVIDENCE_QUOTE_NOT_FOUND",
-                message="该段引文在本文命中多处，无法唯一定位；请直接选择原文。",
-                scope={"document_id": document_id},
-                detail={"candidates": located.candidates},
-            )
-        else:
-            raise CoScienceError(
-                "EVIDENCE_QUOTE_NOT_FOUND",
-                message="引文无法在本地解析文本中定位，可能已被改写或来自其他版本。",
-                scope={"document_id": document_id},
-            )
+    if evidence_id is not None and not isinstance(evidence_id, str):
+        raise CoScienceError("VALIDATION_FAILED", message="evidence_id 必须是字符串。")
+    if isinstance(evidence_id, str):
+        evidence_id = evidence_id.strip() or None
+
+    # Explicit evidence ownership errors take precedence over empty-content /
+    # kind / comment validation so cross-project or cross-document calls never
+    # collapse into VALIDATION_FAILED.
+    evidence: Evidence | None = None
     if evidence_id:
         evidence = session.get(Evidence, evidence_id)
         if evidence is None:
-            raise CoScienceError("EVIDENCE_STALE", scope={"evidence_id": evidence_id})
-        if quote:
-            normalized_quote = normalize_quote(quote)
-            normalized_evidence = normalize_quote(evidence.quote_raw)
-            if normalized_quote not in normalized_evidence and normalized_evidence not in normalized_quote:
+            # Stale/missing evidence backlink is dropped instead of rejecting the user note.
+            evidence_id = None
+        else:
+            if evidence.project_id != project_id:
+                raise CoScienceError("EVIDENCE_CROSS_PROJECT", scope={"evidence_id": evidence_id})
+            if evidence.document_id != document_id:
                 raise CoScienceError(
-                    "EVIDENCE_QUOTE_NOT_FOUND",
-                    message="批注引文与该证据原文不一致，已拒绝保存。",
+                    "EVIDENCE_OUT_OF_SCOPE",
+                    message="证据不属于该论文。",
                     scope={"evidence_id": evidence_id},
                 )
-        if evidence.project_id != project_id:
-            raise CoScienceError("EVIDENCE_CROSS_PROJECT", scope={"evidence_id": evidence_id})
-        if evidence.document_id != document_id:
-            raise CoScienceError("EVIDENCE_OUT_OF_SCOPE", message="证据不属于该论文。", scope={"evidence_id": evidence_id})
+
     kind = payload.get("kind", "support")
+    if kind is None:
+        kind = "support"
     if not isinstance(kind, str) or kind not in ALLOWED_ANNOTATION_KINDS:
         raise CoScienceError("VALIDATION_FAILED", message="批注类型不合法。")
+
     comment = _require_text(payload.get("comment"), "批注备注必须是字符串。")
+    quote = _require_text(payload.get("quote"), "引文必须是字符串。").strip()
+    locator = _clean_locator(payload.get("locator"))
+
+    if not comment.strip() and not quote:
+        raise CoScienceError("VALIDATION_FAILED", message="批注内容不能为空。")
+
+    # Only check cross-page mismatch when page_index is explicitly present;
+    # document-level annotations (no page_index) keep their explicit same-doc backlink.
+    page_index = locator.get("page_index")
+    if evidence is not None and page_index is not None and evidence.page_index != page_index:
+        evidence_id = None
+
     annotation = Annotation(
         id=new_id("ann"),
         project_id=project_id,
@@ -107,7 +133,7 @@ def create_annotation(session: Session, project_id: str, document_id: str, paylo
         kind=kind,
         comment=comment,
         quote=quote,
-        locator_json=payload.get("locator") or {},
+        locator_json=locator,
     )
     session.add(annotation)
     session.flush()

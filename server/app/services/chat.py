@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..config import Settings
@@ -45,8 +46,15 @@ def get_or_create_conversation(session: Session, project_id: str | None, title: 
 
     A global conversation must never be silently moved to another project: doing
     so leaks scope and makes previous answers look like they belong elsewhere.
+    Side-chat conversations (``document_id IS NOT NULL``) are isolated from the
+    main conversation list and lookup.
     """
-    stmt = select(Conversation).order_by(Conversation.updated_at.desc()).limit(1)
+    stmt = (
+        select(Conversation)
+        .where(Conversation.document_id.is_(None))
+        .order_by(Conversation.updated_at.desc())
+        .limit(1)
+    )
     if project_id is None:
         stmt = stmt.where(Conversation.project_id.is_(None))
     else:
@@ -59,15 +67,55 @@ def get_or_create_conversation(session: Session, project_id: str | None, title: 
     return conversation
 
 
+def get_or_create_side_conversation(session: Session, document_id: str) -> tuple[Conversation, bool]:
+    """Resolve or create the single persistent reader side-chat for a document."""
+    document = session.get(Document, document_id)
+    if document is None or document.deleted_at is not None or document.status == "deleted":
+        raise CoScienceError("NOT_FOUND", message="文献不存在或已删除。", scope={"document_id": document_id})
+    existing = session.execute(
+        select(Conversation).where(Conversation.document_id == document_id)
+    ).scalars().first()
+    if existing is not None:
+        return existing, False
+
+    label = (document.paper_no or "").strip() or (document.title or "").strip()[:30] or document.id
+    conversation = Conversation(
+        id=new_id("cnv"),
+        project_id=document.project_id,
+        document_id=document.id,
+        title=f"侧聊 · {label}",
+        scope_json={"project_id": document.project_id, "kind": "reader_side_chat"},
+    )
+    try:
+        with session.begin_nested():
+            session.add(conversation)
+            session.flush()
+        return conversation, True
+    except IntegrityError:
+        existing = session.execute(
+            select(Conversation).where(Conversation.document_id == document_id)
+        ).scalars().first()
+        if existing is not None:
+            return existing, False
+        raise
+
+
 def create_branch(session: Session, parent_id: str, message_id: str | None, title: str = "分支会话") -> Conversation:
     """Fork a conversation up to a message, inheriting project and scope.
 
     Messages get new IDs; the project's documents/evidence are shared, never
-    copied. A message from another conversation is rejected.
+    copied. A message from another conversation is rejected. Side-chat
+    conversations are document-unique and cannot be branched.
     """
     parent = session.get(Conversation, parent_id)
     if parent is None:
         raise CoScienceError("NOT_FOUND", message="父会话不存在。", scope={"conversation_id": parent_id})
+    if parent.document_id is not None:
+        raise CoScienceError(
+            "CONFLICT",
+            message="侧聊会话不支持分支。",
+            scope={"conversation_id": parent_id},
+        )
     fork_point = None
     if message_id:
         fork_point = session.get(Message, message_id)

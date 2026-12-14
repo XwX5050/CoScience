@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from ...errors import CoScienceError
 from ...models import Document
+from ...services import chat as chat_service
 from ...services import documents as documents_service
 from ...services import materials as materials_service
 from ...services import userdata as userdata_service
@@ -157,6 +158,19 @@ async def create_annotation(request: Request, document_id: str, payload: dict[st
 async def list_annotations(request: Request, project_id: str, document_id: str | None = None) -> dict[str, Any]:
     with db_for(request).session() as session:
         return {"items": userdata_service.list_annotations(session, project_id, document_id)}
+
+
+@router.post("/documents/{document_id}/side-conversation")
+async def resolve_side_conversation(request: Request, document_id: str) -> dict[str, Any]:
+    with db_for(request).session() as session:
+        conversation, created = chat_service.get_or_create_side_conversation(session, document_id)
+        return {
+            "id": conversation.id,
+            "project_id": conversation.project_id,
+            "document_id": conversation.document_id,
+            "title": conversation.title,
+            "created": created,
+        }
 
 
 @router.get("/documents/{document_id}/progress")

@@ -62,9 +62,57 @@ describe("段旁批注", () => {
       method: "POST",
       body: JSON.stringify({ evidence_id: "ev-2", kind: "support", comment: "关注前后测设计。", quote: "The study compared", locator: { page_index: 0, block_id: "block-2", evidence_ids: ["ev-2"] } }),
     }));
-    expect(created).toHaveBeenCalledWith({ id: "note-2" });
+    expect(created).toHaveBeenCalledWith({ id: "note-2" }, "ev-2");
     expect(screen.getByText("2")).toBeInTheDocument();
     expect(document.querySelectorAll(".paragraph-block.has-notes")).toHaveLength(2);
+  });
+
+  it("允许无证据命中且备注为空时保存批注，并以服务端响应的 evidence_id 为准", async () => {
+    const created = vi.fn();
+    const serverPayload = {
+      id: "note-empty-comment",
+      project_id: "project",
+      document_id: "paper",
+      evidence_id: null,
+      kind: "support",
+      comment: "",
+      quote: "Participants completed",
+      locator: { page_index: 0, block_id: "block-3", evidence_ids: [] },
+      created_at: "2026-12-14T10:00:00Z",
+    };
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify(serverPayload), { status: 201, headers: { "content-type": "application/json" } }),
+    );
+    const user = userEvent.setup();
+    renderNotes(created);
+    const paragraph = document.querySelector('[data-paragraph-key="block-3"] .reader-paragraph')!;
+    const range = document.createRange();
+    range.setStart(paragraph.firstChild!, 0);
+    range.setEnd(paragraph.firstChild!, 22);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    fireEvent.contextMenu(paragraph, { clientX: 120, clientY: 80 });
+    await user.click(await screen.findByRole("menuitem", { name: "加批注" }));
+    const saveBtn = screen.getByRole("button", { name: "保存" });
+    expect(saveBtn).not.toBeDisabled();
+    await user.click(saveBtn);
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/documents/paper/annotations",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          evidence_id: null,
+          kind: "support",
+          comment: "",
+          quote: "Participants completed",
+          locator: { page_index: 0, block_id: "block-3", evidence_ids: [] },
+        }),
+      }),
+    );
+    expect(created).toHaveBeenCalledWith(serverPayload, null);
+    expect(screen.getAllByText("我的批注").length).toBeGreaterThanOrEqual(2);
   });
 
   it("取消编辑后普通段落恢复完整正文", async () => {
@@ -109,7 +157,7 @@ describe("段旁批注", () => {
         locator: { page_index: 0, block_id: "block-2", evidence_ids: ["ev-2"] },
       }),
     }));
-    expect(created).toHaveBeenCalledWith({ id: "note-2" });
+    expect(created).toHaveBeenCalledWith({ id: "note-2" }, "ev-2");
   });
 
   it("可选 heading 替换默认正文标题，null 时不渲染标题", () => {

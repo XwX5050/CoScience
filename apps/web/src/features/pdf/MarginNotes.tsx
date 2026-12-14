@@ -5,7 +5,7 @@ import { FURNITURE_BLOCK_TYPES, readerBlockType, type ReaderBlock } from "./read
 import "./margin-notes.css";
 
 interface ReaderAnnotation extends Annotation {
-  locator?: { block_id?: string; evidence_ids?: string[] };
+  locator?: { page_index?: number; block_id?: string; evidence_ids?: string[]; rects?: number[][] };
 }
 
 interface Props {
@@ -15,8 +15,9 @@ interface Props {
   blocks: ReaderBlock[];
   annotations: ReaderAnnotation[];
   evidenceByBlock: Map<string, string>;
-  onCreated: (annotation: Annotation) => void;
+  onCreated: (annotation: Annotation, requestedEvidenceId: string | null) => void;
   heading?: string | null;
+  focusEvidenceBlockId?: string | null;
 }
 
 interface Selection {
@@ -44,7 +45,11 @@ function blockContent(block: ReaderBlock, type: string | null) {
     case "heading":
       return <h3 className="reader-subheading" data-block-type="heading">{block.text}</h3>;
     case "table":
-      return <pre className="reader-table" data-block-type="table">{block.text}</pre>;
+      return (
+        <div className="reader-table-scroll" tabIndex={0} aria-label="宽表格横向滚动区">
+          <pre className="reader-table" data-block-type="table">{block.text}</pre>
+        </div>
+      );
     case "table_caption":
     case "table_footnote":
     case "figure_caption":
@@ -69,7 +74,16 @@ function blockContent(block: ReaderBlock, type: string | null) {
   }
 }
 
-export const MarginNotes = memo(function MarginNotes({ paperId, pageIndex, blocks, annotations, evidenceByBlock, onCreated, heading }: Props) {
+export const MarginNotes = memo(function MarginNotes({
+  paperId,
+  pageIndex,
+  blocks,
+  annotations,
+  evidenceByBlock,
+  onCreated,
+  heading,
+  focusEvidenceBlockId = null,
+}: Props) {
   const [notes, setNotes] = useState<ReaderAnnotation[]>(annotations);
   const [selection, setSelection] = useState<Selection | null>(null);
   const [menu, setMenu] = useState<MenuPosition | null>(null);
@@ -117,10 +131,16 @@ export const MarginNotes = memo(function MarginNotes({ paperId, pageIndex, block
   };
 
   const noteBlock = (note: ReaderAnnotation) => {
-    if (note.locator?.block_id) return note.locator.block_id;
-    const evidenceEntry = [...evidenceByBlock.entries()].find(([, evidenceId]) => evidenceId === note.evidence_id);
-    if (evidenceEntry) return evidenceEntry[0];
-    return blocks.find((block) => block.text.trim() === note.quote.trim())?.id;
+    const notePage = note.locator?.page_index;
+    if (typeof notePage === "number" && notePage !== pageIndex) return undefined;
+    if (note.locator?.block_id && blocks.some((block) => block.id === note.locator?.block_id)) {
+      return note.locator.block_id;
+    }
+    if (note.evidence_id) {
+      const evidenceEntry = [...evidenceByBlock.entries()].find(([, evidenceId]) => evidenceId === note.evidence_id);
+      if (evidenceEntry) return evidenceEntry[0];
+    }
+    return undefined;
   };
 
   const noteNumber = (note: ReaderAnnotation) => {
@@ -130,30 +150,34 @@ export const MarginNotes = memo(function MarginNotes({ paperId, pageIndex, block
 
   const save = async (event: FormEvent) => {
     event.preventDefault();
-    if (!selection || !draft.trim()) return;
+    if (!selection || (!draft.trim() && !selection.text.trim())) return;
     setSaving(true);
     setError(null);
     try {
+      const requestedEvidenceId = selection.evidenceIds[0] ?? null;
       const body = {
-        evidence_id: selection.evidenceIds[0] ?? null,
+        evidence_id: requestedEvidenceId,
         kind: "support",
         comment: draft.trim(),
         quote: selection.text,
         locator: { page_index: pageIndex, block_id: selection.blockId, evidence_ids: selection.evidenceIds },
       };
       const created = await api.post<Annotation>(`/api/v1/documents/${paperId}/annotations`, body);
-      setNotes((current) => [...current, {
-        ...created,
-        project_id: created.project_id ?? "",
-        document_id: created.document_id ?? paperId,
-        evidence_id: body.evidence_id,
-        kind: body.kind,
-        comment: body.comment,
-        quote: body.quote,
-        locator: body.locator,
-        created_at: created.created_at ?? new Date().toISOString(),
-      }]);
-      onCreated(created);
+      setNotes((current) => [
+        ...current,
+        {
+          ...created,
+          project_id: created.project_id ?? "",
+          document_id: created.document_id ?? paperId,
+          evidence_id: created.evidence_id ?? null,
+          kind: created.kind ?? body.kind,
+          comment: created.comment ?? body.comment,
+          quote: created.quote ?? body.quote,
+          locator: created.locator ?? body.locator,
+          created_at: created.created_at ?? new Date().toISOString(),
+        },
+      ]);
+      onCreated(created, requestedEvidenceId);
       setDraft("");
       setEditingBlock(null);
       setSelection(null);
@@ -206,8 +230,11 @@ export const MarginNotes = memo(function MarginNotes({ paperId, pageIndex, block
               </div>
             ) : (
               <div
-                className={`paragraph-block${blockNotes.length ? " has-notes" : ""}${editing ? " is-editing" : ""}`}
+                className={`paragraph-block${blockNotes.length ? " has-notes" : ""}${editing ? " is-editing" : ""}${
+                  focusEvidenceBlockId === block.id ? " is-evidence-focus" : ""
+                }`}
                 data-paragraph-key={block.id}
+                data-block-id={block.id}
                 tabIndex={0}
                 onContextMenu={(event) => openMenu(event, block.id)}
                 onKeyDown={(event) => openMenuWithKeyboard(event, block.id)}
@@ -218,19 +245,19 @@ export const MarginNotes = memo(function MarginNotes({ paperId, pageIndex, block
                     <article className="margin-note" key={note.id} data-note-id={note.id}>
                       <div className="margin-note-head">
                         <span className="annotation-marker" aria-label={`笔记 ${noteNumber(note)}`}>{noteNumber(note)}</span>
-                        <span className="margin-note-label">批注</span>
+                        <span className="margin-note-label">我的批注</span>
                       </div>
-                      <p>{note.comment}</p>
+                      {note.comment ? <p>{note.comment}</p> : <p className="small muted">（仅引文高亮）</p>}
                     </article>
                   ))}
                   {editing ? (
                     <form className="margin-note-form" onSubmit={(event) => void save(event)}>
                       <label htmlFor={`note-input-${block.id}`}>添加批注</label>
-                      <textarea id={`note-input-${block.id}`} value={draft} required autoFocus placeholder="写下对这段内容的理解…" onChange={(event) => setDraft(event.target.value)} />
+                      <textarea id={`note-input-${block.id}`} value={draft} autoFocus placeholder="写下对这段内容的理解（可留空只高亮）…" onChange={(event) => setDraft(event.target.value)} />
                       {error ? <span className="error-block" role="alert">{error}</span> : null}
                       <div>
                         <button className="btn btn-ghost btn-sm" type="button" onClick={() => { setEditingBlock(null); setDraft(""); setError(null); }}>取消</button>
-                        <button className="btn btn-primary btn-sm" type="submit" disabled={saving || !draft.trim()}>{saving ? "保存中…" : "保存"}</button>
+                        <button className="btn btn-primary btn-sm" type="submit" disabled={saving || (!draft.trim() && !selection?.text.trim())}>{saving ? "保存中…" : "保存"}</button>
                       </div>
                     </form>
                   ) : null}

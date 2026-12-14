@@ -9,10 +9,8 @@ offsets.  No adapter code re-sorts body blocks.
 from __future__ import annotations
 
 import importlib.metadata
-import os
 import pathlib
 import re
-import sys
 import tempfile
 import time
 from collections import Counter
@@ -145,14 +143,9 @@ class _GroupResult:
 
 
 def _configure_mineru_home() -> None:
-    if "MINERU_HOME" not in os.environ:
-        if getattr(sys, "frozen", False):
-            root = pathlib.Path(getattr(sys, "_MEIPASS", pathlib.Path(__file__).resolve().parents[2]))
-        else:
-            root = pathlib.Path(__file__).resolve().parents[2]
-        os.environ["MINERU_HOME"] = str(root / "runtime" / "models" / "mineru")
-    os.environ.setdefault("MINERU_MODEL_SOURCE", "local")
-    os.environ.setdefault("MINERU_TELEMETRY_DISABLED", "1")
+    from ..runtime_models import configure_mineru_env
+
+    configure_mineru_env()
 
 
 def _content_text(value: Any) -> str:

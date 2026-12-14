@@ -30,13 +30,23 @@ router = APIRouter()
 @router.get("/conversations")
 async def list_conversations(request: Request) -> dict[str, Any]:
     with db_for(request).session() as session:
-        rows = session.execute(select(Conversation).order_by(Conversation.updated_at.desc()).limit(20)).scalars().all()
+        rows = (
+            session.execute(
+                select(Conversation)
+                .where(Conversation.document_id.is_(None))
+                .order_by(Conversation.updated_at.desc())
+                .limit(20)
+            )
+            .scalars()
+            .all()
+        )
         return {
             "items": [
                 {
                     "id": c.id,
                     "title": c.title,
                     "project_id": c.project_id,
+                    "document_id": c.document_id,
                     "parent_id": c.parent_id,
                     "updated_at": isoformat_utc(c.updated_at),
                     "has_messages": session.execute(
@@ -73,6 +83,12 @@ async def create_conversation(request: Request, payload: dict[str, Any] | None =
                     message="父会话不存在。",
                     scope={"conversation_id": parent_id},
                 )
+            if parent.document_id is not None:
+                raise CoScienceError(
+                    "CONFLICT",
+                    message="侧聊会话不支持分支。",
+                    scope={"conversation_id": parent_id},
+                )
             if project_id and project_id != parent.project_id:
                 raise CoScienceError("CONFLICT", message="分支必须继承父会话的文献项目。")
             conversation = chat_service.create_branch(
@@ -96,6 +112,7 @@ async def create_conversation(request: Request, payload: dict[str, Any] | None =
             "id": conversation.id,
             "title": conversation.title,
             "project_id": conversation.project_id,
+            "document_id": conversation.document_id,
             "parent_id": conversation.parent_id,
             "fork_from_message_id": conversation.fork_from_message_id,
         }
@@ -111,6 +128,7 @@ async def get_conversation(request: Request, conversation_id: str) -> dict[str, 
             "id": conversation.id,
             "title": conversation.title,
             "project_id": conversation.project_id,
+            "document_id": conversation.document_id,
             "parent_id": conversation.parent_id,
             "fork_from_message_id": conversation.fork_from_message_id,
         }

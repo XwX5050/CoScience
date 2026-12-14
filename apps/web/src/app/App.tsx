@@ -6,6 +6,8 @@ import { useHealthMonitor, retryService } from "../features/health/useHealthMoni
 import { useHealthStore } from "../stores/health";
  import { ToastHost } from "../components/ToastHost";
 import { ChatProvider } from "../features/chat/ChatContext";
+import { SideChatWindow } from "../features/chat/SideChatWindow";
+import { isNativeSideChatWindow, parseSideChatEntry, type SideChatEntry } from "../features/chat/sideChatBridge";
 import { AppShell } from "../features/shell/AppShell";
 import { HomePage } from "../features/home/HomePage";
 import { MatrixPage } from "../features/matrix/MatrixPage";
@@ -114,6 +116,7 @@ function NotFound() {
 export function App() {
   useHealthMonitor();
   const [runtime, setRuntime] = useState<RuntimeStatus>(() => getRuntimeStatus());
+  const [sideEntry, setSideEntry] = useState<SideChatEntry | null>(() => parseSideChatEntry());
   const [queryClient] = useState(
     () =>
       new QueryClient({
@@ -123,7 +126,35 @@ export function App() {
       }),
   );
 
+  useEffect(() => {
+    if (sideEntry) return;
+    let cancelled = false;
+    void isNativeSideChatWindow().then((nativeSide) => {
+      if (!cancelled && nativeSide) {
+        setSideEntry(parseSideChatEntry() ?? { kind: "side-chat", documentId: null });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [sideEntry]);
+
   const blockedByRuntime = runtime.desktop && !runtime.ready;
+
+  if (sideEntry) {
+    return (
+      <QueryClientProvider client={queryClient}>
+        <ErrorBoundary>
+          <ToastHost />
+          {blockedByRuntime ? (
+            <SidecarBanner onRuntimeChange={setRuntime} />
+          ) : (
+            <SideChatWindow documentId={sideEntry.documentId} />
+          )}
+        </ErrorBoundary>
+      </QueryClientProvider>
+    );
+  }
 
   return (
     <QueryClientProvider client={queryClient}>

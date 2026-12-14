@@ -339,7 +339,7 @@ function installSpaApi(options: SPAProgressOptions = {}) {
   };
 }
 
-function installPdf(options: { pendingPages?: number[]; failingOnce?: boolean } = {}) {
+function installPdf(options: { pendingPages?: number[]; failingOnce?: boolean; numPages?: number } = {}) {
   pdfPagesRequested = [];
   pdfRenders = [];
   pdfMock.getDocument.mockReset();
@@ -349,7 +349,7 @@ function installPdf(options: { pendingPages?: number[]; failingOnce?: boolean } 
   if (options.failingOnce) pdfMock.getDocument.mockImplementationOnce(() => ({ promise: Promise.reject(new Error("PDF 下载失败")) }));
   pdfMock.getDocument.mockImplementation(() => ({
     promise: Promise.resolve({
-      numPages: 3,
+      numPages: options.numPages ?? 3,
       getPage: vi.fn(async (pageNumber: number) => {
         pdfPagesRequested.push(pageNumber);
         return {
@@ -422,15 +422,13 @@ function rect(top: number, height = 80): DOMRect {
   } as DOMRect;
 }
 
-function mockReflowVisibility(dialog: HTMLElement, visiblePage: number) {
-  const body = dialog.querySelector<HTMLElement>(".reader-reflow-body");
-  if (!body) throw new Error("reflow body is missing");
-  vi.spyOn(body, "getBoundingClientRect").mockReturnValue(rect(0, 600));
-  dialog.querySelectorAll<HTMLElement>("[data-reflow-page]").forEach((section) => {
+function mockReflowVisibility(view: HTMLElement, visiblePage: number) {
+  vi.spyOn(view, "getBoundingClientRect").mockReturnValue(rect(0, 600));
+  view.querySelectorAll<HTMLElement>("[data-reflow-page]").forEach((section) => {
     const index = Number(section.dataset.reflowPage);
     vi.spyOn(section, "getBoundingClientRect").mockReturnValue(rect(index === visiblePage ? 50 : -400 + index * 10));
   });
-  return body;
+  return view;
 }
 
 function triggerPage(observer: ObserverRecord, pageIndex: number, time = performance.now()) {
@@ -442,8 +440,8 @@ function triggerPage(observer: ObserverRecord, pageIndex: number, time = perform
 }
 
 async function openReflow() {
-  fireEvent.click(screen.getByRole("button", { name: "重排（辅助）" }));
-  return screen.findByRole("dialog", { name: /重排（辅助，非原文）/ });
+  fireEvent.click(screen.getByRole("button", { name: "重排" }));
+  return screen.findByLabelText("重排视图");
 }
 
 const originalScrollIntoView = Element.prototype.scrollIntoView;
@@ -473,7 +471,7 @@ afterEach(() => {
 });
 
 describe("原文优先连续阅读", () => {
-  it("默认连续原文页，翻页按钮可用，重排抽屉显示正文与行政信息", async () => {
+  it("默认连续原文页，翻页按钮可用，同级重排视图显示正文与行政信息", async () => {
     renderReader("/p/prj_test/pdf/doc_1?page=0");
     await waitForSections(3);
     expect(document.querySelector('[data-view="original"]')).not.toBeNull();
@@ -482,9 +480,9 @@ describe("原文优先连续阅读", () => {
     expect(screen.queryByText("第一页正文")).toBeNull();
     await screen.findByLabelText("PDF 第 1 页");
 
-    const dialog = await openReflow();
-    expect(await within(dialog).findByText("第一页正文")).toBeInTheDocument();
-    const details = dialog.querySelector<HTMLDetailsElement>("details.reader-administrative")!;
+    const view = await openReflow();
+    expect(await within(view).findByText("第一页正文")).toBeInTheDocument();
+    const details = view.querySelector<HTMLDetailsElement>("details.reader-administrative")!;
     expect(details.open).toBe(false);
     expect(within(details).getByText("基金项目：国家自然科学基金（12345678）")).toBeInTheDocument();
     expect(details.querySelector("summary")).toHaveTextContent("出版与作者信息（1）");
@@ -552,7 +550,7 @@ describe("原文优先连续阅读", () => {
 
   it("翻到远处时取消迟到的渲染并复用同一个 PDF 文档实例", async () => {
     installApi({ pages: PAGES_6, document: { ...DOCUMENT, page_count: 6 } });
-    installPdf({ pendingPages: [1] });
+    installPdf({ pendingPages: [1], numPages: 6 });
     renderReader("/p/prj_test/pdf/doc_1?page=0");
     await waitForSections(6);
     await screen.findByLabelText("PDF 第 1 页");
@@ -569,14 +567,14 @@ describe("原文优先连续阅读", () => {
     expect(pdfMock.getDocument).toHaveBeenCalledTimes(1);
   });
 
-  it("重排抽屉内批注键盘可达", async () => {
+  it("重排视图内批注键盘可达", async () => {
     installApi({ annotations: [NOTE_PAGE_2] });
     renderReader("/p/prj_test/pdf/doc_1?page=1");
     await waitForSections(3);
-    const dialog = await openReflow();
-    const paragraph = await within(dialog).findByText("第二页正文");
+    const view = await openReflow();
+    const paragraph = await within(view).findByText("第二页正文");
     const blockElement = paragraph.closest<HTMLElement>("[data-paragraph-key]")!;
-    expect(within(dialog).getByText("第二页已有批注")).toBeInTheDocument();
+    expect(within(view).getByText("第二页已有批注")).toBeInTheDocument();
     blockElement.focus();
     expect(document.activeElement).toBe(blockElement);
 
@@ -652,6 +650,7 @@ describe("原文优先连续阅读", () => {
 
   it("深链接目标页数据到达后重新定位并显示证据", async () => {
     installApi({ pages: PAGES_4, document: { ...DOCUMENT, page_count: 4 }, deferPages: [3] });
+    installPdf({ numPages: 4 });
     renderReader("/p/prj_test/pdf/doc_1?page=1");
     await waitForSections(4);
     await waitFor(() => expect(observers.length).toBeGreaterThan(0));
@@ -670,10 +669,11 @@ describe("原文优先连续阅读", () => {
     await act(async () => {
       resolveDeferredPage!(3);
     });
-    const dialog = await openReflow();
-    expect(await within(dialog).findByText("第四页正文")).toBeInTheDocument();
-    expect(await screen.findByTestId("evidence-highlight")).toBeInTheDocument();
+    const view = await openReflow();
+    expect(await within(view).findByText("第四页正文")).toBeInTheDocument();
     expect(currentSearch().get("page")).toBe("3");
+    fireEvent.click(screen.getByRole("button", { name: "原文" }));
+    expect(await screen.findByTestId("evidence-highlight")).toBeInTheDocument();
   });
 
   it("文档元数据未加载不保存越界页，加载后规范化 URL 并保存正确页", async () => {
@@ -946,23 +946,22 @@ describe("原文优先连续阅读", () => {
     expect(coordination.putPages).not.toContain(0);
   });
 
-  it("重排 dialog 关闭先调用 native close()，Escape 与按钮共用", async () => {
+  it("重排视图切换保持同页与 aria-pressed，Escape 不退出重排", async () => {
     renderReader("/p/prj_test/pdf/doc_1?page=1");
     await waitForSections(3);
-    const dialog = await openReflow();
-    const closeSpy = vi.spyOn(dialog as HTMLDialogElement, "close");
-    fireEvent.keyDown(dialog, { key: "Escape" });
-    await waitFor(() => expect(closeSpy).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: /重排（辅助，非原文）/ })).toBeNull());
+    const view = await openReflow();
+    expect(screen.getByRole("button", { name: "重排" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "原文" })).toHaveAttribute("aria-pressed", "false");
+    expect(document.querySelector("dialog")).toBeNull();
+    fireEvent.keyDown(view, { key: "Escape" });
+    expect(screen.getByLabelText("重排视图")).toBeInTheDocument();
 
-    const reopened = await openReflow();
-    const secondClose = vi.spyOn(reopened as HTMLDialogElement, "close");
-    fireEvent.click(within(reopened).getByRole("button", { name: "关闭重排" }));
-    await waitFor(() => expect(secondClose).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: /重排（辅助，非原文）/ })).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "原文" }));
+    expect(screen.getByRole("button", { name: "原文" })).toHaveAttribute("aria-pressed", "true");
+    expect(await screen.findByLabelText("PDF 第 2 页")).toBeInTheDocument();
   });
 
-  it("重排按可见页单独加载窗口，滚到第 6 页才请求窗口外页", async () => {
+  it("重排按可见页窗口加载，滚到第 6 页后触发加载窗口外页", async () => {
     installApi({ pages: PAGES_6, document: { ...DOCUMENT, page_count: 6 } });
     renderReader("/p/prj_test/pdf/doc_1?page=0");
     await waitForSections(6);
@@ -970,14 +969,14 @@ describe("原文优先连续阅读", () => {
     await waitFor(() => expect(pagePaths()).toContain("/api/v1/documents/doc_1/pages/0"));
     expect(pagePaths()).not.toContain("/api/v1/documents/doc_1/pages/5");
 
-    const dialog = await openReflow();
+    const view = await openReflow();
     expect(pagePaths()).not.toContain("/api/v1/documents/doc_1/pages/5");
     expect(pagePaths()).not.toContain("/api/v1/documents/doc_1/pages/3");
-    const body = mockReflowVisibility(dialog, 5);
+    const body = mockReflowVisibility(view, 5);
     fireEvent.scroll(body);
 
     await waitFor(() => expect(pagePaths()).toContain("/api/v1/documents/doc_1/pages/5"));
-    const lastPage = dialog.querySelector<HTMLElement>('[data-reflow-page="5"]')!;
+    const lastPage = view.querySelector<HTMLElement>('[data-reflow-page="5"]')!;
     expect(await within(lastPage).findByText("第六页正文")).toBeInTheDocument();
   });
 
@@ -997,8 +996,8 @@ describe("原文优先连续阅读", () => {
     installApi({ pages });
     renderReader("/p/prj_test/pdf/doc_1?page=0");
     await waitForSections(3);
-    const dialog = await openReflow();
-    const details = dialog.querySelector<HTMLDetailsElement>("details.reader-administrative")!;
+    const view = await openReflow();
+    const details = view.querySelector<HTMLDetailsElement>("details.reader-administrative")!;
     expect(details.querySelector("summary")).toHaveTextContent("出版与作者信息（2）");
     const headings = within(details).queryAllByRole("heading");
     expect(headings).toHaveLength(1);
@@ -1009,8 +1008,8 @@ describe("原文优先连续阅读", () => {
   it("有缓存正文时刷新失败仍显示正文并提示", async () => {
     const { client } = renderReader("/p/prj_test/pdf/doc_1?page=1");
     await waitForSections(3);
-    const dialog = await openReflow();
-    expect(await within(dialog).findByText("第二页正文")).toBeInTheDocument();
+    const view = await openReflow();
+    expect(await within(view).findByText("第二页正文")).toBeInTheDocument();
 
     apiMock.get.mockImplementation(async (path: string) => {
       if (path.endsWith("/pages/1")) throw new Error("刷新失败");
@@ -1018,8 +1017,8 @@ describe("原文优先连续阅读", () => {
     });
     await client.refetchQueries({ queryKey: ["page", "doc_1", 1] });
 
-    expect(within(dialog).getByText("第二页正文")).toBeInTheDocument();
-    await waitFor(() => expect(within(dialog).getByText(/本页刷新失败/)).toBeInTheDocument());
+    expect(within(view).getByText("第二页正文")).toBeInTheDocument();
+    await waitFor(() => expect(within(view).getByText(/本页刷新失败/)).toBeInTheDocument());
   });
 
   it("滚回已加载页不重复请求，显式 refetch 仍生效", async () => {
@@ -1047,8 +1046,8 @@ describe("原文优先连续阅读", () => {
   it("初始定位后当前页数据刷新不会再次滚动", async () => {
     const { client } = renderReader("/p/prj_test/pdf/doc_1?page=1");
     await waitForSections(3);
-    const dialog = await openReflow();
-    expect(await within(dialog).findByText("第二页正文")).toBeInTheDocument();
+    const view = await openReflow();
+    expect(await within(view).findByText("第二页正文")).toBeInTheDocument();
     await act(async () => {
       await Promise.resolve();
     });
@@ -1063,7 +1062,7 @@ describe("原文优先连续阅读", () => {
       client.setQueryData(["page", "doc_1", 1], updatedPage, { updatedAt: Date.now() + 10_000 });
     });
 
-    expect(await within(dialog).findByText("第二页正文（更新）")).toBeInTheDocument();
+    expect(await within(view).findByText("第二页正文（更新）")).toBeInTheDocument();
     expect(scrollIntoViewMock).toHaveBeenCalledTimes(scrolls);
   });
 
@@ -1071,9 +1070,9 @@ describe("原文优先连续阅读", () => {
     installApi({ pages: [PAGES[0], EMPTY_PAGE, PAGES[2]] });
     renderReader("/p/prj_test/pdf/doc_1?page=1");
     await waitForSections(3);
-    const dialog = await openReflow();
-    const emptySection = dialog.querySelector<HTMLElement>('[data-reflow-page="1"]')!;
-    expect(within(emptySection).getByText("暂无页内文本。")).toBeInTheDocument();
-    expect(within(dialog).getByText("第一页正文")).toBeInTheDocument();
+    const view = await openReflow();
+    const emptySection = view.querySelector<HTMLElement>('[data-reflow-page="1"]')!;
+    expect(within(emptySection).getByText(/此页未解析或暂无页内文本/)).toBeInTheDocument();
+    expect(within(view).getByText("第一页正文")).toBeInTheDocument();
   });
 });

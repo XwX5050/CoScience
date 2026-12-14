@@ -167,20 +167,28 @@ def test_human_invalid_evidence_is_not_revived_by_reparse(client, corpus) -> Non
     assert after["confidence"] == "low_confidence"
 
 
-def test_annotation_quote_must_match_given_evidence(client, corpus) -> None:
+def test_annotation_mismatched_quote_saves_verbatim_while_cross_scope_fails(client, corpus) -> None:
     project_id, document_id = _project_with_doc(client, corpus, "批注引文校验")
+    other_project_id, other_document_id = _project_with_doc(client, corpus, "批注越权项目")
     evidence = client.get(f"/api/v1/evidence?project_id={project_id}&document_id={document_id}&limit=1").json()["results"][0]
+    other_evidence = client.get(
+        f"/api/v1/evidence?project_id={other_project_id}&document_id={other_document_id}&limit=1"
+    ).json()["results"][0]
+
     mismatched = client.post(
         f"/api/v1/documents/{document_id}/annotations",
         json={"evidence_id": evidence["evidence_id"], "kind": "support", "quote": "完全不同的另一句话"},
     )
-    assert mismatched.status_code == 422
-    assert mismatched.json()["code"] == "EVIDENCE_QUOTE_NOT_FOUND"
-    matched = client.post(
+    assert mismatched.status_code == 201, mismatched.text
+    assert mismatched.json()["quote"] == "完全不同的另一句话"
+    assert mismatched.json()["evidence_id"] == evidence["evidence_id"]
+
+    cross = client.post(
         f"/api/v1/documents/{document_id}/annotations",
-        json={"evidence_id": evidence["evidence_id"], "kind": "support", "quote": evidence["quote"][:20]},
+        json={"evidence_id": other_evidence["evidence_id"], "kind": "support", "quote": "跨项目引文"},
     )
-    assert matched.status_code == 201, matched.text
+    assert cross.status_code == 422
+    assert cross.json()["code"] == "EVIDENCE_CROSS_PROJECT"
 
 
 def test_note_link_must_belong_to_project(client, corpus) -> None:
