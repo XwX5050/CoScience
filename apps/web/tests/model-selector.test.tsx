@@ -16,7 +16,10 @@ const runtimeMock = vi.hoisted(() => ({
   },
 }));
 
+const apiMock = vi.hoisted(() => ({ get: vi.fn() }));
+
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("../src/api/client", () => ({ api: apiMock }));
 vi.mock("../src/api/runtime", () => ({
   getRuntimeStatus: () => runtimeMock.status,
   reloadRuntime: vi.fn().mockResolvedValue({ desktop: true, ready: true }),
@@ -70,6 +73,14 @@ describe("模型热切换", () => {
   beforeEach(() => {
     runtimeMock.status = { desktop: true, ready: true, starting: false, error: null, warning: null, port: 8765 };
     vi.mocked(invoke).mockClear();
+    apiMock.get.mockReset();
+    apiMock.get.mockResolvedValue({
+      mode: "mock",
+      llm_model: "coscience-mock-1",
+      llm_base_url: "http://127.0.0.1:8765/mock/v1",
+      base_url_host: "127.0.0.1:8765",
+      key_configured: false,
+    });
     vi.mocked(invoke).mockImplementation(async (command) => {
       if (command === "get_model_providers") return structuredClone(providerView);
       if (command === "save_model_provider") {
@@ -164,26 +175,42 @@ describe("模型热切换", () => {
     expect(screen.getByRole("button", { name: "选择思考强度" })).toBeDisabled();
   });
 
-  it("非桌面模式展示干净的模型与思考强度菜单，不含调试提示或 Mock 条目", async () => {
+  it("非桌面模式绑定真实 sidecar Mock 配置并只读展示，不伪造已配置供应商", async () => {
     runtimeMock.status = { desktop: false, ready: true, starting: false, error: null, warning: null, port: null };
     const user = userEvent.setup();
     render(<ModelSelector />);
 
-    const modelTrigger = screen.getByRole("button", { name: "选择模型" });
+    const modelTrigger = await screen.findByRole("button", { name: "选择模型" });
     const effortTrigger = screen.getByRole("button", { name: "选择思考强度" });
-    expect(modelTrigger).toHaveTextContent("DeepSeek V4.1 Flash");
-    expect(effortTrigger).toHaveTextContent("Low");
+    expect(modelTrigger).toHaveTextContent("Mock · coscience-mock-1");
+    expect(modelTrigger).not.toHaveTextContent("DeepSeek V4.1 Flash");
+    expect(effortTrigger).toBeDisabled();
+    expect(effortTrigger).toHaveTextContent("只读");
 
     await user.click(modelTrigger);
-    expect(screen.queryByText(/浏览器预览模式/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/Mock/)).not.toBeInTheDocument();
-    await user.click(screen.getByRole("menuitemradio", { name: /DeepSeek V4 Pro/ }));
-    expect(modelTrigger).toHaveTextContent("DeepSeek V4 Pro");
-
-    await user.click(effortTrigger);
-    expect(screen.queryByText(/浏览器预览模式/)).not.toBeInTheDocument();
-    await user.click(screen.getByRole("menuitemradio", { name: /^Max/ }));
-    expect(effortTrigger).toHaveTextContent("Max");
+    const menu = screen.getByRole("menu", { name: "当前模型（只读）" });
+    expect(menu).toHaveTextContent("浏览器只读");
+    expect(menu).toHaveTextContent("coscience-mock-1");
+    expect(menu).toHaveTextContent("127.0.0.1:8765");
+    expect(screen.queryByText("DeepSeek V4.1 Flash")).not.toBeInTheDocument();
+    expect(screen.queryByText("未配置密钥")).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitemradio")).not.toBeInTheDocument();
     expect(vi.mocked(invoke)).not.toHaveBeenCalled();
+  });
+
+  it("非桌面模式 live 配置展示真实模型而不是预设供应商", async () => {
+    runtimeMock.status = { desktop: false, ready: true, starting: false, error: null, warning: null, port: null };
+    apiMock.get.mockResolvedValueOnce({
+      mode: "live",
+      llm_model: "gpt-5.4",
+      llm_base_url: "https://api.openai.com/v1",
+      base_url_host: "api.openai.com",
+      key_configured: true,
+    });
+    render(<ModelSelector />);
+
+    const modelTrigger = await screen.findByRole("button", { name: "选择模型" });
+    expect(modelTrigger).toHaveTextContent("Live · gpt-5.4");
+    expect(modelTrigger).not.toHaveTextContent("DeepSeek");
   });
 });

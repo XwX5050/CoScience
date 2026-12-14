@@ -1131,7 +1131,24 @@
   }
 }
 
-@media (max-width: 960px) {
+/* Stack the margin notes below the page when side-by-side fit becomes too small. */
+.pdf-page-row.is-gutter-stacked {
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pdf-page-row.is-gutter-stacked .pdf-margin-gutter {
+  width: 100%;
+  flex: none;
+  margin-left: 0;
+  padding: 0 0 0 12px;
+}
+
+.pdf-page-row.is-gutter-stacked .pdf-margin-card::before {
+  display: none;
+}
+
+@media (max-width: 1180px) {
   .reader-workspace {
     height: auto;
     min-height: 100%;

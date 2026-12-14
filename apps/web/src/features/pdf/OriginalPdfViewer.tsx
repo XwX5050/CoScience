@@ -9,6 +9,7 @@ const MIN_ZOOM = 0.5;
 const MAX_ZOOM = 3;
 const HORIZONTAL_PADDING = 32;
 const MARGIN_GUTTER_WIDTH = 266;
+const MIN_SIDE_GUTTER_ZOOM = 0.65;
 export interface ReaderSelection {
   text: string;
   pageIndex: number;
@@ -48,9 +49,10 @@ function availableWidth(root: HTMLElement | null): number {
   return Math.max(1, width - (padding || HORIZONTAL_PADDING));
 }
 
-function reservedGutterWidth(hasAnnotations: boolean): number {
-  if (!hasAnnotations || typeof window.matchMedia !== "function") return 0;
-  return window.matchMedia("(max-width: 900px)").matches ? 0 : MARGIN_GUTTER_WIDTH;
+function reservedGutterWidth(available: number, pageWidth: number, hasAnnotations: boolean): number {
+  if (!hasAnnotations || available <= 0 || pageWidth <= 0) return 0;
+  if (typeof window.matchMedia === "function" && window.matchMedia("(max-width: 1180px)").matches) return 0;
+  return (available - MARGIN_GUTTER_WIDTH) / pageWidth >= MIN_SIDE_GUTTER_ZOOM ? MARGIN_GUTTER_WIDTH : 0;
 }
 
 function metricsFromViewport(viewport: PageViewport): PageMetrics {
@@ -251,7 +253,8 @@ export function OriginalPdfViewer({
   const [metricsErrors, setMetricsErrors] = useState<MetricsFailure[]>([]);
   const [metricsRetry, setMetricsRetry] = useState(0);
   const [viewportWidth, setViewportWidth] = useState(0);
-  const fitted = useRef(false);
+  const [gutterStacked, setGutterStacked] = useState(false);
+  const lastFitKey = useRef<string | null>(null);
   const lastScrollToken = useRef(0);
   const previousZoom = useRef(zoom);
   const anchorRef = useRef<{ index: number; fraction: number } | null>(null);
@@ -262,7 +265,6 @@ export function OriginalPdfViewer({
   const hasAnnotations = annotations.length > 0;
   const hasAnnotationsRef = useRef(hasAnnotations);
   hasAnnotationsRef.current = hasAnnotations;
-  const gutterFitRef = useRef<boolean | null>(null);
 
   const { annotationsByPage, noteNumberById } = useMemo(() => {
     const byPage = new Map<number, Annotation[]>();
@@ -293,7 +295,6 @@ export function OriginalPdfViewer({
   }, [annotations, pages]);
 
   useEffect(() => {
-    fitted.current = false;
     setMetrics(new Map());
     setMetricsErrors([]);
     let cancelled = false;
@@ -308,12 +309,13 @@ export function OriginalPdfViewer({
           if (index === 0) {
             setMetrics(new Map(next));
             const first = next.get(0);
-            const width = first
-              ? availableWidth(viewerRef.current) - reservedGutterWidth(hasAnnotationsRef.current)
-              : 0;
-            if (first && width > 0 && !fitted.current) {
-              fitted.current = true;
-              onFitWidthRef.current(clampZoom(width / first.width));
+            if (first) {
+              const available = availableWidth(viewerRef.current);
+              const width = available - reservedGutterWidth(available, first.width, hasAnnotationsRef.current);
+              if (width > 0) {
+                lastFitKey.current = `${Math.round(width)}:${Math.round(first.width)}`;
+                onFitWidthRef.current(clampZoom(width / first.width));
+              }
             }
           }
         } catch (cause) {
@@ -345,26 +347,30 @@ export function OriginalPdfViewer({
   }, []);
 
   useEffect(() => {
-    if (fitted.current || !viewportWidth) return;
+    if (!viewportWidth) return;
     const first = metrics.get(0);
-    const width = availableWidth(viewerRef.current) - reservedGutterWidth(hasAnnotationsRef.current);
-    if (!first || !width) return;
-    fitted.current = true;
+    if (!first) return;
+    const available = availableWidth(viewerRef.current);
+    const width = available - reservedGutterWidth(available, first.width, hasAnnotations);
+    if (width <= 0) return;
+    const key = `${Math.round(width)}:${Math.round(first.width)}`;
+    if (lastFitKey.current === key) return;
+    lastFitKey.current = key;
     onFitWidthRef.current(clampZoom(width / first.width));
-  }, [metrics, viewportWidth]);
+  }, [metrics, viewportWidth, hasAnnotations]);
 
-  useEffect(() => {
-    if (gutterFitRef.current === null) {
-      gutterFitRef.current = hasAnnotations;
+  useLayoutEffect(() => {
+    if (!hasAnnotations) {
+      setGutterStacked(false);
       return;
     }
-    if (gutterFitRef.current === hasAnnotations) return;
-    gutterFitRef.current = hasAnnotations;
     const first = metrics.get(0);
-    const width = availableWidth(viewerRef.current) - reservedGutterWidth(hasAnnotations);
-    if (!first || !width) return;
-    onFitWidthRef.current(clampZoom(width / first.width));
-  }, [hasAnnotations, metrics]);
+    const available = availableWidth(viewerRef.current);
+    const shouldStack = Boolean(
+      first && available && reservedGutterWidth(available, first.width, true) === 0,
+    );
+    setGutterStacked((current) => (current === shouldStack ? current : shouldStack));
+  }, [hasAnnotations, metrics, viewportWidth]);
 
   useEffect(() => {
     const root = viewerRef.current;
@@ -493,7 +499,12 @@ export function OriginalPdfViewer({
           );
         }
         return (
-          <div className={`pdf-page-row${pageAnnotations.length ? " has-annotations" : ""}`} key={index}>
+          <div
+            className={`pdf-page-row${pageAnnotations.length ? " has-annotations" : ""}${
+              gutterStacked && pageAnnotations.length ? " is-gutter-stacked" : ""
+            }`}
+            key={index}
+          >
             <div
               className="pdf-page-slot"
               style={{ width: pageMetrics.width * zoom, height: pageMetrics.height * zoom }}

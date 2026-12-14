@@ -102,6 +102,7 @@ export function PdfPage() {
   const reflowPageIndexRef = useRef(0);
   const reflowTriggerRef = useRef<HTMLButtonElement>(null);
   const sideChatInputRef = useRef<HTMLTextAreaElement>(null);
+  const manualZoomRef = useRef(false);
   const pageIndexRef = useRef(0);
   const skipScrollForIndex = useRef<number | null>(null);
   const initialScrollDoc = useRef<PDFDocumentProxy | null>(null);
@@ -285,6 +286,7 @@ export function PdfPage() {
 
   useEffect(() => {
     lastQueuedProgressPage.current = null;
+    manualZoomRef.current = false;
     setActiveAnnotationId(null);
   }, [paperId]);
 
@@ -534,7 +536,10 @@ export function PdfPage() {
                 max={3}
                 step={0.1}
                 value={zoom}
-                onChange={(event) => setZoom(Number(event.target.value))}
+                onChange={(event) => {
+                  manualZoomRef.current = true;
+                  setZoom(Number(event.target.value));
+                }}
               />
               <span className="reader-zoom-value">{Math.round(zoom * 100)}%</span>
             </div>
@@ -615,7 +620,10 @@ export function PdfPage() {
               currentEvidenceIds={currentEvidenceIds}
               activeAnnotationId={activeAnnotationId}
               onSelectAnnotation={handleSelectAnnotation}
-              onFitWidth={(fit) => setZoom((current) => (Math.abs(current - fit) < 0.005 ? current : fit))}
+              onFitWidth={(fit) => {
+                if (manualZoomRef.current) return;
+                setZoom((current) => (Math.abs(current - fit) < 0.005 ? current : fit));
+              }}
               onPageChange={(index) => {
                 if (index === pageIndexRef.current) return;
                 skipScrollForIndex.current = index;

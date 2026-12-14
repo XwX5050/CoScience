@@ -163,3 +163,40 @@
   font-size: 11.5px;
   line-height: 1.45;
 }
+
+.browser-model-readonly {
+  display: grid;
+  gap: 7px;
+  padding: 4px 8px 8px;
+}
+
+.browser-model-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+}
+
+.browser-model-row strong,
+.browser-model-row code {
+  min-width: 0;
+  color: var(--ink-primary);
+  font-size: 11.5px;
+  font-weight: 550;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.browser-model-row code {
+  font-family: var(--font-mono);
+  font-weight: 500;
+}
+
+.browser-model-note {
+  margin: 2px 0 0;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}

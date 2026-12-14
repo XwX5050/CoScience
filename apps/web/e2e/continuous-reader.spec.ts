@@ -22,6 +22,8 @@ test.describe.serial("连续阅读器", () => {
   let documentId = "";
   let evidenceId = "";
   let evidencePage = 0;
+  let evidenceQuote = "";
+  let evidenceBlockId = "";
 
   test.beforeAll(async () => {
     fs.mkdirSync(shots, { recursive: true });
@@ -59,6 +61,8 @@ test.describe.serial("连续阅读器", () => {
       if (evidence?.id) {
         evidenceId = evidence.id;
         evidencePage = index;
+        evidenceQuote = evidence.quote;
+        evidenceBlockId = evidence.block_id;
       }
     }
     await api.dispose();
@@ -145,6 +149,102 @@ test.describe.serial("连续阅读器", () => {
     await page.getByRole("button", { name: "关闭重排" }).click();
     await expect(dialog).toHaveCount(0);
     await expect(reflowButton).toBeFocused();
+  });
+
+  test("侧聊加宽后批注重算 fit，手动缩放不被覆盖", async ({ page }) => {
+    const api = await authedRequest();
+    try {
+      const created = await api.post(`/api/v1/documents/${documentId}/annotations`, {
+        data: {
+          evidence_id: evidenceId,
+          kind: "support",
+          comment: "复核样本与方法设计。",
+          quote: evidenceQuote,
+          locator: { page_index: evidencePage, block_id: evidenceBlockId, evidence_ids: [evidenceId] },
+        },
+      });
+      expect(created.status()).toBe(201);
+    } finally {
+      await api.dispose();
+    }
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`/p/${projectId}/pdf/${documentId}?page=${evidencePage}&evidence=${evidenceId}`);
+    await expect(page.locator(".pdf-margin-card").first()).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByTestId("evidence-highlight")).toBeVisible({ timeout: 60_000 });
+
+    const viewer = page.locator(".reader-viewer");
+    const overflowBefore = await viewer.evaluate((element) => element.scrollWidth - element.clientWidth);
+    expect(overflowBefore).toBeLessThanOrEqual(1);
+
+    const expectedFit = () =>
+      page.evaluate((pageIndex) => {
+        const viewer = document.querySelector(".reader-viewer")!;
+        const container = document.querySelector(`[data-page-index="${pageIndex}"]`) as HTMLElement | null;
+        const row = container?.closest(".pdf-page-row") ?? null;
+        const style = getComputedStyle(viewer);
+        const padding = Number.parseFloat(style.paddingLeft) + Number.parseFloat(style.paddingRight);
+        const available = viewer.clientWidth - padding;
+        const stacked = row ? getComputedStyle(row).flexDirection === "column" : false;
+        const gutter = stacked ? 0 : (row?.querySelector(".pdf-margin-gutter")?.getBoundingClientRect().width ?? 0) + 22;
+        return {
+          available,
+          expected: available - gutter,
+          actual: container ? Number.parseFloat(getComputedStyle(container.querySelector("canvas")!).width) : 0,
+        };
+      }, evidencePage);
+
+    const before = await expectedFit();
+    expect(Math.abs(before.actual - before.expected)).toBeLessThanOrEqual(3);
+
+    await page.getByRole("button", { name: "加宽侧边聊天" }).click();
+    await expect(page.getByRole("button", { name: "恢复标准宽度" })).toBeVisible();
+    await expect
+      .poll(async () => viewer.evaluate((element) => element.scrollWidth - element.clientWidth))
+      .toBeLessThanOrEqual(1);
+    await expect
+      .poll(async () => {
+        const afterFit = await expectedFit();
+        return Math.abs(afterFit.actual - afterFit.expected) <= 3 && afterFit.actual > 0;
+      })
+      .toBe(true);
+
+    await page.getByLabel("页面缩放").evaluate((element) => {
+      const input = element as HTMLInputElement;
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+      setter?.call(input, "2");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await expect.poll(() => page.getByLabel("页面缩放").inputValue()).toBe("2");
+
+    await page.getByRole("button", { name: "恢复标准宽度" }).click();
+    await page.waitForTimeout(300);
+    expect(await page.getByLabel("页面缩放").inputValue()).toBe("2");
+  });
+
+  test("1024 批注阅读布局无溢出，笔记与证据仍可访问", async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.goto(`/p/${projectId}/pdf/${documentId}?page=${evidencePage}&evidence=${evidenceId}`);
+    const card = page.locator(".pdf-margin-card").first();
+    await expect(card).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByTestId("evidence-highlight")).toBeVisible({ timeout: 60_000 });
+    await expect(
+      page.locator(`[data-page-index="${evidencePage}"] .pdf-text-layer span`).first(),
+    ).toBeVisible({ timeout: 60_000 });
+
+    const viewer = page.locator(".reader-viewer");
+    await expect
+      .poll(async () => viewer.evaluate((element) => element.scrollWidth - element.clientWidth))
+      .toBeLessThanOrEqual(1);
+
+    await card.scrollIntoViewIfNeeded();
+    const box = await card.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.x).toBeGreaterThanOrEqual(0);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(1024);
+    expect(box!.y).toBeGreaterThanOrEqual(0);
+    expect(box!.y + box!.height).toBeLessThanOrEqual(768);
+    await expect(card).toContainText("复核样本与方法设计");
   });
 
   test("翻页保存进度，无 page 参数重进恢复到该页", async ({ page }) => {

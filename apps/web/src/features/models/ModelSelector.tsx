@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { api } from "../../api/client";
 import { getRuntimeStatus } from "../../api/runtime";
 import { Icon } from "../../components/Icon";
 import {
-  providerPresets,
   type ProviderProfile,
   type ProviderSettingsView,
   type ProviderView,
@@ -12,6 +12,15 @@ import "./model-selector.css";
 
 export interface ModelSelectorProps {
   onManageProviders?: () => void;
+}
+
+interface BrowserSettingsView {
+  mode: string;
+  llm_model?: string;
+  model_id?: string;
+  llm_base_url?: string;
+  base_url_host?: string;
+  key_configured?: boolean;
 }
 
 const EFFORT_OPTIONS: Array<{
@@ -48,42 +57,11 @@ function formatContext(context: number): string {
   return String(context);
 }
 
-function buildBrowserPreviewProviders(): ProviderView[] {
-  return [
-    {
-      id: "opencode-go",
-      name: providerPresets["opencode-go"].name,
-      protocol: "openai-chat",
-      base_url: providerPresets["opencode-go"].baseUrls["openai-chat"] ?? "",
-      headers: "{}",
-      reasoning_effort: "low",
-      models: structuredClone(providerPresets["opencode-go"].models),
-      key_configured: true,
-      active: true,
-    },
-    {
-      id: "deepseek",
-      name: providerPresets.deepseek.name,
-      protocol: "openai-chat",
-      base_url: providerPresets.deepseek.baseUrls["openai-chat"] ?? "",
-      headers: "{}",
-      reasoning_effort: "low",
-      models: structuredClone(providerPresets.deepseek.models),
-      key_configured: true,
-      active: false,
-    },
-    {
-      id: "kimi-code",
-      name: providerPresets["kimi-code"].name,
-      protocol: "openai-chat",
-      base_url: providerPresets["kimi-code"].baseUrls["openai-chat"] ?? "",
-      headers: "{}",
-      reasoning_effort: "low",
-      models: structuredClone(providerPresets["kimi-code"].models),
-      key_configured: false,
-      active: false,
-    },
-  ];
+function browserModeLabel(mode: string): string {
+  if (mode === "mock") return "Mock";
+  if (mode === "live") return "Live";
+  if (mode === "replay") return "Replay";
+  return mode || "本地";
 }
 
 async function invokeTauri<T>(command: string, args?: Record<string, unknown>): Promise<T> {
@@ -94,12 +72,12 @@ async function invokeTauri<T>(command: string, args?: Record<string, unknown>): 
 export function ModelSelector({ onManageProviders }: ModelSelectorProps = {}) {
   const runtime = getRuntimeStatus();
   const [openMenu, setOpenMenu] = useState<"model" | "effort" | null>(null);
-  const [providers, setProviders] = useState<ProviderView[]>(() =>
-    runtime.desktop ? [] : buildBrowserPreviewProviders(),
-  );
-  const [activeModelId, setActiveModelId] = useState(() =>
-    runtime.desktop ? "" : (providerPresets["opencode-go"].models[0]?.id ?? "deepseek-v4.1-flash"),
-  );
+  const [providers, setProviders] = useState<ProviderView[]>([]);
+  const [activeProviderId, setActiveProviderId] = useState("");
+  const [activeModelId, setActiveModelId] = useState("");
+  const [browserSettings, setBrowserSettings] = useState<BrowserSettingsView | null>(null);
+  const [browserSettingsLoading, setBrowserSettingsLoading] = useState(!runtime.desktop);
+  const [browserSettingsError, setBrowserSettingsError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -107,15 +85,31 @@ export function ModelSelector({ onManageProviders }: ModelSelectorProps = {}) {
 
   useEffect(() => {
     if (!runtime.desktop) {
-      setProviders(buildBrowserPreviewProviders());
-      setActiveModelId(providerPresets["opencode-go"].models[0]?.id ?? "deepseek-v4.1-flash");
-      return;
+      let cancelled = false;
+      setBrowserSettingsLoading(true);
+      setBrowserSettingsError(null);
+      api
+        .get<BrowserSettingsView>("/api/v1/settings")
+        .then((value) => {
+          if (cancelled) return;
+          setBrowserSettings(value);
+          setBrowserSettingsLoading(false);
+        })
+        .catch((cause) => {
+          if (cancelled) return;
+          setBrowserSettingsError(cause instanceof Error ? cause.message : String(cause));
+          setBrowserSettingsLoading(false);
+        });
+      return () => {
+        cancelled = true;
+      };
     }
     let cancelled = false;
     invokeTauri<ProviderSettingsView>("get_model_providers")
       .then((value) => {
         if (cancelled) return;
         setProviders(value.providers);
+        setActiveProviderId(value.active_provider_id);
         setActiveModelId(value.active_model_id);
       })
       .catch((cause) => {
@@ -147,8 +141,11 @@ export function ModelSelector({ onManageProviders }: ModelSelectorProps = {}) {
   }, [openMenu]);
 
   const activeProvider = useMemo(
-    () => providers.find((item) => item.active) ?? providers.find((item) => item.models.length > 0),
-    [providers],
+    () =>
+      providers.find((item) => item.id === activeProviderId) ??
+      providers.find((item) => item.active) ??
+      providers.find((item) => item.models.length > 0),
+    [providers, activeProviderId],
   );
   const activeModel = useMemo(
     () => activeProvider?.models.find((model) => model.id === activeModelId) ?? activeProvider?.models[0],
@@ -188,21 +185,7 @@ export function ModelSelector({ onManageProviders }: ModelSelectorProps = {}) {
     targetEffort: ProviderProfile["reasoning_effort"],
     key: string,
   ) => {
-    if (!targetProvider || !targetModelId || savingKey) return;
-    if (!runtime.desktop) {
-      setError(null);
-      setActiveModelId(targetModelId);
-      setProviders((items) =>
-        items.map((item) => ({
-          ...item,
-          reasoning_effort: item.id === targetProvider.id ? targetEffort : item.reasoning_effort,
-          active: item.id === targetProvider.id,
-        })),
-      );
-      setOpenMenu(null);
-      setQuery("");
-      return;
-    }
+    if (!runtime.desktop || !targetProvider || !targetModelId || savingKey) return;
     setSavingKey(key);
     setError(null);
     try {
@@ -214,6 +197,7 @@ export function ModelSelector({ onManageProviders }: ModelSelectorProps = {}) {
         },
       });
       if (!status.ready) throw new Error(status.error ?? "模型配置应用失败");
+      setActiveProviderId(targetProvider.id);
       setActiveModelId(targetModelId);
       setProviders((items) =>
         items.map((item) => ({
@@ -231,9 +215,17 @@ export function ModelSelector({ onManageProviders }: ModelSelectorProps = {}) {
     }
   };
 
-  const modelLabel = activeModel?.display_name || activeModel?.id || activeProvider?.name || "选择模型";
+  const browserModel = browserSettings?.llm_model || browserSettings?.model_id || "";
+  const browserLabel = browserSettings
+    ? `${browserModeLabel(browserSettings.mode)} · ${browserModel || "未配置模型"}`
+    : browserSettingsLoading
+      ? "正在读取模型配置…"
+      : "本地模型配置不可用";
+  const modelLabel = runtime.desktop
+    ? activeModel?.display_name || activeModel?.id || activeProvider?.name || "选择模型"
+    : browserLabel;
   const currentEffort = normalizeEffort(activeProvider?.reasoning_effort);
-  const effortDisabled = !activeProvider || activeProvider.id === "mock";
+  const effortDisabled = !runtime.desktop || !activeProvider || activeProvider.id === "mock";
 
   return (
     <span className="model-selector-group" ref={wrapRef}>
@@ -259,113 +251,174 @@ export function ModelSelector({ onManageProviders }: ModelSelectorProps = {}) {
         aria-haspopup="menu"
         aria-expanded={openMenu === "effort"}
         disabled={effortDisabled}
-        title={activeProvider?.id === "mock" ? "Mock 模式不支持调整思考强度" : "选择思考强度"}
+        title={
+          !runtime.desktop
+            ? "浏览器模式只读；请在桌面应用中调整思考强度"
+            : activeProvider?.id === "mock"
+              ? "Mock 模式不支持调整思考强度"
+              : "选择思考强度"
+        }
         onClick={() => {
           setError(null);
           setOpenMenu((prev) => (prev === "effort" ? null : "effort"));
         }}
       >
         <Icon name="gauge" size={12} />
-        <span className="model-pill-text">{effortLabel(currentEffort)}</span>
+        <span className="model-pill-text">{runtime.desktop ? effortLabel(currentEffort) : "只读"}</span>
         <Icon name="chevron-down" size={12} />
       </button>
 
       {openMenu === "model" ? (
-        <div className="codex-popover model-popover" role="menu" aria-label="选择模型">
-          <div className="codex-popover-head">
-            <span>选择模型</span>
-            {activeProvider ? <small className="codex-popover-sub">{activeProvider.name}</small> : null}
-          </div>
-
-          {totalModels >= 7 ? (
-            <div className="codex-popover-search-wrap">
-              <Icon name="search" size={13} />
-              <input
-                type="search"
-                className="codex-popover-search"
-                placeholder="筛选模型…"
-                aria-label="筛选模型"
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-              />
+        runtime.desktop ? (
+          <div className="codex-popover model-popover" role="menu" aria-label="选择模型">
+            <div className="codex-popover-head">
+              <span>选择模型</span>
+              {activeProvider ? <small className="codex-popover-sub">{activeProvider.name}</small> : null}
             </div>
-          ) : null}
 
-          <div className="codex-popover-scroll">
-            {filteredGroups.length === 0 ? (
-              <div className="codex-popover-empty">未找到匹配的模型</div>
-            ) : (
-              filteredGroups.map((provider) => {
-                const missingKey = !provider.key_configured && provider.id !== "mock" && provider.id !== "ollama";
-                return (
-                  <div className="codex-popover-group" key={provider.id}>
-                    <div className="codex-popover-group-label">
-                      <span>{provider.name}</span>
-                      {missingKey ? <span className="codex-menu-badge">未配置密钥</span> : null}
+            {totalModels >= 7 ? (
+              <div className="codex-popover-search-wrap">
+                <Icon name="search" size={13} />
+                <input
+                  type="search"
+                  className="codex-popover-search"
+                  placeholder="筛选模型…"
+                  aria-label="筛选模型"
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                />
+              </div>
+            ) : null}
+
+            <div className="codex-popover-scroll">
+              {filteredGroups.length === 0 ? (
+                <div className="codex-popover-empty">未找到匹配的模型</div>
+              ) : (
+                filteredGroups.map((provider) => {
+                  const missingKey = !provider.key_configured && provider.id !== "mock" && provider.id !== "ollama";
+                  return (
+                    <div className="codex-popover-group" key={provider.id}>
+                      <div className="codex-popover-group-label">
+                        <span>{provider.name}</span>
+                        {missingKey ? <span className="codex-menu-badge">未配置密钥</span> : null}
+                      </div>
+                      {provider.models.map((model) => {
+                        const isActive = Boolean(activeProvider?.id === provider.id && activeModel?.id === model.id);
+                        const rowKey = `model:${provider.id}:${model.id}`;
+                        const isSaving = savingKey === rowKey;
+                        const contextText = formatContext(model.context);
+                        const nextEffort = provider.id === "mock" ? "" : normalizeEffort(provider.reasoning_effort);
+                        return (
+                          <button
+                            key={rowKey}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={isActive}
+                            className={`codex-menu-item${isActive ? " is-active" : ""}`}
+                            disabled={Boolean(savingKey)}
+                            onClick={() => void applySelection(provider, model.id, nextEffort, rowKey)}
+                          >
+                            <span className="codex-menu-title">{model.display_name || model.id}</span>
+                            <span className="codex-menu-right">
+                              {isSaving ? (
+                                <span className="codex-menu-saving">应用中…</span>
+                              ) : contextText ? (
+                                <span className="codex-menu-meta">{contextText}</span>
+                              ) : null}
+                              {isActive ? <Icon name="check" size={14} className="codex-menu-check" /> : null}
+                            </span>
+                          </button>
+                        );
+                      })}
                     </div>
-                    {provider.models.map((model) => {
-                      const isActive = Boolean(activeProvider?.id === provider.id && activeModel?.id === model.id);
-                      const rowKey = `model:${provider.id}:${model.id}`;
-                      const isSaving = savingKey === rowKey;
-                      const contextText = formatContext(model.context);
-                      const nextEffort = provider.id === "mock" ? "" : normalizeEffort(provider.reasoning_effort);
-                      return (
-                        <button
-                          key={rowKey}
-                          type="button"
-                          role="menuitemradio"
-                          aria-checked={isActive}
-                          className={`codex-menu-item${isActive ? " is-active" : ""}`}
-                          disabled={Boolean(savingKey)}
-                          onClick={() => void applySelection(provider, model.id, nextEffort, rowKey)}
-                        >
-                          <span className="codex-menu-title">{model.display_name || model.id}</span>
-                          <span className="codex-menu-right">
-                            {isSaving ? (
-                              <span className="codex-menu-saving">应用中…</span>
-                            ) : contextText ? (
-                              <span className="codex-menu-meta">{contextText}</span>
-                            ) : null}
-                            {isActive ? <Icon name="check" size={14} className="codex-menu-check" /> : null}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                );
-              })
-            )}
+                  );
+                })
+              )}
+            </div>
+
+            {error ? (
+              <div className="codex-popover-error" role="alert">
+                {error}
+              </div>
+            ) : null}
+
+            {onManageProviders ? (
+              <div className="codex-popover-footer">
+                <button
+                  type="button"
+                  className="codex-menu-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    onManageProviders();
+                  }}
+                >
+                  <span className="codex-menu-leading">
+                    <Icon name="sliders" size={13} />
+                    <span>管理供应商与模型</span>
+                  </span>
+                  <Icon name="arrow-right" size={12} className="codex-menu-arrow" />
+                </button>
+              </div>
+            ) : null}
           </div>
-
-          {error ? (
-            <div className="codex-popover-error" role="alert">
-              {error}
+        ) : (
+          <div className="codex-popover model-popover" role="menu" aria-label="当前模型（只读）">
+            <div className="codex-popover-head">
+              <span>当前模型</span>
+              <small className="codex-popover-sub">浏览器只读</small>
             </div>
-          ) : null}
-
-          {onManageProviders ? (
-            <div className="codex-popover-footer">
-              <button
-                type="button"
-                className="codex-menu-item"
-                role="menuitem"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onManageProviders();
-                }}
-              >
-                <span className="codex-menu-leading">
-                  <Icon name="sliders" size={13} />
-                  <span>管理供应商与模型</span>
-                </span>
-                <Icon name="arrow-right" size={12} className="codex-menu-arrow" />
-              </button>
+            <div className="browser-model-readonly">
+              {browserSettings ? (
+                <>
+                  <div className="browser-model-row">
+                    <span>运行模式</span>
+                    <strong>{browserSettings.mode || "unknown"}</strong>
+                  </div>
+                  <div className="browser-model-row">
+                    <span>模型</span>
+                    <strong>{browserModel || "未配置"}</strong>
+                  </div>
+                  <div className="browser-model-row">
+                    <span>端点</span>
+                    <code>{browserSettings.base_url_host || browserSettings.llm_base_url || "本地"}</code>
+                  </div>
+                  <p className="browser-model-note">
+                    浏览器模式只读取本地 sidecar 当前配置；切换供应商、模型与思考强度请在桌面应用中操作。
+                  </p>
+                </>
+              ) : browserSettingsError ? (
+                <div className="codex-popover-error" role="alert">
+                  无法读取本地模型配置：{browserSettingsError}
+                </div>
+              ) : (
+                <div className="codex-popover-empty">正在读取本地模型配置…</div>
+              )}
             </div>
-          ) : null}
-        </div>
+            {onManageProviders ? (
+              <div className="codex-popover-footer">
+                <button
+                  type="button"
+                  className="codex-menu-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    onManageProviders();
+                  }}
+                >
+                  <span className="codex-menu-leading">
+                    <Icon name="sliders" size={13} />
+                    <span>查看供应商设置</span>
+                  </span>
+                  <Icon name="arrow-right" size={12} className="codex-menu-arrow" />
+                </button>
+              </div>
+            ) : null}
+          </div>
+        )
       ) : null}
 
-      {openMenu === "effort" && activeProvider ? (
+      {openMenu === "effort" && activeProvider && runtime.desktop ? (
         <div className="codex-popover effort-popover" role="menu" aria-label="思考强度">
           <div className="codex-popover-head">
             <span>思考强度</span>

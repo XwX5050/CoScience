@@ -53,6 +53,15 @@ beforeEach(() => {
         items: [{ id: "cnv_1", title: "新任务", project_id: null, updated_at: "2026-12-13T10:00:00Z", has_messages: false }],
       };
     }
+    if (path === "/api/v1/settings") {
+      return {
+        mode: "mock",
+        llm_model: "coscience-mock-1",
+        llm_base_url: "http://127.0.0.1:8765/mock/v1",
+        base_url_host: "127.0.0.1:8765",
+        key_configured: false,
+      };
+    }
     if (path.includes("/turns?status=running")) return { items: [] };
     if (path.includes("/messages")) return { items: [], has_more: false, next_before_seq: null };
     throw new Error(`unexpected GET: ${path}`);

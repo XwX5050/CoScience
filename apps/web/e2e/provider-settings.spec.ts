@@ -24,6 +24,23 @@ test("操作反馈使用顶部悬浮 HUD 提示而不是底部黑条", async ({ 
   expect(stackStyle).toBe("fixed");
 });
 
+test("浏览器模型标签绑定真实 sidecar Mock 配置且菜单只读", async ({ page }) => {
+  await page.goto("/home");
+  const trigger = page.getByRole("button", { name: "选择模型" });
+  await expect(trigger).toContainText("Mock");
+  await expect(trigger).toContainText("coscience-mock-1");
+  await expect(trigger).not.toContainText("DeepSeek V4.1 Flash");
+  await expect(page.getByRole("button", { name: "选择思考强度" })).toBeDisabled();
+
+  await trigger.click();
+  const menu = page.getByRole("menu", { name: "当前模型（只读）" });
+  await expect(menu).toBeVisible();
+  await expect(menu.getByText("浏览器只读")).toBeVisible();
+  await expect(menu.getByText("coscience-mock-1")).toBeVisible();
+  await expect(menu.getByRole("menuitemradio")).toHaveCount(0);
+  await expect(page.getByText("DeepSeek V4.1 Flash")).toHaveCount(0);
+});
+
 test("确认版侧边栏和项目对话树替代旧顶栏", async ({ page, request }) => {
   const project = await request.post("/api/v1/projects", {
     data: { name: "新外壳验收项目", research_direction: "反馈研究", research_question: "反馈如何影响学习", purpose: "验收" },
