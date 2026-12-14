@@ -192,20 +192,21 @@ def build(
     (output_dir / "build.json").unlink(missing_ok=True)
     if binary.exists():
         binary.unlink()
-    run(
-        [
-            "bun",
-            "build",
-            "--compile",
-            "--no-compile-autoload-bunfig",
-            "--no-compile-autoload-dotenv",
-            "--compile-autoload-package-json",
-            f"--target={resolved_target}",
-            str(bundle),
-            "--outfile",
-            str(binary),
-        ]
-    )
+    compile_cmd = [
+        "bun",
+        "build",
+        "--compile",
+        "--no-compile-autoload-bunfig",
+        "--no-compile-autoload-dotenv",
+        "--compile-autoload-package-json",
+    ]
+    # Native Windows builds embed the installed bun.exe directly; passing
+    # --target=bun-windows-x64-baseline on Bun 1.3.14 triggers an external
+    # baseline download/extraction failure.
+    if target is not None or sys.platform != "win32":
+        compile_cmd.append(f"--target={resolved_target}")
+    compile_cmd.extend([str(bundle), "--outfile", str(binary)])
+    run(compile_cmd)
     if not binary.is_file():
         raise BuildError(f"bun build --compile 未生成 {binary}")
 
