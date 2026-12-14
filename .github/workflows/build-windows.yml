@@ -182,3 +182,14 @@ jobs:
           name: CoScience-Windows-Installer
           path: release-windows/
           retention-days: 30
+
+      - name: Print build logs on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          if (Test-Path artifacts/logs) {
+            Get-ChildItem artifacts/logs -Filter "build-*.log" | ForEach-Object {
+              Write-Host "=== $($_.Name) ==="
+              Get-Content $_.FullName -Tail 120
+            }
+          }

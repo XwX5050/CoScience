@@ -49,7 +49,14 @@ def run(cmd: list[str], log_path: pathlib.Path, cwd: pathlib.Path | None = None)
         log.write(("$ " + " ".join(resolved_cmd) + "\n").encode())
         process = subprocess.run(resolved_cmd, cwd=str(cwd or ROOT), stdout=log, stderr=subprocess.STDOUT, env=env)
     if process.returncode != 0:
-        raise SystemExit(f"构建失败（exit {process.returncode}）：{log_path}")
+        tail = ""
+        try:
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if lines:
+                tail = "\n" + "\n".join(lines[-80:])
+        except OSError:
+            pass
+        raise SystemExit(f"构建失败（exit {process.returncode}）：{log_path}{tail}")
 
 
 def find_windows_installer() -> pathlib.Path | None:

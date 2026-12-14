@@ -57,7 +57,7 @@ class BuildError(RuntimeError):
 def run(cmd: list[str], *, cwd: pathlib.Path = ROOT, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     resolved_cmd = [shutil.which(cmd[0]) or cmd[0], *cmd[1:]]
     print(f"$ {' '.join(resolved_cmd)}", flush=True)
-    process = subprocess.run(resolved_cmd, cwd=str(cwd), env=env, capture_output=True, text=True)
+    process = subprocess.run(resolved_cmd, cwd=str(cwd), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if process.stdout.strip():
         print(process.stdout.rstrip(), flush=True)
     if process.returncode != 0:
