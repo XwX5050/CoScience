@@ -144,9 +144,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "sidecar --download-models --help failed ($LASTEXITCODE)" }
 
       - name: Stage Windows release artifacts & SHA256SUMS
-        shell: pwsh
+        shell: python
         run: |
-          python - <<'PY'
           import hashlib
           import pathlib
           import shutil
@@ -173,8 +172,7 @@ jobs:
                   digest.update(chunk)
           sha_line = f"{digest.hexdigest()}  {installer.name}\n"
           (out / "SHA256SUMS.txt").write_text(sha_line, encoding="utf-8", newline="\n")
-          print("Staged:", installer.name, (out / installer.name).stat().st_size, "bytes")
-          PY
+          print("Staged:", installer.name, (out / installer.name).stat().st_size, "bytes", flush=True)
 
       - name: Upload CoScience-Windows-Installer artifact
         uses: actions/upload-artifact@v4
